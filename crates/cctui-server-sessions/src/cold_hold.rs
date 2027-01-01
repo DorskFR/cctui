@@ -618,6 +618,14 @@ pub struct Taken {
     rows: Vec<Row>,
 }
 
+impl Taken {
+    /// Messages of others go along with the user's.
+    #[must_use]
+    pub const fn brings_others(&self) -> bool {
+        !self.rows.is_empty()
+    }
+}
+
 /// The user talks to the session, which writes its context again anyway: what
 /// was held goes along. A slash command stays as it is.
 #[tracing::instrument(target = "otel", skip_all)]
@@ -706,6 +714,7 @@ mod tests {
             attempts: 0,
             batch_id: Uuid::nil(),
             created_at: Utc::now(),
+            not_before: Utc::now(),
             claim_token: Uuid::nil(),
         };
         let lost = event("approval", &format!("{UNDELIVERED}your message to session x"));

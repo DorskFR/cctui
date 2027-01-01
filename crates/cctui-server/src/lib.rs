@@ -200,6 +200,7 @@ async fn bootstrap(
     // with {admin} ceiling/grant, so the break-glass token is a real identity
     // rather than a user_id=None ghost. Idempotent, best-effort.
     auth_config.seed_admin().await;
+    auth_config.tell_dropped_admins().await;
     if let Some(admin) = &admin_tokens {
         auth_config.follow_admin_tokens(admin.subscribe());
     }
@@ -770,6 +771,11 @@ fn daemon_routes(r: OuterRoutes) -> OuterRoutes {
             "/api/v1/daemon/sessions/{id}/timer",
             post(inbox::timer::daemon_timer::<crate::state::AppState>),
         )
+        .feature(
+            Feature::Automation,
+            "/api/v1/daemon/sessions/{id}/schedule",
+            post(cctui_server_sessions::schedule_tool::schedule_tool::<crate::state::AppState>),
+        )
         .launch_context()
         .route(
             "/api/v1/daemon/sessions/{id}/user-actions/tick",
@@ -819,6 +825,11 @@ fn daemon_routes(r: OuterRoutes) -> OuterRoutes {
             "/api/v1/daemon/blobs/{hash}",
             put(cctui_server_blobs::routes::put_blob::<AppState>)
                 .layer(DefaultBodyLimit::max(cctui_server_blobs::routes::MAX_BLOB_BYTES + 1024 * 1024)),
+        )
+        // The other way: a file of a session, for the machine it runs on.
+        .route(
+            "/api/v1/daemon/sessions/{id}/blobs/{hash}",
+            get(cctui_server_blobs::files::get_machine_file::<AppState>),
         )
         // Update-hook endpoints. Machine-key Bearer self-auth like the blob
         // upload above, so they live outside the user-token `api_router`: a
@@ -1065,6 +1076,13 @@ fn spawn_sweeps(state: &AppState) {
             }
         });
     }
+    spawn_periodic("client_purge", cctui_server_sessions::client_purge::PERIOD, {
+        let state = state.clone();
+        move || {
+            let state = state.clone();
+            async move { cctui_server_sessions::client_purge::sweep(&state).await }
+        }
+    });
     spawn_periodic("turn_dedupe", REAPER_PERIOD, {
         let pool = state.pool.clone();
         move || {
@@ -1081,6 +1099,7 @@ fn spawn_sweeps(state: &AppState) {
             }
         });
     }
+    voice_live::watch_calls(&state.bus);
     spawn_reaper_sweeps(state);
 }
 
@@ -1100,6 +1119,7 @@ async fn serve(config: &Config, app: Router, state: &AppState) -> anyhow::Result
     let signal = async {
         shutdown_signal().await;
         presence::withdraw(&state.pool, &state.presence).await;
+        state.bus.close_streams();
     };
     serve_until(listener, app, signal, SHUTDOWN_DRAIN).await
 }
@@ -1414,6 +1434,12 @@ fn spawn_reaper_sweeps(state: &AppState) {
     if Task::AutoRedeem.enabled(features) {
         spawn_sweep(state, "auto_redeem", |state| async move { auto_redeem::sweep(&state).await });
     }
+    spawn_sweep(state, "ended_loans", |state| async move {
+        cctui_server_sessions::lending::forget_ended(&state).await;
+    });
+    spawn_sweep(state, "unanswered_replies", |state| async move {
+        cctui_server_sessions::unanswered::sweep(&state).await;
+    });
     spawn_sweep(state, "open_prompts", |state| async move {
         cctui_server_sessions::open_prompts::sweep(&state).await;
     });
@@ -1791,6 +1817,7 @@ mod tests {
             "POST /cctuiverse/links/{id}/messages/{msg}/approve Bearer HumanWrite",
             "POST /cctuiverse/links/{id}/messages/{msg}/drop Bearer HumanWrite",
             "POST /cctuiverse/links/{id}/messages/{msg}/release Bearer HumanWrite",
+            "GET /client/models Bearer HumanOrClient",
             "GET /context Bearer Human",
             "PATCH /context Bearer HumanWrite",
             "POST /context Bearer HumanWrite",
@@ -1808,6 +1835,7 @@ mod tests {
             "POST /deenroll Bearer Authenticated",
             "POST /dispatch-records/dismiss-all Bearer Write",
             "GET /dispatch-records/failed Bearer Authenticated",
+            "GET /dispatch-records/worker-jobs Bearer Authenticated",
             "POST /dispatch-records/{id}/dismiss Bearer Write",
             "POST /dispatch-records/{id}/redispatch Bearer Scope(Dispatch)",
             "POST /dispatcher/enroll Bearer Scope(Enroll)",
@@ -1836,6 +1864,8 @@ mod tests {
             "POST /labels Bearer Write",
             "DELETE /labels/{id} Bearer Write",
             "PATCH /labels/{id} Bearer Write",
+            "GET /lending Bearer Human",
+            "GET /lending/orders Bearer HumanOrClient",
             "GET /machines/resources Bearer Authenticated",
             "DELETE /machines/{machine_id} Bearer HumanWrite",
             r#"GET /machines/{machine_id}/adapters Bearer Resource(Machine, Read, Path("machine_id"))"#,
@@ -1871,6 +1901,7 @@ mod tests {
             "POST /notifications/{id}/dismiss Bearer HumanWrite",
             "POST /notifications/{id}/read Bearer Human",
             "POST /otlp/v1/traces Bearer Human",
+            "POST /page-errors Bearer Human",
             "GET /passkeys Bearer Authenticated",
             "POST /passkeys/register/finish Bearer Authenticated",
             "POST /passkeys/register/start Bearer Authenticated",
@@ -1887,11 +1918,11 @@ mod tests {
             "POST /plugins/{id}/backend/{*path} Bearer Authenticated",
             "PUT /plugins/{id}/backend/{*path} Bearer Authenticated",
             "GET /presets Bearer Authenticated",
-            "POST /presets Bearer Write",
-            "DELETE /presets/{id} Bearer Write",
+            "POST /presets Bearer ByPerson(Write)",
+            "DELETE /presets/{id} Bearer ByPerson(Write)",
             "GET /presets/{id} Bearer Authenticated",
-            "PUT /presets/{id} Bearer Write",
-            "PUT /presets/{id}/attachments Bearer Write",
+            "PUT /presets/{id} Bearer ByPerson(Write)",
+            "PUT /presets/{id}/attachments Bearer ByPerson(Write)",
             "POST /presets/{id}/run Bearer Write",
             "GET /profiles Bearer Human",
             "POST /profiles Bearer HumanWrite",
@@ -1934,7 +1965,7 @@ mod tests {
             r#"GET /sessions/{id}/attachments Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/auto-approve Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/auto-archive Bearer Resource(Session, Write, Path("id"))"#,
-            r#"PUT /sessions/{id}/auto-followup Bearer Resource(Session, Write, Path("id"))"#,
+            r#"PUT /sessions/{id}/auto-followup Bearer ByPerson(Resource(Session, Write, Path("id")))"#,
             r#"GET /sessions/{id}/bindings Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/blobs/{hash} Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/brief Bearer Resource(Session, Read, Path("id"))"#,
@@ -1948,8 +1979,8 @@ mod tests {
             r#"POST /sessions/{id}/detach Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/diagnose Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/discard Bearer Resource(Session, Write, Path("id"))"#,
-            r#"PUT /sessions/{id}/draft Bearer Resource(Session, Write, Path("id"))"#,
-            r#"PUT /sessions/{id}/draft-attachments Bearer Resource(Session, Write, Path("id"))"#,
+            r#"PUT /sessions/{id}/draft Bearer ByPerson(Resource(Session, Write, Path("id")))"#,
+            r#"PUT /sessions/{id}/draft-attachments Bearer ByPerson(Resource(Session, Write, Path("id")))"#,
             r#"GET /sessions/{id}/events Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/files Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/followup Bearer Resource(Session, Write, Path("id"))"#,
@@ -1965,13 +1996,15 @@ mod tests {
             r#"DELETE /sessions/{id}/labels/{label_id} Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/langfuse Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/launch Bearer Resource(Session, Write, Path("id"))"#,
+            r#"DELETE /sessions/{id}/lending/{app} Bearer ByPerson(Resource(Session, Write, Path("id")))"#,
+            r#"PUT /sessions/{id}/lending/{app} Bearer ByPerson(Resource(Session, Write, Path("id")))"#,
             r#"GET /sessions/{id}/linked-file Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/linked-file-owner Bearer Resource(Session, Read, Path("id"))"#,
-            r#"POST /sessions/{id}/message Bearer Resource(Session, Write, Path("id"))"#,
+            r#"POST /sessions/{id}/message Bearer ByPersonOrClient(Resource(Session, Write, Path("id")))"#,
             r#"GET /sessions/{id}/messages/scheduled Bearer Resource(Session, Read, Path("id"))"#,
-            r#"DELETE /sessions/{id}/messages/scheduled/{queue_id} Bearer Resource(Session, Write, Path("id"))"#,
-            r#"PATCH /sessions/{id}/messages/scheduled/{queue_id} Bearer Resource(Session, Write, Path("id"))"#,
-            r#"POST /sessions/{id}/messages/scheduled/{queue_id}/send-now Bearer Resource(Session, Write, Path("id"))"#,
+            r#"DELETE /sessions/{id}/messages/scheduled/{queue_id} Bearer ByPerson(Resource(Session, Write, Path("id")))"#,
+            r#"PATCH /sessions/{id}/messages/scheduled/{queue_id} Bearer ByPerson(Resource(Session, Write, Path("id")))"#,
+            r#"POST /sessions/{id}/messages/scheduled/{queue_id}/send-now Bearer ByPerson(Resource(Session, Write, Path("id")))"#,
             r#"POST /sessions/{id}/pin Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/pins Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/pins Bearer Resource(Session, Write, Path("id"))"#,
@@ -1985,24 +2018,27 @@ mod tests {
             r#"DELETE /sessions/{id}/room Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/room Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/schedule-launch Bearer Resource(Session, Write, Path("id"))"#,
-            r#"POST /sessions/{id}/schedule-repeat Bearer Resource(Session, Write, Path("id"))"#,
+            r#"POST /sessions/{id}/schedule-repeat Bearer ByPerson(Resource(Session, Write, Path("id")))"#,
             r#"GET /sessions/{id}/search Bearer Resource(Session, Read, Path("id"))"#,
             r#"POST /sessions/{id}/seen Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/set-model Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/settings Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/settings Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/switch-account Bearer Resource(Session, Write, Path("id"))"#,
+            r#"GET /sessions/{id}/text Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/thread Bearer Resource(Session, Read, Path("id"))"#,
             r#"GET /sessions/{id}/tool-guard Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/tool-guard Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/unarchive Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/unpin Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/user-actions Bearer Resource(Session, Read, Path("id"))"#,
+            r#"DELETE /sessions/{id}/user-actions/{aid}/answer Bearer Resource(Session, Write, Path("id"))"#,
+            r#"POST /sessions/{id}/user-actions/{aid}/answer Bearer Resource(Session, Write, Path("id"))"#,
             r#"POST /sessions/{id}/user-actions/{aid}/tick Bearer Resource(Session, Write, Path("id"))"#,
             r#"PUT /sessions/{id}/voice Bearer Resource(Session, Write, Path("id"))"#,
             r#"GET /sessions/{id}/voice-notes/{note_id} Bearer Resource(Session, Read, Path("id"))"#,
             "GET /settings Bearer Authenticated",
-            "PUT /settings Bearer Write",
+            "PUT /settings Bearer ByPerson(Write)",
             "GET /settings/history Bearer Human",
             "POST /settings/history/{id}/restore Bearer Write",
             "GET /settings/rescrub Bearer Authenticated",
@@ -2013,6 +2049,11 @@ mod tests {
             "PUT /skills/{name} Bearer Write",
             "GET /spawn-memory Bearer Authenticated",
             "PUT /spawn-memory Bearer Write",
+            "POST /uploads Bearer Write",
+            "DELETE /uploads/{id} Bearer Write",
+            "GET /uploads/{id} Bearer Write",
+            "POST /uploads/{id}/finish Bearer Write",
+            "PUT /uploads/{id}/parts/{part} Bearer Write",
             "GET /users/{id}/acls Bearer Authenticated",
             "PATCH /users/{id}/acls Bearer Scope(Admin)",
             "GET /users/{id}/keys Bearer Authenticated",
@@ -2020,24 +2061,29 @@ mod tests {
             "POST /users/{id}/keys/revoke Bearer Authenticated",
             "DELETE /users/{id}/keys/{kid} Bearer Authenticated",
             "PATCH /users/{id}/keys/{kid}/acls Bearer Scope(Admin)",
+            "GET /users/{id}/keys/{kid}/purge Bearer Human",
+            "PUT /users/{id}/keys/{kid}/purge Bearer HumanWrite",
+            "POST /users/{id}/keys/{kid}/purge/confirm Bearer HumanWrite",
             "POST /users/{id}/tokens Bearer Authenticated",
             "GET /version None Public",
             "GET /version/changelog Bearer Authenticated",
             "POST /version/refresh Bearer Authenticated",
             "GET /version/self-update Bearer Authenticated",
             "POST /version/self-update Bearer Scope(Admin)",
+            "GET /voice/calls Bearer Human",
+            "POST /voice/calls/end Bearer Human",
             "GET /voice/config Bearer Human",
-            "POST /voice/speak Bearer Human",
-            "POST /voice/transcribe Bearer Human",
+            "POST /voice/speak Bearer HumanOrClient",
+            "POST /voice/transcribe Bearer HumanOrClient",
             "GET /voice/voices Bearer Human",
             "GET /waiting Bearer Authenticated",
             "GET /webhooks Bearer Authenticated",
-            "POST /webhooks Bearer Write",
-            "DELETE /webhooks/{id} Bearer Write",
+            "POST /webhooks Bearer ByPerson(Write)",
+            "DELETE /webhooks/{id} Bearer ByPerson(Write)",
             "GET /webhooks/{id} Bearer Authenticated",
-            "PUT /webhooks/{id} Bearer Write",
+            "PUT /webhooks/{id} Bearer ByPerson(Write)",
             "GET /webhooks/{id}/deliveries Bearer Authenticated",
-            "POST /webhooks/{id}/secret Bearer Write",
+            "POST /webhooks/{id}/secret Bearer ByPerson(Write)",
             "GET /{resource_type}/{id}/shares Bearer Human",
             "POST /{resource_type}/{id}/shares Bearer HumanWrite",
             "DELETE /{resource_type}/{id}/shares/{user_id} Bearer HumanWrite",
@@ -2080,6 +2126,7 @@ mod feature_gate_tests {
         "/api/v1/daemon/sessions/{id}/context",
         "/api/v1/daemon/sessions/{id}/images",
         "/api/v1/daemon/blobs/{hash}",
+        "/api/v1/daemon/sessions/{id}/blobs/{hash}",
         "/api/v1/dispatcher/auth",
         "/api/v1/dispatcher/ws",
         "/api/v1/dispatch/register",

@@ -82,6 +82,7 @@ pub(super) fn managed_ask_settings() -> serde_json::Value {
 
 pub(super) fn snap(short: &str, state: &str, name: Option<&str>) -> LiveSnapshot {
     LiveSnapshot {
+        pid: None,
         short: short.into(),
         session_id: Some(format!("{short}-uuid")),
         session_id_camel: None,
@@ -100,13 +101,15 @@ pub(super) fn snap(short: &str, state: &str, name: Option<&str>) -> LiveSnapshot
         status: None,
         cli_version: Some("2.1.145".into()),
         started_at: None,
+        attempt: None,
     }
 }
 
 pub(super) fn driver() -> (Driver, mpsc::Receiver<AdapterEvent>) {
     let (tx, rx) = mpsc::channel(64);
     let (_cmd_tx, cmd_rx) = mpsc::channel(64);
-    let tmp = tempfile::tempdir().unwrap().keep();
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
     let cfg = DriverConfig {
         poll_interval: Duration::from_millis(50),
         jobs_root: tmp.join("jobs"),
@@ -119,10 +122,12 @@ pub(super) fn driver() -> (Driver, mpsc::Receiver<AdapterEvent>) {
         claude_bin: "claude".to_string(),
         hook_socket_path: tmp.join("hook.sock"),
         supervise_daemon: false,
+        purge_ledger: tmp.join("purged"),
     };
     let mut d = Driver::new(cfg, tx, cmd_rx, CancellationToken::new());
     d.boot_grace = super::boot_grace::BootGrace::new(Duration::ZERO, |_| false);
     d.perm_seq = 0;
+    d.test_dir = Some(dir);
     (d, rx)
 }
 

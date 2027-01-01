@@ -64,7 +64,7 @@ fn main() {
         }
         return;
     }
-    isolate_runtime_dir();
+    let runtime_dir = isolate_runtime_dir();
     let ignored = args.iter().any(|a| a == "--ignored" || a == "--include-ignored");
     let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -94,6 +94,7 @@ fn main() {
         }
         failures
     });
+    drop(runtime_dir);
     if failures > 0 {
         eprintln!("\n{failures} scenario(s) failed");
         std::process::exit(1);
@@ -104,11 +105,11 @@ fn main() {
 /// The `CctuiAgent` socket lives in the runtime dir; a scenario serving it
 /// must never bind over the socket of a daemon running on this machine.
 #[allow(unsafe_code)]
-fn isolate_runtime_dir() {
-    let dir = std::env::temp_dir().join(format!("cctui-acp-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+fn isolate_runtime_dir() -> tempfile::TempDir {
+    let dir = tempfile::Builder::new().prefix("cctui-acp-test-").tempdir().unwrap();
     // SAFETY: called from `main` before the runtime or any other thread exists.
-    unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+    unsafe { std::env::set_var("XDG_RUNTIME_DIR", dir.path()) };
+    dir
 }
 
 fn report(name: &str, outcome: anyhow::Result<()>, failures: &mut u32) {
@@ -935,6 +936,7 @@ impl Harness {
             env: BTreeMap::new(),
             command_id: Some(REPLY),
             turn_id: None,
+            prompt_id: None,
         })
         .await;
     }
@@ -1851,6 +1853,7 @@ mod scenarios {
             env: std::collections::BTreeMap::new(),
             command_id: None,
             turn_id: None,
+            prompt_id: None,
         })
         .await;
         let rest = h.until(is_idle, Duration::from_secs(30)).await?;
@@ -2210,7 +2213,7 @@ mod scenarios {
 
 mod durable {
     use super::{
-        AdapterEvent, Duration, EndReason, PermissionMode, REPLY, SPAWN, Value, argv_row,
+        AdapterEvent, DIAGNOSE, Duration, EndReason, PermissionMode, REPLY, SPAWN, Value, argv_row,
         command_result, full_script, is_idle, messages, start, started,
     };
 
@@ -2261,7 +2264,7 @@ mod durable {
         anyhow::ensure!(h.store.get(&local_id).is_some(), "a live session is recorded");
 
         let mut h = h.restart(pid).await?;
-        let back = h
+        let mut back = h
             .until(|e| matches!(e, AdapterEvent::SessionStarted { .. }), Duration::from_secs(30))
             .await?;
         anyhow::ensure!(
@@ -2273,7 +2276,28 @@ mod durable {
             !back.iter().any(|e| matches!(e, AdapterEvent::SessionEnded { .. })),
             "not ended: {back:#?}"
         );
-        let report = h.diagnose(&local_id).await?;
+        // The session is listed before the agent has been spoken to.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let report = loop {
+            h.send(cctui_proto::adapter::AdapterCommand::Diagnose {
+                local_id: local_id.clone(),
+                request_id: DIAGNOSE,
+            })
+            .await;
+            back.extend(
+                h.until(|e| matches!(e, AdapterEvent::Diagnose { .. }), Duration::from_secs(10))
+                    .await?,
+            );
+            let Some(AdapterEvent::Diagnose { report, .. }) = back.pop() else { unreachable!() };
+            let settled = report.acp.as_ref().is_some_and(|acp| {
+                acp.current_mode.as_deref() == Some("autoEdit")
+                    && acp.rpc_tail.iter().any(|f| f.label == "session/set_mode")
+            });
+            if settled || tokio::time::Instant::now() >= deadline {
+                break report;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         let acp = report.acp.as_ref().ok_or_else(|| anyhow::anyhow!("no acp section"))?;
         anyhow::ensure!(acp.agent_pid.is_some_and(|p| p != pid), "a fresh agent: {acp:#?}");
         anyhow::ensure!(
@@ -2567,6 +2591,7 @@ mod real_agent {
             env: BTreeMap::new(),
             command_id: Some(REPLY),
             turn_id: None,
+            prompt_id: None,
         })
         .await;
         let second = h.until(is_idle, Duration::from_mins(3)).await?;
@@ -2583,6 +2608,7 @@ mod real_agent {
             env: BTreeMap::new(),
             command_id: None,
             turn_id: None,
+            prompt_id: None,
         })
         .await;
         let third = h.until(is_idle, Duration::from_mins(3)).await?;

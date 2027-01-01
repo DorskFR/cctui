@@ -2,11 +2,13 @@ import type { Label } from '@bindings/Label';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { escapeHtml } from '#lib/markdown.ts';
 import { m } from '#lib/paraglide/messages.js';
+import { stuckShort } from '#lib/guardRefusals.ts';
 import { highlightTerms } from '#lib/search.ts';
 import { type SessionEnd, sessionEnd } from '#lib/sessionEnd.ts';
 import { displayNameOf } from '#lib/sessionName.ts';
 import { outcomeBucket, outcomeHeadline } from '#lib/outcome.ts';
 import { messageText } from '#lib/messageText.ts';
+import { firstMessageWaits } from '../conversation/silentStart';
 import {
 	type ToolActivity,
 	branchOf,
@@ -40,6 +42,10 @@ export interface SessionView {
 	act: ToolActivity;
 	livenessClass: string;
 	needsInput: boolean;
+	/** Launched with a message that has not been taken for a minute. */
+	unheard: boolean;
+	/** The call the workflow guard refuses again and again, in words. */
+	stuck: string | null;
 	rail: Rail;
 	end: SessionEnd | null;
 	showStatusBadge: boolean;
@@ -202,6 +208,7 @@ export function buildView(
 ): SessionView {
 	const stale = isStaleWorking(s, opts.now);
 	const needsInput = s.attention === 'needs_input' && s.status !== 'archived';
+	const unheard = firstMessageWaits(s, opts.now);
 	const end = sessionEnd(s);
 	return {
 		s,
@@ -221,7 +228,9 @@ export function buildView(
 		act: toolActivity(s, opts.now),
 		livenessClass: livenessClassOf(s, stale),
 		needsInput,
-		rail: railOf(s, needsInput, stale, end),
+		unheard,
+		stuck: s.guard_stuck && !s.match_snippet ? stuckShort(s.guard_stuck) : null,
+		rail: railOf(s, needsInput || unheard, stale, end),
 		end,
 		showStatusBadge: s.status === 'new',
 		branch: branchOf(s),

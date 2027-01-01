@@ -475,6 +475,7 @@ async fn fire<S: SessionsContext>(
             env,
             command_id,
             turn_id: None,
+            prompt_id: None,
         },
     )
     .await;
@@ -510,14 +511,59 @@ pub async fn arm_timer(
     Ok(armed.is_some())
 }
 
+/// SQL: the latest turn activity in Claude's transcript closes the turn.
+///
+/// Claude writes `turn_duration` neither after an interruption nor when it dies or fails in a turn.
+/// So the interruption counts too, and two minutes without any activity.
+macro_rules! claude_turn_ended_sql {
+    () => {
+        "COALESCE((SELECT COALESCE(r.payload->>'annotation' = 'turn_duration', false) \
+                OR COALESCE(r.payload->>'text' LIKE '[Request interrupted by user%', false) \
+                OR r.created_at < now() - interval '2 minutes' \
+            FROM stream_events r WHERE r.session_id = s.id \
+              AND (r.event_type = 'tool_use' OR (r.event_type = 'message' \
+                   AND (r.payload->>'role' IN ('user', 'assistant', 'assistant_thinking') \
+                        OR r.payload->>'annotation' = 'turn_duration' \
+                        OR r.payload->>'text' LIKE '[Request interrupted by user%'))) \
+            ORDER BY r.id DESC LIMIT 1), false)"
+    };
+}
+
+/// SQL: the turn of session `s` is over although `tempo` may still say `active`.
+///
+/// Either nothing was heard of it for longer than a tool of Claude may run: it died and nobody
+/// reported that. Or its newest activity is an interruption: Claude reports no state after one in a
+/// session's first turn. A message sent right after it has 20 seconds to show up.
+macro_rules! turn_cut_off_sql {
+    () => {
+        "((COALESCE(s.last_heartbeat, s.registered_at) < now() - interval '10 minutes' \
+           AND NOT EXISTS (SELECT 1 FROM stream_events r WHERE r.session_id = s.id \
+                           AND r.created_at > now() - interval '10 minutes')) \
+          OR COALESCE((SELECT r.payload->>'text' LIKE '[Request interrupted by user%' \
+                AND r.created_at < now() - interval '20 seconds' \
+              FROM stream_events r WHERE r.session_id = s.id \
+                AND (r.event_type = 'tool_use' OR (r.event_type = 'message' \
+                     AND (r.payload->>'role' IN ('user', 'assistant', 'assistant_thinking') \
+                          OR r.payload->>'text' LIKE '[Request interrupted by user%'))) \
+              ORDER BY r.id DESC LIMIT 1), false))"
+    };
+}
+
 /// SQL: session `s` runs no turn and has no prompt open.
 ///
 /// `working` and `blocked` can also be Claude's verdict on the task, read from
-/// how the last reply ends, with no turn running.
+/// how the last reply ends. An idle sample alone can also fall between tools.
 macro_rules! at_rest_sql {
     () => {
-        "(COALESCE(s.tempo, '') <> 'active' \
+        concat!(
+            "((COALESCE(s.tempo, '') <> 'active' OR ",
+            $crate::keepalive::turn_cut_off_sql!(),
+            ") \
           AND (s.tempo IS NOT NULL OR COALESCE(s.agent_state, '') NOT IN ('working', 'running')) \
+          AND (s.adapter_id IS DISTINCT FROM 'claude-code' OR s.tempo IS DISTINCT FROM 'idle' \
+               OR COALESCE(s.agent_state, '') NOT IN ('working', 'running') OR ",
+            $crate::keepalive::claude_turn_ended_sql!(),
+            ") \
           AND NOT EXISTS (SELECT 1 FROM open_prompts p WHERE p.session_id = s.id) \
           AND (COALESCE(s.tempo, '') <> 'blocked' \
                OR COALESCE((SELECT r.event_type = 'message' FROM stream_events r \
@@ -526,15 +572,19 @@ macro_rules! at_rest_sql {
                              AND (r.payload->>'role' = 'assistant' \
                                   OR r.payload->>'type' = 'agentMessage'))) \
                    ORDER BY r.id DESC LIMIT 1), false)))"
+        )
     };
 }
 pub(crate) use at_rest_sql;
+pub(crate) use claude_turn_ended_sql;
+pub(crate) use turn_cut_off_sql;
 
 /// Waits only for a turn or an open prompt.
 pub const TIMERS_DUE_SQL: &str = concat!(
-    "SELECT t.session_id AS id, s.status, s.tempo, s.soft_limit_reason, s.ended_at, \
+    "SELECT t.session_id AS id, s.status, s.soft_limit_reason, s.ended_at, \
             t.timer_prompt AS prompt, t.timer_at AS due_at, t.timer_ticks, \
-            CASE WHEN t.put_off_to = t.timer_at THEN t.first_due_at END AS first_due_at \
+            CASE WHEN t.put_off_to = t.timer_at THEN t.first_due_at END AS first_due_at, \
+            s.machine_uuid \
        FROM session_timers t JOIN sessions s ON s.id = t.session_id \
       WHERE t.timer_at <= now() AND t.timer_prompt IS NOT NULL \
         AND s.status = ANY($2) \
@@ -559,7 +609,6 @@ pub const MAX_REFUSALS: i32 = 6;
 pub struct DueTimer {
     pub id: String,
     status: String,
-    tempo: Option<String>,
     soft_limit_reason: Option<String>,
     ended_at: Option<DateTime<Utc>>,
     pub prompt: String,
@@ -568,6 +617,8 @@ pub struct DueTimer {
     /// When it was put off: the time it was set for.
     #[sqlx(default)]
     pub first_due_at: Option<DateTime<Utc>>,
+    #[sqlx(default)]
+    machine_uuid: Option<uuid::Uuid>,
 }
 
 impl DueTimer {
@@ -575,10 +626,17 @@ impl DueTimer {
     /// put off: whether the daemon has it already is not always known.
     #[must_use]
     pub fn wake_id(&self) -> uuid::Uuid {
-        let set_for = self.first_due_at.unwrap_or(self.due_at);
-        let what = format!("timer:{}", set_for.timestamp_micros());
-        crate::turn_dedupe::repeatable_id(&self.id, &what)
+        wake_id(&self.id, self.set_for())
     }
+
+    fn set_for(&self) -> DateTime<Utc> {
+        self.first_due_at.unwrap_or(self.due_at)
+    }
+}
+
+fn wake_id(session_id: &str, set_for: DateTime<Utc>) -> uuid::Uuid {
+    let what = format!("timer:{}", set_for.timestamp_micros());
+    crate::turn_dedupe::repeatable_id(session_id, &what)
 }
 
 #[tracing::instrument(target = "otel", skip_all)]
@@ -666,6 +724,8 @@ async fn settle(
                  + CASE WHEN sent_wake = $3 THEN 0 ELSE 1 END, \
              timer_at = NULLIF(timer_at, $2), \
              timer_prompt = CASE WHEN timer_at = $2 THEN NULL ELSE timer_prompt END, \
+             first_due_at = CASE WHEN timer_at = $2 THEN $5 ELSE first_due_at END, \
+             put_off_to = CASE WHEN timer_at = $2 THEN NULL ELSE put_off_to END, \
              sent_wake = $3, sent_prompt = $4 \
          WHERE session_id = $1",
     )
@@ -673,6 +733,7 @@ async fn settle(
     .bind(timer.due_at)
     .bind(woken.then_some(wake))
     .bind(woken.then_some(timer.prompt.as_str()))
+    .bind(timer.set_for())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -709,6 +770,90 @@ pub async fn wake_refused(
     command_id: uuid::Uuid,
 ) -> sqlx::Result<bool> {
     try_again(pool, Some(machine_id), command_id).await
+}
+
+/// How long a daemon may take to say that a wake arrived.
+const UNHEARD_SECS: i32 = 120;
+
+/// The daemon of `machine_id` has given `command_id` to its agent. A wake among
+/// them is not sent again.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn wake_arrived(
+    pool: &sqlx::PgPool,
+    machine_id: uuid::Uuid,
+    command_id: uuid::Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE session_timers t SET first_due_at = NULL FROM sessions s \
+         WHERE s.id = t.session_id AND s.machine_uuid = $1 AND t.sent_wake = $2 \
+           AND t.timer_at IS NULL",
+    )
+    .bind(machine_id)
+    .bind(command_id)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// Sets the timer of a wake again that went into a connection already dead.
+///
+/// Nothing says that it arrived, neither its daemon nor the transcript. It keeps
+/// its id, by which a daemon that has it after all gives it to the agent once,
+/// so daemons from before they kept such a ledger are left out: `session_purge`
+/// came after it. The timer waits for the machine like any other.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn rearm_lost(pool: &sqlx::PgPool) -> sqlx::Result<u64> {
+    let unheard: Vec<(String, uuid::Uuid, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT t.session_id, t.sent_wake, t.first_due_at \
+           FROM session_timers t \
+           JOIN dispatched_turns d ON d.session_id = t.session_id AND d.turn_id = t.sent_wake \
+           JOIN sessions s ON s.id = t.session_id \
+           JOIN machines m ON m.id = s.machine_uuid \
+          WHERE t.timer_at IS NULL AND t.first_due_at IS NOT NULL AND t.sent_prompt IS NOT NULL \
+            AND d.claimed_at < now() - make_interval(secs => $1) \
+            AND m.session_purge \
+            AND s.status <> 'archived' \
+            AND (s.ended_at IS NULL OR s.end_reason IN ('daemon_lost', 'machine_offline')) \
+            AND NOT EXISTS (SELECT 1 FROM stream_events e \
+                             WHERE e.session_id = t.session_id AND e.event_type = 'message' \
+                               AND e.created_at > d.claimed_at - interval '10 seconds' \
+                               AND e.payload->'metadata'->>'keepalive' = 'true')",
+    )
+    .bind(f64::from(UNHEARD_SECS))
+    .fetch_all(pool)
+    .await?;
+    let mut set = 0;
+    for (session_id, wake, set_for) in unheard {
+        // The time belongs to another timer.
+        if wake_id(&session_id, set_for) != wake {
+            continue;
+        }
+        let mut tx = pool.begin().await?;
+        let again = sqlx::query(
+            "UPDATE session_timers \
+             SET timer_at = now(), put_off_to = now(), timer_prompt = sent_prompt, \
+                 timer_ticks = GREATEST(timer_ticks - 1, 0), sent_wake = NULL, sent_prompt = NULL \
+             WHERE session_id = $1 AND sent_wake = $2 AND timer_at IS NULL \
+               AND first_due_at IS NOT NULL",
+        )
+        .bind(&session_id)
+        .bind(wake)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if again == 0 {
+            continue;
+        }
+        sqlx::query("DELETE FROM dispatched_turns WHERE session_id = $1 AND turn_id = $2")
+            .bind(&session_id)
+            .bind(wake)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        tracing::warn!(%session_id, %wake, "a wake was never heard of, its timer is set again");
+        set += again;
+    }
+    Ok(set)
 }
 
 /// Sets the timer of a refused wake again, a little later each time, unless the
@@ -782,6 +927,9 @@ async fn usage_of<S: SessionsContext>(state: &S, session_id: &str) -> Vec<Vec<Us
 
 #[tracing::instrument(target = "otel", skip_all)]
 async fn sweep_timers<S: SessionsContext>(state: &S) {
+    if let Err(e) = rearm_lost(state.pool()).await {
+        tracing::warn!("looking for lost wakes failed: {e}");
+    }
     let timers = match due_timers(state.pool()).await {
         Ok(t) => t,
         Err(e) => {
@@ -789,9 +937,26 @@ async fn sweep_timers<S: SessionsContext>(state: &S) {
             return;
         }
     };
-    for timer in &timers {
-        send_timer(state, timer).await;
+    // Together: a dead connection takes the whole wait.
+    let away = futures_util::future::join_all(timers.iter().map(|timer| away(state, timer))).await;
+    for (timer, away) in timers.iter().zip(away) {
+        if away {
+            put_off(state.pool(), timer, TIMER_AWAY_RETRY_SECS).await;
+        } else {
+            send_timer(state, timer).await;
+        }
     }
+}
+
+/// Nobody takes a wake for this session now. A connection that died counts as open for
+/// another minute, and a wake sent into it is only missed two minutes later.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %timer.id))]
+async fn away<S: SessionsContext>(state: &S, timer: &DueTimer) -> bool {
+    use crate::bus::{BusError, PATIENT_ANSWER_TIMEOUT};
+    let Some(machine) = timer.machine_uuid else { return false };
+    let answered =
+        state.bus().daemon_answers(machine, Some(&timer.id), PATIENT_ANSWER_TIMEOUT).await;
+    matches!(answered, Err(BusError::NoDaemon(_) | BusError::Closed | BusError::Timeout))
 }
 
 /// Wakes the session of a due timer; one that cannot be sent now stays set.
@@ -803,8 +968,8 @@ pub async fn send_timer<S: SessionsContext>(state: &S, timer: &DueTimer) {
     }
     let snap = Snapshot {
         status: &timer.status,
-        // Idle or blocked, the query found no turn and no prompt open.
-        tempo: timer.tempo.as_deref().filter(|tempo| *tempo == "active"),
+        // The query found no turn and no prompt open, whatever the state still says.
+        tempo: None,
         agent_state: None,
         soft_limit_reason: timer.soft_limit_reason.as_deref(),
         ended: timer.ended_at.is_some(),
@@ -837,6 +1002,7 @@ async fn send_taken<S: SessionsContext>(
     if crate::cold_hold::hold_or_deliver(state, &wake).await.is_some() {
         return settle(state.pool(), timer, taken, false).await;
     }
+    crate::lending::others_speak(state.bus(), &timer.id, Some(timer.wake_id()));
     match fire(state, &timer.id, text, Some(timer.wake_id())).await {
         Ok(()) => settle(state.pool(), timer, taken, true).await,
         // The daemon may have it: the next try goes out under the same id.

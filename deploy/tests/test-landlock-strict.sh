@@ -44,6 +44,14 @@ sup=$(awk '/^run_supervised_daemon\(\)/,/^}/' "$ENTRY")
 has "supervisor gets the strict flags" '$(landlock_strict_flags)' "$sup"
 grep -qx 'phase_landlock' "$ENTRY" && ok "phase_landlock runs" || bad "phase_landlock is never called"
 
+echo "== a guard that binds needs a kernel that keeps signals inside =="
+eval "$(awk '/^signal_scope_flags\(\)/,/^}/' "$ENTRY")"
+has "supervisor gets the flag" '$(signal_scope_flags)' "$sup"
+for c in "on enforce 1000 --require-signal-scope" "on watch 1000" "off enforce 1000" "on enforce 0"; do
+  set -- $c; uid=$3; is_root() { [ "$uid" = 0 ]; }
+  check "guard $1, claude $2, uid $3" "${4:-}" "$(GUARD_ON=$1 CCTUI_GUARD_CLAUDE=$2 signal_scope_flags)"
+done
+
 echo "== 4. a dispatch env cannot set the opt-out =="
 FNS=$(awk '/^dispatch_identity_failed\(\)/,/^}/; /^phase_dispatch_env\(\)/,/^}/' "$ENTRY")
 printf '%s\n' "$FNS" > "$TMP/fns.sh"

@@ -2,7 +2,9 @@
 	// Runs the app's live voice: what it needs from settings and the server, what
 	// it tells a native shell, and the bubbles of the sessions one talks with.
 	import { untrack } from 'svelte';
+	import { useQueryClient } from '@tanstack/svelte-query';
 	import { goto } from '$app/navigation';
+	import { ApiError } from '#lib/api.ts';
 	import { auth } from '#lib/auth.svelte.ts';
 	import { addToMessage, composerKey } from '#lib/drafts.ts';
 	import { serverDrafts } from '#lib/serverDrafts.ts';
@@ -10,26 +12,34 @@
 	import { locale } from '#lib/locale.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { isOnScreen } from '#lib/onScreen.svelte.ts';
-	import { useVoiceConfig } from '#lib/queries/index.ts';
+	import { browserLabel } from '#lib/push.ts';
+	import { endpoints, qk, useVoiceConfig } from '#lib/queries/index.ts';
 	import { sessionHref } from '#lib/sessionFailureToast.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
 	import { echo } from '#lib/voice/echo.svelte.ts';
+	import { callRuns } from '#lib/voice/inCall.ts';
 	import { LIVE_COMMAND_EVENT, liveSession } from '#lib/voice/liveSession.svelte.ts';
+	import { soundsAloud, stopAloud } from '#lib/voice/playback.ts';
 	import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
 	import LiveVoiceModalMute from './LiveVoiceModalMute.svelte';
 	import VoiceBubbles from './VoiceBubbles.svelte';
+	import VoiceElsewhere from './VoiceElsewhere.svelte';
 	import VoiceNameSheet from './VoiceNameSheet.svelte';
+	import VoiceStop from './VoiceStop.svelte';
 	import VoiceSubtitles from './VoiceSubtitles.svelte';
 
 	let { signedIn }: { signedIn: boolean } = $props();
 
 	const voice = liveSession.voice;
+	const qc = useQueryClient();
 	const config = useVoiceConfig(() => signedIn);
 
 	$effect(() => {
-		if (config.data) liveSession.format = config.data.tts_format ?? 'opus';
+		if (!config.data) return;
+		liveSession.format = config.data.tts_format ?? 'opus';
+		liveSession.model = config.data.stt_model;
 	});
 	// Only an answer that says so means there is no live voice: none yet, or a
 	// failed one, does not.
@@ -40,15 +50,20 @@
 		if (voice.error) toasts.error(voice.error);
 	});
 	$effect(() => {
+		callRuns(voice.active);
+		return () => callRuns(false);
+	});
+	$effect(() => {
 		voice.setLanguage(settings.voice.language);
 	});
 	$effect(() => {
 		const { mode } = settings.voice;
 		if (mode !== 'mic') voice.setWhisper(mode === 'whisper');
 	});
+	/** Every field: a new name or voice counts, the same settings read again do not. */
+	const calls = $derived(JSON.stringify(settings.voice.sessions));
 	$effect(() => {
-		// Reads every field: a new name or voice counts.
-		void JSON.stringify(settings.voice.sessions);
+		void calls;
 		untrack(() => voice.active && voice.syncSessions());
 	});
 	$effect(() => {
@@ -57,12 +72,13 @@
 		untrack(() => settings.settleSpeeds(voice));
 	});
 	$effect(() => {
-		void settings.voice.voice;
+		void [settings.voice.voice, settings.voice.muteCue];
 		for (const id of [liveSession.sessionId, ...settings.voice.sessions.map((s) => s.id)]) if (id) sessionVoices.own(id);
 		untrack(() => voice.syncVoice());
 	});
+	const byVoice = $derived(JSON.stringify([settings.voice.voiceMute, settings.voice.stopWords]));
 	$effect(() => {
-		void settings.voice.voiceMute;
+		void byVoice;
 		untrack(() => voice.syncCommands());
 	});
 	$effect(() => {
@@ -82,8 +98,9 @@
 		untrack(() => liveSession.micChanged());
 	});
 	let moved: ReturnType<typeof toasts.info> | null = null;
+	// It would lie over the button that starts the next call.
 	$effect(() => {
-		if (!voice.active || moved === null) return;
+		if ((!voice.active && !liveSession.naming) || moved === null) return;
 		toasts.dismiss(moved);
 		moved = null;
 	});
@@ -103,6 +120,18 @@
 			offTaken();
 		};
 	});
+	/** To end the voice of a session ends its call, whichever device holds it. */
+	async function endElsewhere(id: string) {
+		try {
+			const { calls } = await endpoints.voiceCalls();
+			const call = calls.find((c) => c.own && c.session_id === id && !(voice.active && c.conversation === voice.call));
+			if (!call) return;
+			await endpoints.endVoiceCall({ conversation: call.conversation, device: browserLabel() });
+		} catch (err) {
+			if (!(err instanceof ApiError && err.status === 404)) toasts.error(m.voice_elsewhere_failed());
+		}
+		await qc.invalidateQueries({ queryKey: qk.voiceCalls });
+	}
 	// Its words are in its conversation, as any voice note.
 	$effect(() => {
 		liveSession.onUnheard = (names, first) =>
@@ -116,6 +145,10 @@
 				run: back
 			});
 		};
+		liveSession.onLeft = (id) => void endElsewhere(id);
+		liveSession.onEndedFrom = (device) => {
+			moved = toasts.info(device ? m.voice_ended_from({ device }) : m.voice_ended_from_unknown(), 0);
+		};
 		liveSession.onNotSent = () => toasts.error(m.voice_not_sent());
 		liveSession.onUndelivered = (id, text) => {
 			addToMessage(id, text);
@@ -127,6 +160,8 @@
 		};
 		return () => {
 			liveSession.onAway = null;
+			liveSession.onLeft = null;
+			liveSession.onEndedFrom = null;
 			liveSession.onNotSent = null;
 			liveSession.onUndelivered = null;
 			liveSession.onUnheard = null;
@@ -155,6 +190,15 @@
 		};
 	});
 
+	/** Voice ended on another device takes its bubble away here too. */
+	const SAME_ELSEWHERE_MS = 10_000;
+	const anyBubble = $derived(settings.voice.sessions.length > 0);
+	$effect(() => {
+		if (!anyBubble) return;
+		const look = setInterval(() => document.hidden || settings.resync(), SAME_ELSEWHERE_MS);
+		return () => clearInterval(look);
+	});
+
 	const words = $derived(liveSession.talk.words);
 	const addressee = $derived(
 		words && !isOnScreen(words.session)
@@ -162,11 +206,26 @@
 			: undefined
 	);
 	const live = $derived(!!config.data && voiceCaps(config.data).live);
+	const reading = $derived(soundsAloud() || voice.reading);
+	function stopReading() {
+		if (voice.reading) voice.stopReading();
+		stopAloud();
+	}
 </script>
 
-{#if liveSession.active}
+{#if liveSession.active || reading}
 	{#key locale.current}
-		<LiveVoiceModalMute {voice} />
+		<LiveVoiceModalMute {voice} {reading} onstop={stopReading} />
+	{/key}
+{/if}
+{#if reading}
+	{#key locale.current}
+		<VoiceStop raised={live && !!words} onstop={stopReading} />
+	{/key}
+{/if}
+{#if live}
+	{#key locale.current}
+		<VoiceElsewhere raised={reading || !!words} />
 	{/key}
 {/if}
 {#if live && words}
@@ -177,7 +236,7 @@
 		<VoiceNameSheet session={liveSession} id={liveSession.naming.id} title={liveSession.naming.title} />
 	{/key}
 {/if}
-{#if live && settings.voice.sessions.length}
+{#if liveSession.active || (live && settings.voice.sessions.length)}
 	{#key locale.current}
 		<VoiceBubbles session={liveSession} />
 	{/key}

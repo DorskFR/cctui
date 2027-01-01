@@ -38,8 +38,9 @@ async fn a_sealed_draft_launches_with_scheduling_off() {
     let meta = stored_metadata(&pool, &id).await;
     assert!(meta.get(DRAFT_SEALED_PROMPT).is_some(), "{meta}");
 
-    let launched =
-        super::launch_stored_draft(&state, &ctx, &id, std::collections::BTreeMap::new()).await;
+    let start = super::DraftStart::New(uuid::Uuid::new_v4());
+    let env = std::collections::BTreeMap::new();
+    let launched = super::launch_stored_draft(&state, &ctx, &id, env, start).await;
     if let Err(err) = launched {
         assert_ne!(err.message(), DRAFT_UNSEALABLE, "the sealed prompt must open");
     }
@@ -81,6 +82,7 @@ async fn a_saved_and_edited_draft_row_holds_no_plaintext() {
         cctui_server_sessions::routes::sessions::update_draft(
             State(state.clone()),
             Extension(ctx.clone()),
+            None,
             Path(id.clone()),
             Json(request(&machine, prompt)),
         )
@@ -152,6 +154,7 @@ async fn a_draft_env_is_sealed_write_only_and_edited_per_key() {
         cctui_server_sessions::routes::sessions::update_draft(
             State(state.clone()),
             Extension(ctx.clone()),
+            None,
             Path(id.clone()),
             Json(req),
         )

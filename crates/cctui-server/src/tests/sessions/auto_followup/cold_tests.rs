@@ -108,6 +108,7 @@ fn scheduled(
         session_status: Some("active".into()),
         session_tempo: None,
         claim_token: Uuid::nil(),
+        origin: None,
     }
 }
 
@@ -122,6 +123,7 @@ async fn park_ask(f: &Fixture, sid: &str) {
         }])),
         preamble: None,
         received_at: chrono::Utc::now(),
+        prompt_id: None,
     });
 }
 

@@ -10,23 +10,29 @@ pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
 const REAP_AFTER_SECS: f64 = 600.0;
 
 #[tracing::instrument(target = "otel", skip_all)]
-async fn stamp(pool: &PgPool, pod: &str, sessions: &[String]) -> Result<(), sqlx::Error> {
+async fn stamp<S: SessionsContext>(state: &S, sessions: &[String]) -> Result<(), sqlx::Error> {
+    let attended: Vec<bool> = sessions.iter().map(|s| state.bus().attended(s)).collect();
     sqlx::query(
-        "INSERT INTO session_viewers (session_id, pod, seen_at) \
-         SELECT unnest($1::text[]), $2, now() \
-         ON CONFLICT (session_id, pod) DO UPDATE SET seen_at = now()",
+        "INSERT INTO session_viewers (session_id, pod, attended, seen_at) \
+         SELECT s, $2, a, now() FROM unnest($1::text[], $3::bool[]) AS t(s, a) \
+         ON CONFLICT (session_id, pod) DO UPDATE SET attended = EXCLUDED.attended, seen_at = now()",
     )
     .bind(sessions)
-    .bind(pod)
-    .execute(pool)
+    .bind(state.presence_pod())
+    .bind(attended)
+    .execute(state.pool())
     .await?;
     Ok(())
 }
 
-/// A socket on this pod opened `session_id`: call on the 0→1 edge.
-pub async fn opened<S: SessionsContext>(state: &S, session_id: &str) {
-    if let Err(err) = stamp(state.pool(), state.presence_pod(), &[session_id.to_owned()]).await {
-        tracing::warn!(%err, %session_id, "session viewer stamp failed");
+/// Sockets on this pod opened these sessions, or somebody came to one or left it.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn changed<S: SessionsContext>(state: &S, sessions: &[String]) {
+    if sessions.is_empty() {
+        return;
+    }
+    if let Err(err) = stamp(state, sessions).await {
+        tracing::warn!(%err, ?sessions, "session viewer stamp failed");
     }
 }
 
@@ -49,7 +55,7 @@ pub async fn heartbeat<S: SessionsContext>(state: &S) {
     let held = state.bus().viewed_sessions();
     let pod = state.presence_pod();
     if !held.is_empty()
-        && let Err(err) = stamp(state.pool(), pod, &held).await
+        && let Err(err) = stamp(state, &held).await
     {
         tracing::warn!(%err, "session viewer heartbeat failed");
     }

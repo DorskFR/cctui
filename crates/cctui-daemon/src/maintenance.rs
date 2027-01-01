@@ -32,7 +32,7 @@ const IDLE_POLL: Duration = Duration::from_millis(100);
 /// adapter's command channel.
 #[must_use]
 pub const fn is_maintenance(command: &AdapterCommand) -> bool {
-    matches!(command, AdapterCommand::Remove { .. })
+    matches!(command, AdapterCommand::Remove { .. } | AdapterCommand::Purge { .. })
 }
 
 /// Sender side of an adapter's maintenance lane. Cheap to clone.

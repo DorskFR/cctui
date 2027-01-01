@@ -335,6 +335,7 @@ pub mod tests {
         cctui_server_sessions::routes::sessions::archive_session(
             State(state.clone()),
             user_ctx(uid),
+            None,
             Path(sid.clone()),
             Query(cctui_server_sessions::routes::sessions::ArchiveQuery::default()),
         )

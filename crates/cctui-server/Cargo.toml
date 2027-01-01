@@ -67,6 +67,7 @@ cctui-server-extras = { workspace = true, features = ["test-support"] }
 cctui-server-kernel = { workspace = true, features = ["test-support"] }
 cctui-server-blobs = { workspace = true, features = ["test-support"] }
 cctui-server-search = { workspace = true, features = ["test-support"] }
+cctui-server-voice = { workspace = true, features = ["test-support"] }
 cctui-server-sessions = { workspace = true, features = ["test-support"] }
 reqwest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

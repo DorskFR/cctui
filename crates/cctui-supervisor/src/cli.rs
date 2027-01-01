@@ -111,6 +111,11 @@ pub struct Cli {
     #[arg(long)]
     pub strict: bool,
 
+    /// Refuse to start on a kernel that can't keep the payload's signals inside (Landlock's
+    /// signal scope, Linux 6.12), instead of warning. For a workflow guard of the payload's uid.
+    #[arg(long = "require-signal-scope")]
+    pub require_signal_scope: bool,
+
     /// Skip the seccomp filter (debugging only).
     #[arg(long = "no-seccomp")]
     pub no_seccomp: bool,

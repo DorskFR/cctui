@@ -2,11 +2,37 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::keepalive::at_rest_sql;
+use crate::keepalive::{at_rest_sql, turn_cut_off_sql};
 use crate::outbox::{CLAIM_LEASE_SECS, MAX_ATTEMPTS, Retry, retry_after_failure};
 
 /// The most events of one turn on a lane without a preset, which sets its own.
 pub const MAX_BATCH: i64 = 20;
+
+/// An event can start a follow-up for 24 hours after its scheduled delivery. What a person
+/// wrote has no such limit.
+pub(crate) const FOLLOWUP_MAX_AGE: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+
+pub(crate) fn followup_is_fresh(deliver_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    deliver_at >= now - FOLLOWUP_MAX_AGE
+}
+
+pub(super) fn batch_followup_is_fresh(events: &[BatchEvent]) -> bool {
+    let now = Utc::now();
+    events.iter().all(|event| {
+        event.source == super::Source::Human.as_str() || followup_is_fresh(event.not_before, now)
+    })
+}
+
+/// Why an event that was too old is `dead`.
+pub const OVERDUE: &str = "more than 24 hours past its delivery time, and delivering it would \
+     start a follow-up of an archived session. Retry it to send it anyway.";
+
+/// SQL: delivering event `e` would start a follow-up it is too old for: its session is
+/// archived or gone. In a live session it still counts, also in a live follow-up. A batch
+/// tried before is left to its delivery, which first looks whether that attempt landed.
+const OVERDUE_SQL: &str = "e.source <> 'human' AND e.batch_id IS NULL \
+    AND e.not_before < now() - $1::bigint * interval '1 second' \
+    AND (s.status = 'archived' OR (s.id IS NULL AND l.key LIKE 'session:%'))";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ClaimedLane {
@@ -31,6 +57,7 @@ pub struct BatchEvent {
     pub attempts: i32,
     pub batch_id: Uuid,
     pub created_at: DateTime<Utc>,
+    pub not_before: DateTime<Utc>,
     pub claim_token: Uuid,
 }
 
@@ -88,13 +115,86 @@ macro_rules! passes_a_question_sql {
 
 /// SQL: event `e` is a message the user scheduled, and session `s` only counts as
 /// ended because its machine is away. It is revived when the machine is back, so
-/// the message waits, but not for ever: after a week it fails like any other.
+/// the message waits, but not for ever: after a week it fails like any other. One
+/// that approves a change waits only once that is made.
 macro_rules! waits_for_the_machine_sql {
     () => {
         "COALESCE(e.source = 'human' AND e.payload->>'kind' = 'scheduled_message' \
             AND e.not_before > now() - interval '7 days' \
-            AND s.status = 'ended' AND s.end_reason IN ('daemon_lost', 'machine_offline'), false)"
+            AND s.status = 'ended' AND s.end_reason IN ('daemon_lost', 'machine_offline') \
+            AND NOT EXISTS (SELECT 1 FROM schedule_proposals p WHERE p.answer_event = e.id \
+                              AND p.approved AND p.settled_at IS NULL), false)"
     };
+}
+
+/// SQL: event `e` is a person's answer to an item of the "needs you" list, and session `s`
+/// has no prompt open. The page shows it as sent, so it goes into a running turn.
+macro_rules! answers_an_item_sql {
+    () => {
+        "(COALESCE(e.source = 'human' AND e.payload->>'origin' = 'user_action', false) \
+          AND NOT EXISTS (SELECT 1 FROM open_prompts q WHERE q.session_id = s.id))"
+    };
+}
+
+/// Apply the same gate when taking the lane and when taking its events. A turn
+/// can start after the lane was taken, including in an inactive session whose
+/// daemon has not sent a fresh heartbeat yet. A turn that was cut off holds nothing,
+/// whatever state the session reported last. An open prompt is as quiet as one, and
+/// everything waits for its answer: typed into it, an event would dismiss it.
+macro_rules! can_take_event_sql {
+    () => {
+        concat!(
+            "(NOT ",
+            waits_for_the_machine_sql!(),
+            " AND (s.id IS NULL OR s.status IN ('ended', 'archived', 'failed') \
+                OR (s.status = 'inactive' AND ",
+            turn_cut_off_sql!(),
+            " AND NOT EXISTS (SELECT 1 FROM open_prompts q WHERE q.session_id = s.id)) \
+                OR (s.soft_limit_reason IS NULL AND (",
+            answers_an_item_sql!(),
+            " OR ",
+            at_rest_sql!(),
+            " AND (s.status = 'inactive' OR ",
+            turn_cut_off_sql!(),
+            " OR NOT ",
+            busy_or_asking_sql!(),
+            " OR ",
+            passes_a_question_sql!(),
+            ")))))"
+        )
+    };
+}
+
+/// Dead-letters what is too old to start a follow-up, before the lanes are taken, so that
+/// it neither waits unseen nor takes a fresh event of its lane down with it. The lanes, one
+/// batch for each.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn drop_overdue(pool: &PgPool, filter: LaneFilter) -> sqlx::Result<Vec<(Uuid, Uuid)>> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH overdue AS ( \
+            SELECT e.id, e.lane_id FROM inbox_events e \
+            JOIN inbox_lanes l ON l.id = e.lane_id \
+            LEFT JOIN sessions s ON s.id = l.session_id \
+            WHERE e.status = 'pending' AND NOT l.paused \
+              AND (l.claimed_until IS NULL OR l.claimed_until < now()) \
+              AND ($2::uuid IS NULL OR l.id = $2) \
+              AND ($3::uuid IS NULL OR s.machine_uuid = $3) \
+              AND {OVERDUE_SQL} \
+            FOR UPDATE OF e SKIP LOCKED), \
+         batches AS ( \
+            SELECT lane_id, gen_random_uuid() AS batch_id FROM overdue GROUP BY lane_id), \
+         dropped AS ( \
+            UPDATE inbox_events e SET status = 'dead', last_error = $4, batch_id = b.batch_id \
+            FROM overdue o JOIN batches b ON b.lane_id = o.lane_id WHERE e.id = o.id \
+            RETURNING e.lane_id, e.batch_id) \
+         SELECT DISTINCT lane_id, batch_id FROM dropped",
+    )))
+    .bind(FOLLOWUP_MAX_AGE.num_seconds())
+    .bind(filter.lane)
+    .bind(filter.machine)
+    .bind(OVERDUE)
+    .fetch_all(pool)
+    .await
 }
 
 /// The outer lease predicate is what keeps two replicas from both winning a lane.
@@ -110,22 +210,12 @@ const CLAIM_LANES_SQL: &str = concat!(
           AND ($3::uuid IS NULL OR s.machine_uuid = $3) \
           AND (l.claimed_until IS NULL OR l.claimed_until < now()) \
           AND EXISTS (SELECT 1 FROM inbox_events e \
-                      WHERE e.lane_id = l.id AND e.status = 'pending' \
-                        AND e.not_before <= now() AND e.next_attempt_at <= now() \
-                        AND NOT ",
-    waits_for_the_machine_sql!(),
+                      WHERE e.lane_id = l.id AND e.status = 'pending' AND e.not_before <= now() \
+                        AND (e.next_attempt_at <= now() \
+                             OR ($3::uuid IS NOT NULL AND s.status = 'queued')) \
+                        AND ",
+    can_take_event_sql!(),
     ") \
-          AND (s.status IN ('ended', 'archived', 'failed', 'inactive') \
-               OR (s.soft_limit_reason IS NULL AND (NOT ",
-    busy_or_asking_sql!(),
-    " OR (EXISTS (SELECT 1 FROM inbox_events e \
-                    WHERE e.lane_id = l.id AND e.status = 'pending' \
-                      AND e.not_before <= now() AND e.next_attempt_at <= now() \
-                      AND ",
-    passes_a_question_sql!(),
-    ") AND ",
-    at_rest_sql!(),
-    ")))) \
           AND (s.status IS DISTINCT FROM 'queued' OR $3::uuid IS NOT NULL \
                OR m.last_seen_at > now() - $4::bigint * interval '1 second') \
         ORDER BY l.claimed_until NULLS FIRST \
@@ -162,20 +252,17 @@ pub async fn claim_lanes(
 ///
 /// Of a session that asks the user something, only the events that need not
 /// wait for the answer.
+/// A new batch says something else than the one its events were in, so it takes no command over.
 const CLAIM_BATCH_SQL: &str = concat!(
     "WITH due AS ( \
         SELECT e.id, e.seq, e.batch_id FROM inbox_events e \
         JOIN inbox_lanes l ON l.id = e.lane_id \
         LEFT JOIN sessions s ON s.id = l.session_id \
-        WHERE e.lane_id = $1 AND e.status = 'pending' \
-          AND e.not_before <= now() AND e.next_attempt_at <= now() \
-          AND NOT ",
-    waits_for_the_machine_sql!(),
-    " AND (NOT ",
-    busy_or_asking_sql!(),
-    " OR s.status IN ('ended', 'archived', 'failed', 'inactive') OR ",
-    passes_a_question_sql!(),
-    ")), \
+        WHERE e.lane_id = $1 AND e.status = 'pending' AND e.not_before <= now() \
+          AND (e.next_attempt_at <= now() OR s.status = 'queued') \
+          AND ",
+    can_take_event_sql!(),
+    "), \
     stranded AS ( \
         SELECT batch_id FROM due WHERE batch_id IS NOT NULL ORDER BY seq LIMIT 1), \
     pick AS ( \
@@ -191,10 +278,11 @@ const CLAIM_BATCH_SQL: &str = concat!(
         FOR UPDATE SKIP LOCKED) \
     UPDATE inbox_events e \
     SET status = 'claimed', batch_id = COALESCE(e.batch_id, $3), claim_token = $5, \
+        command_id = CASE WHEN e.batch_id IS NOT NULL THEN e.command_id END, \
         next_attempt_at = now() + $4::bigint * interval '1 second' \
     FROM pick WHERE e.id = pick.id \
     RETURNING e.seq, e.user_id, e.source, e.body, e.sealed_body, e.parent_session_id, \
-              e.attempts, e.batch_id, e.created_at, e.claim_token"
+              e.attempts, e.batch_id, e.created_at, e.not_before, e.claim_token"
 );
 
 pub async fn claim_batch(pool: &PgPool, lane_id: Uuid) -> sqlx::Result<Vec<BatchEvent>> {
@@ -255,6 +343,46 @@ pub async fn defer(pool: &PgPool, held: Held) -> sqlx::Result<u64> {
     .execute(pool)
     .await
     .map(|done| done.rows_affected())
+}
+
+/// How soon a start that waits for its machine is tried again when nothing says earlier that the
+/// machine is back.
+const WAIT_SECS: i64 = 30;
+
+/// Back to pending without spending an attempt. `Some(machine)` when the machine made a new
+/// connection while the try, begun `tried` ago, held the lane: what woke the lane then found it
+/// taken.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn wait(
+    pool: &PgPool,
+    held: Held,
+    why: &str,
+    tried: std::time::Duration,
+) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query(
+        "UPDATE inbox_events SET status = 'pending', claim_token = NULL, last_error = $3, \
+             next_attempt_at = now() + $4::bigint * interval '1 second' \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
+    )
+    .bind(held.batch_id)
+    .bind(held.token)
+    .bind(why)
+    .bind(WAIT_SECS)
+    .execute(pool)
+    .await?;
+    sqlx::query_scalar(
+        "SELECT s.machine_uuid FROM inbox_events i JOIN inbox_lanes l ON l.id = i.lane_id \
+             JOIN sessions s ON s.id = l.session_id \
+             JOIN events e ON e.machine_id = s.machine_uuid \
+         WHERE i.batch_id = $1 AND i.status = 'pending' AND e.kind = $2 \
+           AND e.occurred_at > now() - make_interval(secs => $3) \
+         LIMIT 1",
+    )
+    .bind(held.batch_id)
+    .bind(cctui_server_kernel::events::kind::MACHINE_DAEMON_CONNECTED)
+    .bind(tried.as_secs_f64())
+    .fetch_optional(pool)
+    .await
 }
 
 /// Each event counts the attempt against its own budget.

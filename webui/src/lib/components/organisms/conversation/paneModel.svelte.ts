@@ -2,6 +2,7 @@ import { untrack } from 'svelte';
 import { useQueryClient } from '@tanstack/svelte-query';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import type { AgentEvent } from '@bindings/AgentEvent';
+import type { SendFollowup } from '@bindings/SendFollowup';
 import {
 	endpoints,
 	useConversation,
@@ -66,6 +67,8 @@ class PaneInputsHolder {
 		this.props = inputs;
 	}
 }
+
+export const TURN_LOST_MS = 15_000;
 
 /** Construct during component init: it reads query context and owns effects. */
 export class PaneModel extends PaneInputsHolder {
@@ -262,6 +265,13 @@ export class PaneModel extends PaneInputsHolder {
 		});
 	}
 
+	/** Sends what the composer of `from` had begun, wherever the view is now. */
+	sendFrom = (from: string, body: string, dictated?: boolean, followup?: SendFollowup) => {
+		const stays = from === this.id || (this.line.members.has(from) && this.line.members.has(this.id));
+		if (stays) this.stream.sendBody(body, dictated, followup);
+		else this.stream.sendElsewhere(from, body, dictated, followup);
+	};
+
 	#effects() {
 		$effect(() => {
 			const sid = this.props.opened.id;
@@ -319,6 +329,16 @@ export class PaneModel extends PaneInputsHolder {
 		});
 		$effect(() => {
 			if (!this.stream.working) untrack(() => this.search.turnEnded());
+		});
+		// A failed turn and a dead session send no end of turn. The list knows, but
+		// it runs behind the events: believe it once nothing has come for a while.
+		$effect(() => {
+			if (!this.stream.working || this.session.bucket === 'working') return;
+			if (this.stream.pendingReplies.size > 0) return;
+			void this.stream.live.length;
+			void this.stream.lastAgentAt;
+			const lost = setTimeout(() => this.stream.turnLost(), TURN_LOST_MS);
+			return () => clearTimeout(lost);
 		});
 		// Older pages and search hits belong to one session; the terminal and
 		// plugin panes survive a head swap.
@@ -388,5 +408,8 @@ export class PaneModel extends PaneInputsHolder {
 	quoteLine = (ln: Line, selection: string | null) => {
 		if (this.archived) return;
 		void this.composer?.insertQuote(selection ?? lineMarkdown(ln));
+	};
+	quoteText = (markdown: string) => {
+		void this.composer?.insertQuote(markdown);
 	};
 }

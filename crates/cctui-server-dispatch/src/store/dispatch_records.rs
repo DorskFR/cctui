@@ -21,7 +21,7 @@ pub const REGISTER_TIMEOUT_MINUTES: i32 = 15;
 const WORKER_LOG_MAX_BYTES: usize = 8 * 1024;
 const WORKER_TEXT_MAX_BYTES: usize = 1024;
 const LIST_LIMIT: i64 = 100;
-const SESSION_FAILURES: &[&str] = &["oom_killed", "crashed", "spawn_failed"];
+pub(crate) const SESSION_FAILURES: &[&str] = &["oom_killed", "crashed", "spawn_failed"];
 const REPLAYABLE_ENV: &[&str] = &["CONTEXT_PACK_URL", "CONTEXT_PACK_REF", "CONTEXT_PACK_SUBDIR"];
 const REPLAYABLE_ENV_MAX_BYTES: usize = 2048;
 const STRIPPED_PAYLOAD_KEYS: &[&str] = &[
@@ -33,6 +33,35 @@ const STRIPPED_PAYLOAD_KEYS: &[&str] = &[
     "notify_secret",
     cctui_proto::worker_env::SERVER_ENV_KEYS_FIELD,
 ];
+
+/// SQL: the job of record `$r` was started again after it. A dispatch names its
+/// job by `dedup_key`; without one, two dispatches are the same job when all
+/// they asked for is the same. Names alone repeat across jobs.
+macro_rules! run_again_since {
+    ($r:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM dispatch_records n WHERE n.created_at > ",
+            $r,
+            ".created_at AND n.outcome <> 'refused' AND n.user_id IS NOT DISTINCT FROM ",
+            $r,
+            ".user_id AND CASE WHEN n.replay->'payload'->>'dedup_key' IS NOT NULL \
+                 AND ",
+            $r,
+            ".replay->'payload'->>'dedup_key' IS NOT NULL \
+                 THEN n.replay->'payload'->>'dedup_key' = ",
+            $r,
+            ".replay->'payload'->>'dedup_key' \
+                 ELSE n.name IS NOT DISTINCT FROM ",
+            $r,
+            ".name AND n.prompt_head IS NOT DISTINCT FROM ",
+            $r,
+            ".prompt_head AND (n.replay->'payload') - 'spawn_capability' = (",
+            $r,
+            ".replay->'payload') - 'spawn_capability' END)"
+        )
+    };
+}
+pub(crate) use run_again_since;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewRecord {
@@ -289,7 +318,8 @@ pub async fn session_holding(
     .await
 }
 
-/// Whether a forwarded, unregistered worker waits in its dispatcher's queue.
+/// Whether a forwarded, unregistered worker waits in its dispatcher's queue,
+/// and what for when the dispatcher says so.
 ///
 /// Leaving the queue starts its registration clock.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, queued = queued))]
@@ -297,17 +327,43 @@ pub async fn set_queued(
     exec: impl PgExecutor<'_>,
     session_id: &str,
     queued: bool,
+    waits_for: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "UPDATE dispatch_records \
-         SET queued = $2, started_at = CASE WHEN $2 THEN started_at ELSE now() END \
-         WHERE session_id = $1 AND outcome = 'forwarded' AND queued <> $2",
+         SET queued = $2, detail = $3, \
+             started_at = CASE WHEN $2 THEN started_at ELSE now() END \
+         WHERE session_id = $1 AND outcome = 'forwarded' \
+           AND (queued <> $2 OR (queued AND detail IS DISTINCT FROM $3))",
     )
     .bind(session_id)
     .bind(queued)
+    .bind(waits_for)
     .execute(exec)
     .await?;
     Ok(done.rows_affected() > 0)
+}
+
+/// Session id, name, repo and what it waits for.
+type WaitingRow = (String, Option<String>, Option<String>, String);
+
+/// The queued workers whose
+/// dispatcher said what they wait for, longest first.
+#[tracing::instrument(target = "otel", skip_all, fields(owner = ?owner))]
+pub async fn waiting_for_room(
+    exec: impl PgExecutor<'_>,
+    owner: Option<Uuid>,
+) -> Result<Vec<WaitingRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT session_id, name, repo, detail FROM dispatch_records \
+         WHERE ($1::uuid IS NULL OR user_id = $1) \
+           AND outcome = 'forwarded' AND queued AND detail IS NOT NULL \
+         ORDER BY created_at LIMIT $2",
+    )
+    .bind(owner)
+    .bind(LIST_LIMIT)
+    .fetch_all(exec)
+    .await
 }
 
 /// A forwarded worker that never registered and whose dispatcher reports the
@@ -767,16 +823,18 @@ pub async fn get(
     .await
 }
 
-/// Claim the record for one re-run; `false` when another already took it.
+/// Claim the record for one re-run; `false` when another already took it, or
+/// when the same job was started again since.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn claim_redispatch(
     exec: impl PgExecutor<'_>,
     session_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    let done = sqlx::query(
-        "UPDATE dispatch_records SET redispatched_as = '' \
-         WHERE session_id = $1 AND redispatched_as IS NULL",
-    )
+    let done = sqlx::query(concat!(
+        "UPDATE dispatch_records r SET redispatched_as = '' \
+             WHERE r.session_id = $1 AND r.redispatched_as IS NULL AND NOT ",
+        run_again_since!("r")
+    ))
     .bind(session_id)
     .execute(exec)
     .await?;
@@ -1339,12 +1397,12 @@ mod tests {
                 .await
                 .unwrap();
             super::set_outcome(&pool, s, "forwarded", None).await.unwrap();
-            assert!(super::set_queued(&pool, s, true).await.unwrap());
+            assert!(super::set_queued(&pool, s, true, None).await.unwrap());
             age(&pool, s, 3 * super::REGISTER_TIMEOUT_MINUTES).await;
         }
-        assert!(!super::set_queued(&pool, &waiting, true).await.unwrap(), "already queued");
+        assert!(!super::set_queued(&pool, &waiting, true, None).await.unwrap(), "already queued");
         for s in [&resumed, &late] {
-            assert!(super::set_queued(&pool, s, false).await.unwrap());
+            assert!(super::set_queued(&pool, s, false, None).await.unwrap());
         }
         age_start(&pool, &late, super::REGISTER_TIMEOUT_MINUTES + 1).await;
 

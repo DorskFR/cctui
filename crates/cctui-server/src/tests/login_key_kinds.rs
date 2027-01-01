@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use cctui_server_kernel::auth::{AuthContext, KeyKind, Principal, Scope, sha256_hex};
+use cctui_server_kernel::auth::{AuthContext, ClientGrant, KeyKind, Principal, Scope, sha256_hex};
 use cctui_server_kernel::context::KernelContext;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -48,6 +48,16 @@ async fn login_sets_a_cookie_only_for_a_human_key() {
         ("dispatcher", KeyKind::Dispatcher),
         ("worker", KeyKind::Worker),
         ("plugin", KeyKind::Plugin("ghreview".to_owned())),
+        (
+            "client",
+            KeyKind::Client(ClientGrant {
+                key_id: Uuid::nil(),
+                label: None,
+                profile_id: Uuid::nil(),
+                machine_id: Uuid::nil(),
+                working_dir: "/w".to_owned(),
+            }),
+        ),
     ];
     for (token, kind) in &kinds {
         state.auth_config().seed_principal(&sha256_hex(token), principal(kind.clone()));
@@ -64,6 +74,7 @@ async fn login_sets_a_cookie_only_for_a_human_key() {
             ("dispatcher", (StatusCode::FORBIDDEN, false)),
             ("worker", (StatusCode::FORBIDDEN, false)),
             ("plugin", (StatusCode::FORBIDDEN, false)),
+            ("client", (StatusCode::FORBIDDEN, false)),
         ]
     );
     assert_eq!(login(&state, "unknown").await, (StatusCode::UNAUTHORIZED, false));

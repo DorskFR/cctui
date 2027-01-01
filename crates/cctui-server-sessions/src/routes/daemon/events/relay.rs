@@ -40,6 +40,7 @@ pub async fn on_relay_event<S: SessionsContext>(
             });
         }
         AdapterEvent::GuardStepState { local_id, state: step } => {
+            crate::guard_step::notice_stuck(state, machine_id, &local_id, &step).await;
             crate::guard_step::record_and_broadcast(state.bus(), local_id, step);
         }
         AdapterEvent::ReplyHeld { command_id, .. } => {
@@ -74,6 +75,10 @@ async fn on_command_result<S: SessionsContext>(
             Ok(false) => {}
             Err(e) => tracing::warn!(%command_id, "handling a refused wake failed: {e}"),
         }
+    } else if let Err(e) =
+        crate::keepalive::wake_arrived(state.pool(), machine_id, command_id).await
+    {
+        tracing::warn!(%command_id, "noting an arrived wake failed: {e}");
     }
     verdict::on_command_result(state, machine_id, command_id, ok, error.as_deref()).await;
     let known = match state.machine_launches_find(&command_id.to_string(), None).await {
@@ -90,6 +95,7 @@ async fn on_command_result<S: SessionsContext>(
         tracing::warn!(%command_id, "refusing foreign machine launch verdict");
         return;
     }
+    let waits = known.as_ref().is_some_and(|launch| launch.state == "prepared");
     let durable = match state
         .machine_launches_verdict(command_id, machine_id, user_id, ok, error.as_deref())
         .await
@@ -101,6 +107,9 @@ async fn on_command_result<S: SessionsContext>(
         }
     };
     let pending = state.pending_commands().remove(&command_id).map(|(_, c)| c);
+    if let Some(session) = state.bus().lending().waited(command_id) {
+        crate::lending::others_speak(state.bus(), &session, None);
+    }
     let mut session_id = pending.as_ref().and_then(|c| {
         c.session_id.clone().or_else(|| c.spawn.as_ref().map(|row| row.session_id.clone()))
     });
@@ -141,6 +150,10 @@ async fn on_command_result<S: SessionsContext>(
         command_id,
         crate::commands::CommandVerdict { ok, error: error.clone() },
     );
+    if waits {
+        // Its queued row is settled by what the daemon said.
+        crate::inbox::deliver::wake_machine(state, machine_id);
+    }
     state.bus().publish_server(ServerEvent::CommandResult {
         command_id: command_id.to_string(),
         ok,

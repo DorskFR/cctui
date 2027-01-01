@@ -47,6 +47,54 @@ describe("settings debounced write", () => {
     expect(put).toHaveBeenCalledTimes(1);
   });
 
+  it("lets go of what the server refused once the page is looked at again", async () => {
+    const get = vi.spyOn(api, "get").mockResolvedValue({ version: 1, revision: "r0", data: {} });
+    put.mockRejectedValueOnce(new ApiError(400, "invalid scrub pattern"));
+    settings.setSessionList({ sort: "name" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(settings.saveError).not.toBeNull();
+
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settings.saveError).toBeNull();
+
+    settings.setSessionList({ density: "compact" });
+    await vi.advanceTimersByTimeAsync(500);
+    const [, body] = put.mock.calls.at(-1) as [string, { data: { sessionList: { sort: string } } }];
+    expect(body.data.sessionList.sort, "is not sent again").not.toBe("name");
+    get.mockRestore();
+  });
+
+  it("saves a later change without the value the server refused before", async () => {
+    type Body = { data: { sessionList: { sort: string; density: string } } };
+    put.mockImplementation(async (_path: string, body: Body) => {
+      if (body.data.sessionList.sort === "name") throw new ApiError(400, "not this one");
+      return { version: 1, revision: "r1", data: body.data };
+    });
+    settings.setSessionList({ sort: "name" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(settings.saveError).toBe("not this one");
+
+    settings.setSessionList({ density: "normal" });
+    await vi.advanceTimersByTimeAsync(500);
+    const [, body] = put.mock.calls.at(-1) as [string, Body];
+    expect(body.data.sessionList.density).toBe("normal");
+    expect(settings.saveStatus).toBe("saved");
+    expect(settings.state.sessionList.density).toBe("normal");
+    expect(settings.state.sessionList.sort).not.toBe("name");
+  });
+
+  it("tells of a value that is refused again, and tries no further", async () => {
+    put.mockRejectedValue(new ApiError(400, "not this one"));
+    settings.setSessionList({ sort: "name" });
+    await vi.advanceTimersByTimeAsync(500);
+    put.mockClear();
+    settings.setSessionList({ density: "compact" });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(put).toHaveBeenCalledTimes(2);
+    expect(settings.saveError).toBe("not this one");
+  });
+
   it("flushes on visibilitychange to hidden", () => {
     settings.setSessionList({ sort: "created" });
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");

@@ -8,9 +8,11 @@
 // singleton's keyed state does NOT re-run on mutation (see ws.svelte.ts header).
 import { untrack } from 'svelte';
 import type { AgentEvent } from '@bindings/AgentEvent';
+import type { AnswerUserActionRequest } from '@bindings/AnswerUserActionRequest';
 import type { SendFollowup } from '@bindings/SendFollowup';
 import type { TodoEntry } from '@bindings/TodoEntry';
 import type { UserAction } from '@bindings/UserAction';
+import type { UserActionAnswered } from '@bindings/UserActionAnswered';
 import type { UserActionStatus } from '@bindings/UserActionStatus';
 import {
 	ws,
@@ -22,6 +24,7 @@ import {
 	type SoftLimitBlock,
 	type ToolBlock
 } from '#lib/ws.svelte.ts';
+import type { Draft } from '#lib/ws/liveText.ts';
 import { traceSend } from '#lib/telemetry.ts';
 import { eventDedup, markLive, parseAsk, parseTodos, todoProgress as deriveTodoProgress } from './format';
 import { resultAnswers } from './lines';
@@ -94,6 +97,8 @@ export class ConversationStream {
 	#opts: StreamOpts;
 
 	live = $state<AgentEvent[]>([]);
+	/** Answers still being written; the finished message takes their place. */
+	drafts = $state.raw<readonly Draft[]>([]);
 	perms = $state<PermReq[]>([]);
 	// Live AskUserQuestion: delivered by the daemon's PreToolUse hook the
 	// instant the form renders. Null when none pending.
@@ -150,6 +155,11 @@ export class ConversationStream {
 
 	constructor(opts: StreamOpts) {
 		this.#opts = opts;
+	}
+
+	/** The draft a finished message was drawn as, if this page saw it written. */
+	draftOf(ts: number, text: string): string | undefined {
+		return ws.draftOf(this.#opts.id(), ts, text);
 	}
 
 	// (Re)subscribe + register listeners for a session. Call from a component
@@ -229,6 +239,9 @@ export class ConversationStream {
 			this.#trackActivity(ev);
 			this.working = workingAfter(this.working, ev);
 			this.lastAgentAt = untrack(() => agentActivityAt(this.lastAgentAt, ev));
+		});
+		const offDrafts = ws.onDrafts(sid, (drafts) => {
+			this.drafts = drafts;
 		});
 		const offEcho = ws.onEcho(sid, (change) => {
 			if ('shown' in change) {
@@ -316,6 +329,7 @@ export class ConversationStream {
 			if (this.#taskRefresh) clearTimeout(this.#taskRefresh);
 			this.#taskRefresh = null;
 			offStream();
+			offDrafts();
 			offEcho();
 			offPerms();
 			offAsk();
@@ -490,12 +504,12 @@ export class ConversationStream {
 	// Create the optimistic echo and hand the send off to the ws singleton (which
 	// owns dispatch + ack timeout + auto-retry). Returns true if the first frame
 	// left the socket.
-	#sendTracked(text: string, dictated: boolean, followup: SendFollowup): boolean {
+	#sendTracked(text: string, dictated: boolean, followup: SendFollowup, typed: boolean): boolean {
 		const turnId = newTurnId();
 		const ts = this.#pushOptimisticReply(dictated ? dictatedPrompt(text) : text, turnId);
 		const id = this.#opts.id();
 		return traceSend('ui.message.send', { 'cctui.session_id': id, 'cctui.dictated': dictated }, () =>
-			ws.trackedSend(id, text, ts, undefined, turnId, dictated || undefined, followup)
+			ws.trackedSend(id, text, ts, undefined, turnId, dictated || undefined, followup, undefined, typed || undefined)
 		);
 	}
 
@@ -516,11 +530,32 @@ export class ConversationStream {
 		}
 	}
 
-	#sendAnswer(span: string, text: string, ts: number, picks: number[][] | null, turnId: string): boolean {
+	#sendAnswer(
+		span: string,
+		text: string,
+		ts: number,
+		picks: number[][] | null,
+		turnId: string,
+		promptId?: string | null
+	): boolean {
 		const id = this.#opts.id();
 		return traceSend(span, { 'cctui.session_id': id, 'cctui.picked': picks !== null }, () =>
-			ws.trackedSend(id, text, ts, picks ?? undefined, turnId)
+			ws.trackedSend(
+				id,
+				text,
+				ts,
+				picks ?? undefined,
+				turnId,
+				undefined,
+				undefined,
+				promptId ?? undefined
+			)
 		);
+	}
+
+	/** The turn ended without saying so: it failed, or the session died in it. */
+	turnLost() {
+		this.working = false;
 	}
 
 	#began() {
@@ -530,12 +565,25 @@ export class ConversationStream {
 
 	// Send a final message body (text + any appended staged-attachment paths).
 	// NB: a free-typed send does NOT dismiss a pending AskUserQuestion.
-	sendBody(text: string, dictated = false, followup: SendFollowup = 'auto') {
+	sendBody(text: string, dictated = false, followup: SendFollowup = 'auto', typed = false) {
 		if (!text || this.#opts.archived()) return;
 		// Sending always jumps to the latest message (classic chat UX).
 		this.#opts.pin();
-		const ok = this.#sendTracked(text, dictated, followup);
+		const ok = this.#sendTracked(text, dictated, followup, typed);
 		if (ok) this.#began();
+		this.#opts.invalidateSessions();
+	}
+
+	/** To a session this view has left: its files were on their way up when it
+	 *  did. The bubble waits there, as that of any message on its way. */
+	sendElsewhere(id: string, text: string, dictated = false, followup: SendFollowup = 'auto') {
+		if (!text) return;
+		const turn_id = newTurnId();
+		const ts = Date.now();
+		ws.recordOptimistic(id, { type: 'reply', content: dictated ? dictatedPrompt(text) : text, ts, turn_id });
+		traceSend('ui.message.send', { 'cctui.session_id': id, 'cctui.dictated': dictated }, () =>
+			ws.trackedSend(id, text, ts, undefined, turn_id, dictated || undefined, followup)
+		);
 		this.#opts.invalidateSessions();
 	}
 
@@ -555,9 +603,12 @@ export class ConversationStream {
 		if (this.#opts.archived()) return;
 		const turnId = newTurnId();
 		const ts = this.#pushOptimisticReply(text, turnId);
+		// A card in the transcript can be answered too: its question is the live
+		// one only if the words agree.
+		const promptId = !qs || qs[0]?.question === this.liveAskQuestions?.[0]?.question ? this.ask?.prompt_id : null;
 		// A false send is parked and goes out on reconnect, so the form locks
 		// either way.
-		const ok = this.#sendAnswer('ui.ask.answer', text, ts, picks, turnId);
+		const ok = this.#sendAnswer('ui.ask.answer', text, ts, picks, turnId, promptId);
 		// Remember the answered questions so the late transcript line never
 		// resurfaces as a fresh form.
 		this.markAsksResolved(qs ?? this.liveAskQuestions, this.ask?.question);
@@ -581,7 +632,7 @@ export class ConversationStream {
 		if (this.#opts.archived()) return;
 		const turnId = newTurnId();
 		const ts = this.#pushOptimisticReply(text, turnId);
-		const ok = this.#sendAnswer('ui.plan.answer', text, ts, picks, turnId);
+		const ok = this.#sendAnswer('ui.plan.answer', text, ts, picks, turnId, this.plan?.prompt_id);
 		const answered = this.plan?.plan ?? null;
 		this.plan = null;
 		ws.clearPlan(this.#opts.id());
@@ -603,6 +654,24 @@ export class ConversationStream {
 		this.softLimit = null;
 		ws.clearSoftLimit(id);
 		this.#opts.invalidateSessions();
+	}
+
+	/** Answers an item. `applied` is false when it was answered before, here or
+	 *  on another device: the list then shows that answer. */
+	async answerUserAction(actionId: string, answer: AnswerUserActionRequest): Promise<UserActionAnswered> {
+		const id = this.#opts.id();
+		const res = await endpoints.answerUserAction(id, actionId, answer);
+		ws.setUserActions(id, res.items);
+		this.#opts.invalidateSessions();
+		return res;
+	}
+
+	async takeBackAnswer(actionId: string): Promise<UserActionAnswered> {
+		const id = this.#opts.id();
+		const res = await endpoints.takeBackAnswer(id, actionId);
+		ws.setUserActions(id, res.items);
+		this.#opts.invalidateSessions();
+		return res;
 	}
 
 	// Tick one "needs you" item as the user. The server answers with the whole

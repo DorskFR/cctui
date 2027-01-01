@@ -32,6 +32,8 @@ pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
 pub enum Inbound {
     Data(String),
     Binary(Vec<u8>),
+    /// The answer to a ping of [`outbound_pump`]'s `pings`.
+    Pong(uuid::Uuid),
     Skip,
     Done,
     Idle,
@@ -97,7 +99,10 @@ where
                             Inbound::Binary(b.to_vec())
                         }
                         Message::Close(_) => Inbound::Done,
-                        _ => Inbound::Skip,
+                        Message::Pong(ping) => {
+                            uuid::Uuid::from_slice(&ping).map_or(Inbound::Skip, Inbound::Pong)
+                        }
+                        Message::Ping(_) => Inbound::Skip,
                     }
                 }
                 Some(Err(_)) | None => Inbound::Done,
@@ -125,10 +130,14 @@ pub enum Leaves {
 /// half-open detector tears the WS down every 60s and flaps forever.
 /// The interval mirrors the daemon's 20s ping cadence and stays
 /// well under both sides' 60s timeouts.
+///
+/// One of `pings` goes out only when `rx` is empty: its pong is the receipt for every
+/// frame queued before it.
 pub async fn outbound_pump<S, C>(
     mut sink: S,
     mut rx: mpsc::Receiver<DaemonFrameDown>,
     mut priority: mpsc::Receiver<DaemonFrameDown>,
+    mut pings: mpsc::Receiver<uuid::Uuid>,
     mut keepalive: Keepalive<C>,
 ) where
     S: futures_util::Sink<Message> + Unpin,
@@ -153,6 +162,11 @@ pub async fn outbound_pump<S, C>(
                 let Some(frame) = frame else { break };
                 let Ok(json) = serde_json::to_string(&frame) else { continue };
                 if !write(&mut sink, Message::Text(json.into())).await {
+                    break;
+                }
+            }
+            Some(ping) = pings.recv() => {
+                if !write(&mut sink, Message::Ping(ping.as_bytes().to_vec().into())).await {
                     break;
                 }
             }
@@ -181,7 +195,7 @@ pub fn decode_inbound(inbound: Inbound) -> Option<DaemonFrameUp> {
         Inbound::Data(text) => parse_frame(text.as_bytes()),
         Inbound::Binary(data) => decode_binary_frame(&data)
             .map(|inner| DaemonFrameUp::Batch { frames: expand_batch(inner) }),
-        Inbound::Skip | Inbound::Done | Inbound::Idle => None,
+        Inbound::Pong(_) | Inbound::Skip | Inbound::Done | Inbound::Idle => None,
     }
 }
 
@@ -243,6 +257,7 @@ pub fn session_scope(frame: &DaemonFrameUp) -> Option<&str> {
                 | AdapterEvent::SessionModel { local_id, .. }
                 | AdapterEvent::PermissionRequest { local_id, .. }
                 | AdapterEvent::PermissionResolved { local_id, .. }
+                | AdapterEvent::HookAsks { local_id, .. }
                 | AdapterEvent::AskQuestion { local_id, .. }
                 | AdapterEvent::AskResolved { local_id }
                 | AdapterEvent::PlanRequest { local_id, .. }
@@ -257,7 +272,8 @@ pub fn session_scope(frame: &DaemonFrameUp) -> Option<&str> {
                 | AdapterEvent::ReplyHeld { local_id, .. }
                 | AdapterEvent::RateLimits { local_id, .. }
                 | AdapterEvent::Todos { local_id, .. }
-                | AdapterEvent::Title { local_id, .. },
+                | AdapterEvent::Title { local_id, .. }
+                | AdapterEvent::Purged { local_id, .. },
             ..
         } => Some(local_id),
         _ => None,
@@ -320,6 +336,7 @@ pub const fn event_kind(event: &AdapterEvent) -> &'static str {
         AdapterEvent::TurnEnd { .. } => "turn_end",
         AdapterEvent::Todos { .. } => "todos",
         AdapterEvent::Title { .. } => "title",
+        AdapterEvent::Purged { .. } => "purged",
         _ => "other",
     }
 }
@@ -338,7 +355,7 @@ mod tests {
         let mut reader = InboundReader::new(&mut stream, timeout, check).await;
         loop {
             match reader.next().await {
-                Inbound::Data(_) | Inbound::Binary(_) | Inbound::Skip => {}
+                Inbound::Data(_) | Inbound::Binary(_) | Inbound::Pong(_) | Inbound::Skip => {}
                 term @ (Inbound::Done | Inbound::Idle) => return term,
             }
         }
@@ -365,7 +382,7 @@ mod tests {
                     seen.push(t);
                     tokio::time::sleep(stall).await;
                 }
-                Inbound::Skip => {}
+                Inbound::Pong(_) | Inbound::Skip => {}
                 Inbound::Idle => panic!("live daemon evicted after {seen:?}"),
                 Inbound::Binary(_) | Inbound::Done => break,
             }
@@ -406,7 +423,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_pump_sends_a_priority_frame_before_the_queued_ones() {
+    async fn the_pump_sends_a_priority_frame_before_the_queued_ones_and_a_ping_after_them() {
         use cctui_proto::adapter::AdapterCommand;
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
         let sink = Box::pin(futures_util::sink::unfold(out_tx, |tx, msg: Message| async move {
@@ -415,6 +432,9 @@ mod tests {
         }));
         let (tx, rx) = mpsc::channel(8);
         let (priority_tx, priority_rx) = mpsc::channel(8);
+        let (pings_tx, pings_rx) = mpsc::channel(8);
+        let ping = uuid::Uuid::new_v4();
+        pings_tx.try_send(ping).unwrap();
         for name in ["a", "b", "c"] {
             tx.try_send(command(AdapterCommand::Rename {
                 local_id: "s1".into(),
@@ -430,7 +450,7 @@ mod tests {
             .unwrap();
         let (keepalive, _) =
             Keepalive::new(DAEMON_KEEPALIVE, cctui_server_kernel::auth::AlwaysHolds);
-        let pump = tokio::spawn(outbound_pump(sink, rx, priority_rx, keepalive));
+        let pump = tokio::spawn(outbound_pump(sink, rx, priority_rx, pings_rx, keepalive));
         let first = tokio::time::timeout(Duration::from_secs(1), out_rx.recv()).await.unwrap();
         let Some(Message::Text(text)) = first else { panic!("expected a text frame") };
         assert!(text.as_str().contains("interrupt"), "{}", text.as_str());
@@ -438,6 +458,11 @@ mod tests {
             let next = tokio::time::timeout(Duration::from_secs(1), out_rx.recv()).await.unwrap();
             assert!(matches!(next, Some(Message::Text(t)) if t.as_str().contains("rename")));
         }
+        let last = tokio::time::timeout(Duration::from_secs(1), out_rx.recv()).await.unwrap();
+        assert!(
+            matches!(last, Some(Message::Ping(p)) if p.as_ref() == ping.as_bytes()),
+            "a ping goes behind every queued frame: its pong is their receipt"
+        );
         drop(tx);
         drop(priority_tx);
         tokio::time::timeout(Duration::from_secs(1), pump).await.unwrap().unwrap();
@@ -483,7 +508,13 @@ mod tests {
             .unwrap();
         let (keepalive, _) =
             Keepalive::new(DAEMON_KEEPALIVE, cctui_server_kernel::auth::AlwaysHolds);
-        let pump = tokio::spawn(outbound_pump(StalledSocket, rx, priority_rx, keepalive));
+        let pump = tokio::spawn(outbound_pump(
+            StalledSocket,
+            rx,
+            priority_rx,
+            mpsc::channel(1).1,
+            keepalive,
+        ));
         tokio::time::timeout(DAEMON_READ_TIMEOUT * 2, pump)
             .await
             .expect("a write that never completes must end the connection")

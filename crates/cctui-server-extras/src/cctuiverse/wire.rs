@@ -382,7 +382,7 @@ pub async fn history<S: ExtrasContext>(
     let (LinkKind::Session, Some(sid)) = (link.kind, link.session_id.as_deref()) else {
         return Err(not_found());
     };
-    if !link.settings.share_transcript {
+    if !link.settings.share_transcript || super::is_kept_apart(state.pool(), sid).await? {
         return Err(AppError::forbidden("transcript not shared"));
     }
     let req: HistoryIn = serde_json::from_slice(&body).unwrap_or_default();
@@ -451,10 +451,11 @@ pub async fn room<S: ExtrasContext>(
         return Err(not_found());
     };
     let name = super::room_name(state.pool(), room_id).await.ok_or_else(not_found)?;
+    let apart = crate::rooms::kept_apart(state.pool(), room_id).await?;
     let mut members: Vec<String> = crate::rooms::members(state.pool(), room_id)
         .await?
         .into_iter()
-        .filter(|m| m.state != "archived")
+        .filter(|m| m.state != "archived" && !apart.contains_key(&m.session_id))
         .map(|m| m.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "session".to_owned()))
         .collect();
     for other in super::room_links(state.pool(), room_id).await? {
@@ -462,16 +463,17 @@ pub async fn room<S: ExtrasContext>(
             members.push(format!("{} (remote)", other.peer_name()));
         }
     }
-    let mut rows: Vec<RoomRow> = sqlx::query_as(
+    let mut rows: Vec<RoomRow> = sqlx::query_as(concat!(
         "SELECT rm.seq, \
                 CASE WHEN rm.sender_session_id IS NOT NULL \
                      THEN COALESCE(NULLIF(btrim(s.session_name), ''), 'session') \
                      ELSE rm.sender_label END, \
                 rm.body, rm.created_at \
            FROM room_messages rm LEFT JOIN sessions s ON s.id = rm.sender_session_id \
-          WHERE rm.room_id = $1 AND rm.created_at >= $3 \
-          ORDER BY rm.seq DESC LIMIT $2",
-    )
+          WHERE rm.room_id = $1 AND rm.created_at >= $3 AND NOT ",
+        cctui_server_kernel::machines_apart!("s.machine_uuid", "NULL::uuid"),
+        " ORDER BY rm.seq DESC LIMIT $2",
+    ))
     .bind(room_id)
     .bind(ROOM_SNAPSHOT)
     .bind(link.activated_at)

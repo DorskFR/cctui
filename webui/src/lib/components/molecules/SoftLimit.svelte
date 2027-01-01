@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { CapBar, Input, Text, Timestamp } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
+	import { SLOT } from '#lib/components/atoms/InlineCode.svelte';
+	import NumberInText from '#lib/components/molecules/NumberInText.svelte';
 	import type { UsagePace } from '#lib/queries/index.ts';
 	import { countdown, paceState, wallInMs } from '#lib/stats/accounts.ts';
 	import {
@@ -16,6 +18,8 @@
 		usdReadout
 	} from './cap-bar.logic';
 	import { UsageReadout } from './usage-readout.svelte';
+
+	const uid = $props.id();
 
 	// One usage window as a cap bar: consumption fill, draggable cap, readout.
 	// The same component renders the read-only usage view (`oncapchange`
@@ -130,7 +134,7 @@
 				value={resets}
 				mode="relative"
 				tone="inherit"
-			/>{/if}{#if paceKind === 'flame'}{' 🔥'}{/if}
+			/>{/if}{#if paceKind === 'flame'}<span class="flame">🔥</span>{/if}
 	</span>
 {/snippet}
 
@@ -162,26 +166,25 @@
 				</label>
 			{/if}
 			{#if !usd}
-				<label class="ctrl">
-					<Text as="span" tone="faint" size="xs">{m.softlimit_pace_label()}</Text>
-					<Input
-						type="number"
-						min="1"
-						max="100"
-						step="0.1"
-						size="sm"
-						mono
-						width="5rem"
-						bind:value={paceCap}
-						invalid={!paceOk(paceCap)}
-						placeholder="e.g. 1.5"
-					/>
-				</label>
+				<NumberInText
+					id="{uid}-pace"
+					text={m.softlimit_pace({ field: SLOT })}
+					min="1"
+					max="100"
+					step="0.1"
+					width="5rem"
+					bind:value={paceCap}
+					invalid={!paceOk(paceCap)}
+					placeholder="e.g. 1.5"
+				/>
 			{/if}
-			<label class="ctrl">
-				<Text as="span" tone="faint" size="xs">{m.softlimit_bypass_label()}</Text>
-				<Input type="number" size="sm" mono width="5rem" bind:value={bypass} placeholder="e.g. 30" />
-			</label>
+			<NumberInText
+				id="{uid}-bypass"
+				text={m.softlimit_bypass({ field: SLOT })}
+				width="5rem"
+				bind:value={bypass}
+				placeholder="e.g. 30"
+			/>
 		</div>
 	{/if}
 </div>
@@ -198,11 +201,15 @@
 		align-items: center;
 		white-space: nowrap;
 	}
-	/* The editor's fields ride one line under the bar, flush right. */
+	.flame {
+		margin-inline-start: var(--sp-1);
+	}
+	/* The editor's fields sit under the bar, flush right. */
 	.controls {
 		display: flex;
+		flex-wrap: wrap;
 		justify-content: flex-end;
-		gap: var(--sp-3);
+		gap: var(--sp-1) var(--sp-3);
 	}
 	.ctrl {
 		display: inline-flex;

@@ -30,16 +30,15 @@ async function call() {
 		mime: () => 'audio/ogg',
 		envelope: async () => null,
 		createAudio: () => {
-			const a = {
+			const a: (typeof audios)[number] = {
 				src: '',
 				blob: '',
 				playbackRate: 1,
 				onended: null,
 				onerror: null,
-				play: async () => {},
+				play: async () => void audios.push(a),
 				pause: () => {}
 			};
-			audios.push(a);
 			return a;
 		},
 		createUrl: () => 'blob:x',
@@ -155,7 +154,7 @@ describe('another session speaks up', () => {
 		h.queue('h', 'Done.');
 		const silent = async (why: string) => {
 			await h.tick(2 * QUIET_MS);
-			expect(h.tones.play, why).not.toHaveBeenCalled();
+			expect(h.tones.play, why).not.toHaveBeenCalledWith('aside', false, expect.any(Number));
 		};
 		h.hear({ type: 'state', state: 'thinking' });
 		await silent('an answer is on its way');
@@ -314,6 +313,44 @@ describe('another session speaks up', () => {
 		h.voice.setOthersSpeak(false);
 		expect(h.voice.sounding?.text).toBe('1-3');
 	});
+
+	describe('the user stops the reading', () => {
+		it('of the one they talk with: the turn goes on and the next answer is read', async () => {
+			const h = await call();
+			h.hear({ type: 'state', state: 'speaking' });
+			h.line('1.0', 'w');
+			h.line('1.1', 'w');
+			expect(h.voice.reading).toBe(true);
+			h.voice.stopReading();
+			h.hear({ type: 'state', state: 'thinking' });
+			expect(h.voice.reading).toBe(false);
+			expect(h.asked('skip')).toHaveLength(1);
+			expect(h.asked('interrupt')).toEqual([]);
+			h.line('1.2', 'w');
+			expect(h.voice.reading, 'the rest of it').toBe(false);
+			expect(h.voice.active).toBe(true);
+			h.line('2.0', 'w');
+			expect(h.voice.sounding?.text).toBe('2.0');
+		});
+
+		it('of another one: neither that nor what waits behind it comes back', async () => {
+			const h = await call();
+			h.queue('h', 'The backup is done. It took an hour.');
+			await h.tick(QUIET_MS + CUE_MS + 1000);
+			expect(h.asked('speak_up')).toHaveLength(1);
+			h.line('1.0', 'h', 1);
+			expect(h.voice.sounding?.session).toBe('h');
+			h.voice.stopReading();
+			expect(h.voice.reading).toBe(false);
+			expect(h.asked('hush')).toHaveLength(1);
+			expect([...h.asked('interrupt'), ...h.asked('skip')], 'the turn of the other goes on').toEqual([]);
+			await h.tick(4 * QUIET_MS);
+			expect(h.asked('speak_up')).toHaveLength(1);
+			h.queue('h', 'And the disk is full.');
+			await h.tick(QUIET_MS + CUE_MS + 1000);
+			expect(h.asked('speak_up')).toHaveLength(2);
+		});
+	});
 });
 
 describe('the voice goes to another device', () => {
@@ -335,7 +372,7 @@ describe('the voice goes to another device', () => {
 		expect(h.asked('unheard')).toEqual([
 			{ type: 'unheard', last: '1-1', queued: [{ id: expect.any(String), session_id: 'h', text: 'Done.', urgent: true }] }
 		]);
-		expect(h.left).toHaveBeenCalledExactlyOnceWith('Chrome · Android');
+		expect(h.left).toHaveBeenCalledExactlyOnceWith('Chrome · Android', false);
 		expect(h.unheard, 'the other device says it').not.toHaveBeenCalled();
 		await h.tick(5 * 60_000);
 		expect(h.sockets).toHaveLength(1);

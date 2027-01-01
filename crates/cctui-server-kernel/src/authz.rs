@@ -101,9 +101,18 @@ pub enum Authz {
     /// A human principal: a user or admin token with `Read`, never a machine,
     /// dispatcher, worker or plugin key.
     Human,
+    /// [`Authz::Human`], or a program with a client key: speech, which holds
+    /// nothing of the user's.
+    HumanOrClient,
     /// [`Authz::Human`] plus a write-class scope ([`WRITE_SCOPES`]): a person's
     /// route that changes accounts, profiles, context or other settings.
     HumanWrite,
+    /// The policy behind it, for a human principal alone; anybody else reads
+    /// the sentence.
+    ByPerson(&'static Self, &'static str),
+    /// [`Authz::ByPerson`], or a program with a client key, which reaches only the
+    /// sessions it started.
+    ByPersonOrClient(&'static Self, &'static str),
     /// A capability gate, no object: `ctx.requires(scope)`.
     Scope(Scope),
     /// A per-object gate checked by [`authorize_resource`].
@@ -118,7 +127,10 @@ impl std::fmt::Debug for Authz {
             Self::Authenticated => write!(f, "Authenticated"),
             Self::Write => write!(f, "Write"),
             Self::Human => write!(f, "Human"),
+            Self::HumanOrClient => write!(f, "HumanOrClient"),
             Self::HumanWrite => write!(f, "HumanWrite"),
+            Self::ByPerson(policy, _) => write!(f, "ByPerson({policy:?})"),
+            Self::ByPersonOrClient(policy, _) => write!(f, "ByPersonOrClient({policy:?})"),
             Self::Scope(s) => write!(f, "Scope({s:?})"),
             Self::Resource(k, a, i) => write!(f, "Resource({k:?}, {a:?}, {i:?})"),
             Self::Custom(_) => write!(f, "Custom(..)"),
@@ -154,7 +166,16 @@ impl Authz {
             Self::Authenticated => can_read(ctx),
             Self::Write => can_read(ctx) && can_write(ctx),
             Self::Human => crate::auth::human_reader(ctx, kind),
+            Self::HumanOrClient => {
+                crate::auth::human_reader(ctx, kind) || crate::auth::client_reader(ctx, kind)
+            }
             Self::HumanWrite => crate::auth::human_reader(ctx, kind) && can_write(ctx),
+            Self::ByPerson(policy, _) => {
+                crate::auth::human_reader(ctx, kind) && policy.permits_scopes(ctx, kind)
+            }
+            Self::ByPersonOrClient(policy, _) => {
+                Self::HumanOrClient.permits_scopes(ctx, kind) && policy.permits_scopes(ctx, kind)
+            }
             Self::Scope(s) => ctx.has(*s),
             Self::Resource(resource, action, _) => {
                 can_read(ctx) && role_permits(ctx, *resource, *action)
@@ -164,7 +185,16 @@ impl Authz {
 
     /// What a caller refused by [`Self::permits_scopes`] lacks.
     fn refusal(&self, ctx: &AuthContext, kind: &KeyKind) -> String {
-        if self.human_only() && !(kind.is_human() && ctx.machine_id.is_none()) {
+        let person = kind.is_human() && ctx.machine_id.is_none();
+        let client = matches!(self, Self::HumanOrClient | Self::ByPersonOrClient(..))
+            && kind.client().is_some();
+        if let Self::ByPerson(_, why) | Self::ByPersonOrClient(_, why) = self
+            && !person
+            && !client
+        {
+            return (*why).to_owned();
+        }
+        if self.human_only() && !person && !client {
             return "a person's key is needed: machine, dispatcher, worker and plugin keys are \
                     refused here"
                 .to_owned();
@@ -189,12 +219,16 @@ impl Authz {
         id: Option<String>,
         pool: Option<&PgPool>,
     ) -> Result<(), StatusCode> {
-        match self {
+        let policy = self.object_policy();
+        match policy {
             Self::Public
             | Self::Authenticated
             | Self::Write
             | Self::Human
+            | Self::HumanOrClient
             | Self::HumanWrite
+            | Self::ByPerson(..)
+            | Self::ByPersonOrClient(..)
             | Self::Scope(_) => Ok(()),
             Self::Resource(kind, action, _id_from) => {
                 // The caller supplies the pool for every `Resource` policy; its
@@ -206,16 +240,33 @@ impl Authz {
         }
     }
 
+    /// What the policy says of the object, whoever has to ask.
+    #[must_use]
+    pub const fn object_policy(&self) -> &Self {
+        match self {
+            Self::ByPerson(policy, _) | Self::ByPersonOrClient(policy, _) => policy,
+            _ => self,
+        }
+    }
+
     const fn id_from(&self) -> Option<IdFrom> {
         match self {
             Self::Resource(_, _, id_from) => Some(*id_from),
+            Self::ByPerson(policy, _) | Self::ByPersonOrClient(policy, _) => policy.id_from(),
             _ => None,
         }
     }
 
     #[must_use]
     pub const fn human_only(&self) -> bool {
-        matches!(self, Self::Human | Self::HumanWrite)
+        matches!(
+            self,
+            Self::Human
+                | Self::HumanOrClient
+                | Self::HumanWrite
+                | Self::ByPerson(..)
+                | Self::ByPersonOrClient(..)
+        )
     }
 
     /// The minimum [`Scope`] advertised in `OpenAPI`/`llms.txt`: `s` for
@@ -225,6 +276,7 @@ impl Authz {
     pub const fn doc_scope(&self) -> Scope {
         match self {
             Self::Scope(s) => *s,
+            Self::ByPerson(policy, _) | Self::ByPersonOrClient(policy, _) => policy.doc_scope(),
             Self::Write
             | Self::HumanWrite
             | Self::Resource(_, Action::Write | Action::Admin, _) => Scope::Spawn,
@@ -617,7 +669,7 @@ async fn enforce_route(
         None => None,
     };
 
-    let pool = match &*policy {
+    let pool = match policy.object_policy() {
         Authz::Resource(..) => Some(
             request
                 .extensions()

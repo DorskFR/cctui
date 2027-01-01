@@ -1,11 +1,27 @@
 import type { SendFollowup } from '@bindings/SendFollowup';
 import { unsent, type UnsentMessage } from './unsent';
+import { newTurnId } from '../turnid';
 import { KeyedListeners, type CommandOutcome, type MessageAck } from './frames';
 
 /** How long to wait for the adapter's delivery result after the server acked
- *  the dispatch. Adapters that never report one leave the send unconfirmed
- *  rather than failed, so a slow agent never invites a duplicate send. */
+ *  the dispatch. Without one the message is not sent, only handed over: the
+ *  server repeats it when the machine connects anew. */
 const DELIVERY_ACK_TIMEOUT_MS = 20_000;
+/** A machine may be away for long, and a message can wait in it for an answer
+ *  to an open prompt. */
+const HANDED_TIMEOUT_MS = 24 * 3600_000;
+const UNCONFIRMED = 'the machine never confirmed that it arrived';
+
+/** The daemon's words for picks whose prompt is no longer the open one
+ *  (`ANSWERED_ALREADY` in cctui-proto). Sent again, they get the same answer. */
+export const ANSWERED_ALREADY = 'this question was answered already';
+/** The daemon's words for a message it may have given to the agent before it
+ *  restarted. It takes that one no more: sending it again is a new message. */
+const CUT_SHORT = 'the daemon restarted while it was delivering this message';
+/** Picks of a prompt without an id, from a daemon that cannot tell a late one. */
+const PICKED_OFFLINE =
+	'not sent: there was no connection, and another question may be open by now. If yours still is, answer it again.';
+
 /**
  * Per-session delivery state. A snapshot the drawer mirrors into
  * component-local `$state` (via `onDelivery`) so the red/Retry affordance and
@@ -37,11 +53,17 @@ interface TrackedSend {
 	 * Carried on every retry so the daemon can drive the real form
 	 * natively instead of dismissing it (which claude records as declined). */
 	askPicks?: number[][];
+	/** The prompt the picks are for; the daemon refuses them for any other. */
+	promptId?: string;
+	/** It was given to the socket once, whether that took it or not. */
+	tried?: boolean;
 	/** the turn's identity, re-sent on every retry so a retried frame the
 	 * server did receive produces the same turn id as the first attempt */
 	turnId?: string;
 	dictated?: boolean;
 	followup?: SendFollowup;
+	/** All of it is the person's own, typed or dictated. */
+	typed?: boolean;
 	/** correlation id of the CURRENT attempt (rotates each retry) */
 	clientMsgId: string;
 	/** attempts dispatched so far (0 before the first dispatch) */
@@ -80,7 +102,9 @@ export interface DeliveryHost {
 		askPicks?: number[][],
 		turnId?: string,
 		dictated?: boolean,
-		followup?: SendFollowup
+		followup?: SendFollowup,
+		promptId?: string,
+		typed?: boolean
 	): boolean;
 	connect(): void;
 	forceReconnect(): void;
@@ -119,16 +143,20 @@ export class DeliveryTracker {
 		askPicks?: number[][],
 		turnId?: string,
 		dictated?: boolean,
-		followup?: SendFollowup
+		followup?: SendFollowup,
+		promptId?: string,
+		typed?: boolean
 	): boolean {
 		const send: TrackedSend = {
 			sid,
 			ts,
 			text,
 			askPicks,
+			promptId,
 			turnId,
 			dictated,
 			followup,
+			typed,
 			clientMsgId: '',
 			attempt: 0,
 			phase: 'pending'
@@ -140,14 +168,16 @@ export class DeliveryTracker {
 
 	/** A message an earlier page could not deliver: red, for the user to send
 	 * again under its old turn id. */
-	restoreSend(sid: string, ts: number, { text, turnId, dictated, followup }: UnsentMessage) {
+	restoreSend(sid: string, ts: number, { text, turnId, dictated, followup, typed, promptId }: UnsentMessage) {
 		const send: TrackedSend = {
 			sid,
 			ts,
 			text,
+			promptId,
 			turnId,
 			dictated,
 			followup,
+			typed,
 			clientMsgId: '',
 			attempt: 0,
 			phase: 'failed',
@@ -169,8 +199,8 @@ export class DeliveryTracker {
 
 	/** Survives this page until the server has it. A picked option does not: its
 	 * question comes back by itself, and might be another one by then. */
-	private keep({ sid, ts, text, turnId, dictated, followup, askPicks }: TrackedSend) {
-		if (!askPicks) unsent.keep(sid, { ts, text, turnId, dictated, followup });
+	private keep({ sid, ts, text, turnId, dictated, followup, typed, askPicks, promptId }: TrackedSend) {
+		if (!askPicks) unsent.keep(sid, { ts, text, turnId, dictated, followup, typed, promptId });
 	}
 
 	/** Manually retry a failed send — resets the attempt counter. */
@@ -179,6 +209,9 @@ export class DeliveryTracker {
 		if (!send) return;
 		this.clearTimer(send);
 		send.attempt = 0;
+		if (send.reason === CUT_SHORT) send.turnId = newTurnId();
+		// Typed words are worth sending also when their question is gone.
+		if (send.reason === ANSWERED_ALREADY && !send.askPicks) send.promptId = undefined;
 		send.reason = undefined;
 		this.dispatch(send);
 	}
@@ -187,6 +220,11 @@ export class DeliveryTracker {
 	 * edit). Drops its timer + ack correlation. */
 	cancelSend(sid: string, ts: number) {
 		this.clearSend(sid, ts);
+	}
+
+	/** Send nothing more of a session by itself; its messages stay, red. */
+	stopSending(sid: string, reason: string) {
+		for (const send of this.sends.get(sid)?.values() ?? []) if (send.timer) this.giveUp(send, reason);
 	}
 
 	/** Forget all tracked sends for a session (e.g. on archive). */
@@ -305,6 +343,9 @@ export class DeliveryTracker {
 	 * ack timeout. A dropped frame (socket down) schedules a backoff retry. */
 	private dispatch(send: TrackedSend): boolean {
 		this.clearTimer(send);
+		const unnamed = send.askPicks && !send.promptId;
+		if (unnamed && send.tried) return this.giveUp(send, PICKED_OFFLINE);
+		send.tried = true;
 		if (this.held) {
 			this.wait(send);
 			this.notifyDelivery(send.sid);
@@ -326,7 +367,9 @@ export class DeliveryTracker {
 			send.askPicks,
 			send.turnId,
 			send.dictated,
-			send.followup
+			send.followup,
+			send.promptId,
+			send.typed
 		);
 		if (!ok) {
 			// A frame that never left the client is not a delivery attempt: the
@@ -335,6 +378,7 @@ export class DeliveryTracker {
 			// into a permanently red message.
 			send.attempt -= 1;
 			this.host.connect();
+			if (unnamed) return this.giveUp(send, PICKED_OFFLINE);
 			this.parkForReconnect(send);
 			return false;
 		}
@@ -365,14 +409,21 @@ export class DeliveryTracker {
 		this.notifyDelivery(send.sid);
 	}
 
+	private giveUp(send: TrackedSend, reason: string): false {
+		this.setHanded(send.sid, send.ts, false);
+		this.clearTimer(send);
+		send.phase = 'failed';
+		send.reason = reason;
+		this.notifyDelivery(send.sid);
+		return false;
+	}
+
 	/** An attempt failed (bad ack, ack timeout, or dropped frame): schedule a
 	 * backoff retry, or give up (red + manual Retry) once attempts are spent. */
 	private onAttemptFailed(send: TrackedSend, reason: string) {
 		this.clearTimer(send);
-		if (send.attempt >= MAX_ATTEMPTS) {
-			send.phase = 'failed';
-			send.reason = reason;
-			this.notifyDelivery(send.sid);
+		if (send.attempt >= MAX_ATTEMPTS || reason === ANSWERED_ALREADY || reason === CUT_SHORT) {
+			this.giveUp(send, reason);
 			return;
 		}
 		send.phase = 'backoff';
@@ -402,15 +453,30 @@ export class DeliveryTracker {
 		// send until the adapter reports it actually delivered, so a reply that
 		// reached the wrong daemon goes red instead of vanishing.
 		this.clearTimer(send);
-		void this.host.awaitCommand(ack.command_id, DELIVERY_ACK_TIMEOUT_MS).then((res) => {
+		const id = ack.command_id;
+		const settle = (res: CommandOutcome, handed: boolean) => {
 			const current = this.sends.get(idx.sid)?.get(idx.ts);
 			if (!current || current.clientMsgId !== ack.client_msg_id) return;
-			if (res.ok || res.timedOut) this.clearSend(idx.sid, idx.ts);
-			else {
+			if (res.ok) this.clearSend(idx.sid, idx.ts);
+			else if (!res.timedOut) {
+				this.setHanded(idx.sid, idx.ts, false);
 				this.keep(current);
 				this.onAttemptFailed(current, res.error ?? 'the agent did not accept the message');
+			} else if (handed) this.giveUp(current, UNCONFIRMED);
+			else {
+				this.setHanded(idx.sid, idx.ts, true);
+				void this.host.awaitCommand(id, HANDED_TIMEOUT_MS).then((late) => settle(late, true));
 			}
-		});
+		};
+		void this.host.awaitCommand(id, DELIVERY_ACK_TIMEOUT_MS).then((res) => settle(res, false));
+	}
+
+	/** The transcript shows these turns: they have arrived, whether their result
+	 *  was heard or not. */
+	arrived(sid: string, turnIds: (string | null)[]) {
+		for (const send of [...(this.sends.get(sid)?.values() ?? [])]) {
+			if (send.turnId && turnIds.includes(send.turnId)) this.clearSend(sid, send.ts);
+		}
 	}
 
 	private clearSend(sid: string, ts: number) {
@@ -421,6 +487,7 @@ export class DeliveryTracker {
 			this.clearTimer(send);
 			if (send.clientMsgId) this.ackIndex.delete(send.clientMsgId);
 			m?.delete(ts);
+			this.setHanded(sid, ts, false);
 		}
 		this.notifyDelivery(sid);
 	}

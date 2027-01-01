@@ -20,7 +20,7 @@ A **dispatcher** is a small service in your cluster. It receives a task from cct
 - Nodes with a Linux kernel that has Landlock. Without it the worker does not start.
 - `kubectl`, `docker` and `jq` on your computer.
 
-The examples use the namespace `cctui-workers` and version `0.36.0`. Use the version of your server for all images.
+The examples use the namespace `cctui-workers` and version `0.37.0`. Use the version of your server for all images.
 
 ## 1. Let the server trust the cluster
 
@@ -44,7 +44,7 @@ If the issuer is a public address, as on EKS, leave out `jwks_file`. Export the 
 ```sh
 kubectl create namespace cctui-workers
 kubectl label namespace cctui-workers pod-security.kubernetes.io/enforce=privileged
-kubectl apply -f https://github.com/DorskFR/cctui/releases/download/v0.36.0/workerprofile-crd.yaml
+kubectl apply -f https://github.com/DorskFR/cctui/releases/download/v0.37.0/workerprofile-crd.yaml
 ```
 
 The label is needed because a short setup container in each pod changes the network rules. The stricter Pod Security levels refuse it. Use the namespace for workers only.
@@ -123,7 +123,7 @@ spec:
       serviceAccountName: cctui-orchestrator
       containers:
         - name: orchestrator
-          image: ghcr.io/dorskfr/cctui-orchestrator:0.36.0
+          image: ghcr.io/dorskfr/cctui-orchestrator:0.37.0
           env:
             - { name: CCTUI_ORCH_TLS_CERT, value: /tls/tls.crt }
             - { name: CCTUI_ORCH_TLS_KEY, value: /tls/tls.key }
@@ -324,7 +324,7 @@ spec:
       serviceAccountName: cctui-dispatcher
       containers:
         - name: dispatcher
-          image: ghcr.io/dorskfr/cctui-dispatcher-kube:0.36.0
+          image: ghcr.io/dorskfr/cctui-dispatcher-kube:0.37.0
           env:
             - { name: CCTUI_DISPATCHER_CONFIG, value: /config/dispatcher.toml }
           volumeMounts:
@@ -342,13 +342,13 @@ The dispatcher shows as **connected** under **Settings › Dispatchers**.
 The image `ghcr.io/dorskfr/cctui-worker` contains no agent and cannot run a task alone. The repository has an example that adds Claude Code and Codex:
 
 ```sh
-git clone --branch v0.36.0 https://github.com/DorskFR/cctui
+git clone --branch v0.37.0 https://github.com/DorskFR/cctui
 cd cctui
 docker build \
-  --build-arg BASE_IMAGE=ghcr.io/dorskfr/cctui-worker:0.36.0 \
-  -t registry.example.com/acme/cctui-worker:0.36.0 \
+  --build-arg BASE_IMAGE=ghcr.io/dorskfr/cctui-worker:0.37.0 \
+  -t registry.example.com/acme/cctui-worker:0.37.0 \
   deploy/examples/worker-agents
-docker push registry.example.com/acme/cctui-worker:0.36.0
+docker push registry.example.com/acme/cctui-worker:0.37.0
 ```
 
 `--build-arg WITH_OPENCODE=1` adds opencode. For other agents and your own tools, see the [example](https://github.com/DorskFR/cctui/tree/main/deploy/examples/worker-agents). Keep the entrypoint of the base image.
@@ -370,7 +370,7 @@ metadata:
   name: default
   namespace: cctui-workers
 spec:
-  image: registry.example.com/acme/cctui-worker:0.36.0
+  image: registry.example.com/acme/cctui-worker:0.37.0
   posture: nonroot
   serviceAccountName: cctui-worker
   dnsResolver: <cluster DNS address>
@@ -461,10 +461,15 @@ Open **Activity** in the account menu and set **Kind** to **Dispatch**. **Detail
 | `preflight: …`                         | A network block does not work, or the pod cannot reach the server. The text names the test |
 | `reading WorkerProfile …`              | The profile does not exist in the namespace                                                |
 | `ImagePullBackOff`                     | The cluster cannot pull the image                                                          |
-| `pod pending for …`                    | No node has room, or none matches the profile                                              |
+| `no room for …`                        | No node had enough memory, processor time or disk space for four hours. Add room, or lower `resources.requests` |
+| `pod pending for …`                    | The pod could not start within five minutes for another reason, for example no node matches the profile |
 | Out of memory                          | Raise `resources.limits.memory`                                                            |
 
 If a Job exists but no pod, a webhook refused it. `kubectl -n cctui-workers describe job <name>` shows why.
+
+Stopped jobs are also one entry in the bell. Open it to run them again or to dismiss them. A job that had already pushed or posted says so.
+
+The mark of the guard at the top of a session opens the list of what it refused, or would refuse while it only watches. Tick rows to copy finished lines for `[allowed]`.
 
 ## Limits and clean-up
 
@@ -475,7 +480,7 @@ If a Job exists but no pod, a webhook refused it. `kubectl -n cctui-workers desc
 - Archiving the session of a running worker stops it.
 - An admin can limit what a user may dispatch: **Users & keys**, the user, **Dispatch policy**.
 
-To upgrade, update the server first, then apply the new resource type, then update the orchestrator, the dispatcher and your worker image to the same version.
+To upgrade, first run `cctui-guard upgrade-check` on each of your context packs. It names the steps that 0.37.0 changes, see the [guide of the guard](https://github.com/DorskFR/cctui/blob/main/crates/cctui-guard/README.md#before-an-update-to-0370). Then update the server, apply the new resource type, and update the orchestrator, the dispatcher and your worker image to the same version.
 
 To remove everything, remove the dispatcher in cctui and delete the parts in the cluster:
 

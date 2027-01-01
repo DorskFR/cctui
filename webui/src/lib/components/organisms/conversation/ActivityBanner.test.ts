@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { SessionOutcome } from '@bindings/SessionOutcome';
+vi.mock('./SessionEventsPanel.svelte', async () => await import('./SessionEventsPanel.stub.svelte'));
 import ActivityBanner from './ActivityBanner.svelte';
 import type { ConversationStream } from './stream.svelte';
 
@@ -36,6 +37,7 @@ const render = (
 		waitingSince?: number | null;
 		outcome?: SessionOutcome | null;
 		lines?: { role: string; text?: string; ts: number }[];
+		sessionId?: string;
 	} = {}
 ) => {
 	comp = mount(ActivityBanner, { target: document.body, props: { stream: s, archived, ...extra } });
@@ -53,6 +55,24 @@ describe('ActivityBanner', () => {
 		// The stale line must not leak into the idle banner.
 		expect(text()).not.toContain('Committing the bootstrap.');
 		expect(document.querySelector('.sub')).toBeNull();
+	});
+
+	it('opens the events of the session from the resting line, and closes them again', () => {
+		render(stream(), false, { sessionId: 's1' });
+		const b = document.querySelector<HTMLButtonElement>('[data-testid="events-toggle"]');
+		expect(b?.getAttribute('aria-expanded')).toBe('false');
+		expect(document.querySelector('[data-testid="events-stub"]')).toBeNull();
+		b?.click();
+		flushSync();
+		expect(document.querySelector('[data-testid="events-stub"]')?.textContent).toBe('s1');
+		b?.click();
+		flushSync();
+		expect(document.querySelector('[data-testid="events-stub"]')).toBeNull();
+	});
+
+	it('is no button while the agent works', () => {
+		render(stream({ working: true }), false, { sessionId: 's1' });
+		expect(document.querySelector('[data-testid="events-toggle"]')).toBeNull();
 	});
 
 	it('renders nothing at all for an archived session', () => {
@@ -159,6 +179,18 @@ describe('ActivityBanner', () => {
 		expect(el?.getAttribute('data-journey-key')).toBe('waiting');
 		expect(text()).toContain('Waiting for you · 19m');
 		expect(text()).not.toContain('Idle');
+	});
+
+	it('beside what waits for the user the line says since when it is idle, and only the words open it', () => {
+		const outcome = {
+			id: 'o', session_id: 's', dispatch_id: null, turn_seq: null, status: 'needs_input', headline: 'Which one?',
+			body: null, evidence: [], source: 'tool', created_at: new Date().toISOString()
+		} as unknown as SessionOutcome;
+		render(stream(), false, { needsInput: true, waitingSince: Date.now() - 3 * 60_000, outcome });
+		expect(document.querySelector('.activity .status')?.textContent?.trim()).toBe('Idle · 3m');
+		const buttons = [...document.querySelectorAll('.activity button')];
+		expect(buttons.map((b) => b.textContent?.trim())).toEqual(['Waiting for you']);
+		expect(buttons[0].contains(document.querySelector('.activity .status'))).toBe(false);
 	});
 
 	it('shows the waiting state without an age when the wait start is unknown', () => {

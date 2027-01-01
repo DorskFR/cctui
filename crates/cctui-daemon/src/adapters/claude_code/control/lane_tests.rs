@@ -63,6 +63,7 @@ fn live(d: &mut Driver, short: &str) -> String {
         model: None,
         effort: None,
         source: None,
+        version: None,
         started_at: None,
         asking: false,
     };
@@ -80,6 +81,7 @@ fn reply(local_id: &str, text: &str) -> (AdapterCommand, uuid::Uuid) {
         env: BTreeMap::new(),
         command_id: Some(id),
         turn_id: None,
+        prompt_id: None,
     };
     (cmd, id)
 }
@@ -367,6 +369,118 @@ async fn a_peer_message_that_waits_in_its_lane_outlives_the_daemon() {
     assert!(!kept(&session), "called off with its session");
 }
 
+/// The daemon stops while messages wait, and nobody else has them any more: its server restarts
+/// first at every release. What it has not begun to type is delivered by the next one, in order. What
+/// stands in the input line may still be sent from there.
+#[tokio::test]
+async fn messages_not_typed_yet_are_delivered_by_the_next_daemon() {
+    use crate::replyledger::{Repeat, repeated};
+    for (short, typed) in [("fafafafa", false), ("fbfbfbfb", true)] {
+        let (mut d, _rx) = driver();
+        let _keys = worker_with_a_prompt(&d, 9);
+        let session = live(&mut d, short);
+        if !typed {
+            d.last_status.get_mut(short).unwrap().tempo = Some("blocked".into());
+        }
+        let events = d.events.clone();
+        let mut ids = Vec::new();
+        // Of one line, the worker sends it off by itself.
+        let first = if typed { "line one\nline two" } else { "line one" };
+        for text in [first, "line three", "line four"] {
+            let (mut cmd, id) = reply(&session, text);
+            if let AdapterCommand::Reply { env, .. } = &mut cmd {
+                env.insert("ANTHROPIC_AUTH_TOKEN".into(), "cctui_s_secret".into());
+            }
+            assert_eq!(repeated(id), None);
+            d.route_command(&events, cmd).await;
+            ids.push(id);
+        }
+        finish_next_lane(&mut d).await;
+        assert!(d.lanes.is_waiting(&session));
+        d.shutdown.cancel();
+        d.leave_waiting().await;
+        let store = d.cfg.jobs_root.with_file_name("waiting-replies.json");
+        let kept = std::fs::read_to_string(&store).unwrap();
+        assert!(!kept.contains("secret"), "no token on disk");
+
+        let (mut next, mut rx) = driver();
+        next.waiting_replies =
+            Arc::new(super::waiting_replies::WaitingReplies::open(Some(store.clone())));
+        assert_eq!(repeated(ids[1]), Some(Repeat::Working), "a repeat is not refused");
+        let ops = fake_daemon(&next, "nobody", Arc::default());
+        assert_eq!(live(&mut next, short), session);
+        let events = next.events.clone();
+        next.deliver_left(&events).await;
+        assert!(!store.exists(), "once");
+        let left = &ids[usize::from(typed)..];
+        for id in left {
+            assert_eq!(next_result(&mut next, &mut rx).await, *id);
+        }
+        let texts: Vec<String> = ops_for(&ops, short)
+            .into_iter()
+            .filter(|(op, _)| op == "reply")
+            .map(|(_, text)| text)
+            .collect();
+        let all = ["line one", "line three", "line four"];
+        assert_eq!(texts, all[usize::from(typed)..], "{short}");
+        assert!(next.waiting_replies.take().is_empty());
+    }
+}
+
+/// The Claude daemon answers, but its list fails: the messages wait for it a while, not for good.
+#[tokio::test]
+async fn left_messages_do_not_wait_for_a_list_that_keeps_failing() {
+    let (mut d, mut rx) = driver();
+    let ops = fake_daemon(&d, "nobody", Arc::default());
+    let session = live(&mut d, "fdfdfdfd");
+    let store = d.cfg.jobs_root.with_file_name("waiting-replies.json");
+    let (left, left_id) = reply(&session, "left behind");
+    std::fs::write(&store, serde_json::to_vec(&[left]).unwrap()).unwrap();
+    d.waiting_replies = Arc::new(super::waiting_replies::WaitingReplies::open(Some(store)));
+    let (new, new_id) = reply(&session, "a new one");
+    assert!(d.waiting_replies.behind(new).is_none(), "it lines up");
+
+    let events = d.events.clone();
+    d.after_poll(&events, false).await;
+    assert!(ops_for(&ops, "fdfdfdfd").is_empty(), "the next list may succeed");
+    d.left_until = Instant::now();
+    d.after_poll(&events, false).await;
+    assert_eq!(next_result(&mut d, &mut rx).await, left_id);
+    assert_eq!(next_result(&mut d, &mut rx).await, new_id);
+}
+
+/// An option picked in a card is a bare number: after a restart it could land on another question.
+#[tokio::test]
+async fn a_picked_option_does_not_wait_for_the_next_daemon() {
+    let (mut d, mut rx) = driver();
+    let _keys = worker_with_a_prompt(&d, 9);
+    let session = live(&mut d, "fcfcfcfc");
+    d.last_status.get_mut("fcfcfcfc").unwrap().tempo = Some("blocked".into());
+    let events = d.events.clone();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (mut cmd, id) = reply(&session, "Yes");
+        if let AdapterCommand::Reply { ask_picks, .. } = &mut cmd {
+            *ask_picks = Some(vec![vec![0]]);
+        }
+        d.route_command(&events, cmd).await;
+        ids.push(id);
+    }
+    finish_next_lane(&mut d).await;
+    d.shutdown.cancel();
+    d.leave_waiting().await;
+    assert!(!d.cfg.jobs_root.with_file_name("waiting-replies.json").exists());
+    let mut told = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AdapterEvent::CommandResult { command_id, ok: false, .. } = event {
+            told.push(command_id);
+        }
+    }
+    ids.sort_unstable();
+    told.sort_unstable();
+    assert_eq!(told, ids, "the page shows both red");
+}
+
 /// The next command that reports, with the lanes served meanwhile.
 async fn next_result(d: &mut Driver, rx: &mut mpsc::Receiver<AdapterEvent>) -> uuid::Uuid {
     let events = d.events.clone();
@@ -418,7 +532,7 @@ async fn a_removal_drops_every_message_before_it() {
 /// behind the message.
 #[tokio::test]
 async fn an_answer_reaches_its_question_past_a_waiting_message() {
-    let asked = json!([{ "question": "Go on?", "options": [{"label":"Yes"},{"label":"No"}] }]);
+    let asked = json!([{ "question": "Do you want to proceed?", "options": [{"label":"Yes"},{"label":"No"}] }]);
     for picked in [true, false] {
         let (mut d, mut rx) = driver();
         let keys = worker_with_a_prompt(&d, 1);
@@ -446,6 +560,35 @@ async fn an_answer_reaches_its_question_past_a_waiting_message() {
         assert_eq!(first.await.expect("the form is answered"), want);
         let next = if picked { answer } else { message };
         assert!(command_result(&mut rx, next).await);
+    }
+}
+
+/// The question was answered in the terminal, and a permission prompt is up by now. The pick types
+/// no key into it: it goes through the lane again as a message, behind the one that waits.
+#[tokio::test]
+async fn a_late_pick_waits_behind_the_message_and_answers_no_other_prompt() {
+    let (mut d, mut rx) = driver();
+    let keys = worker_with_a_prompt(&d, 1);
+    let session = live(&mut d, PROMPTED.0);
+    let events = d.events.clone();
+    let (cmd, _) = reply(&session, "line one\nline two");
+    d.route_command(&events, cmd).await;
+    finish_next_lane(&mut d).await;
+    assert!(d.lanes.is_waiting(&session));
+    let asked = json!([{ "question": "Go on?", "options": [{"label":"Yes"},{"label":"No"}] }]);
+    d.pending_asks.lock().unwrap().insert(session.clone(), Some(asked));
+
+    let (mut cmd, _) = reply(&session, "Yes");
+    if let AdapterCommand::Reply { ask_picks, .. } = &mut cmd {
+        *ask_picks = Some(vec![vec![0]]);
+    }
+    d.route_command(&events, cmd).await;
+    assert_eq!(d.lanes.queued(&session), 0);
+    finish_next_lane(&mut d).await;
+    assert_eq!(d.lanes.queued(&session), 1, "the words are not lost");
+    assert!(keys.lock().unwrap().is_empty(), "no key into the prompt");
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, AdapterEvent::CommandResult { .. }), "not done yet: {event:?}");
     }
 }
 

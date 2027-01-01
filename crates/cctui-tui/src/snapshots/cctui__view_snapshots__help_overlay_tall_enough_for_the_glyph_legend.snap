@@ -125,7 +125,7 @@ expression: "render_screen_sized(&mut app, 100, height)"
   │  j / ↓       Next section                       Esc         Discard the text                 │
   │  k / ↑       Previous section                 Plan card                                      │
   │  Space / En… Show or hide this section          Esc         Answer later                     │
-  │List search                                      1           Approve, auto-accept edits       │
+  │List search                                      1           Approve, stop asking             │
   │  Ctrl+n      Next search hit                    2           Approve, manually approve edits  │
   │  Ctrl+p      Previous search hit                3           Keep planning                    │
   │  Tab         Complete the field or value        r           Refine the plan                  │

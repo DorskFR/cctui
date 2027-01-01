@@ -24,6 +24,10 @@ use cctui_proto::adapter::AdapterEvent;
 /// Overridable via `CCTUI_DISPATCH_DONE_SETTLE_SECS`.
 const DEFAULT_SETTLE_SECS: u64 = 60;
 
+/// The settle window once the guard says the job is over: only the closing report is still to come,
+/// and the pod waits for it.
+pub(super) const EXITED_SETTLE: Duration = Duration::from_secs(5);
+
 /// Resolve the settle window from `CCTUI_DISPATCH_DONE_SETTLE_SECS`
 /// (unset/unparsable ⇒ [`DEFAULT_SETTLE_SECS`]).
 pub(super) fn settle_from_env(var: Option<&str>) -> Duration {
@@ -134,6 +138,10 @@ impl DispatchDoneTracker {
         self.seen_busy = true;
     }
 
+    pub fn settle_within(&mut self, settle: Duration) {
+        self.settle = self.settle.min(settle);
+    }
+
     /// The marker could not be written: the next idle poll asks for it again.
     /// The session stays finished.
     pub const fn marker_failed(&mut self) {
@@ -202,6 +210,21 @@ mod tests {
         assert!(!t.transcript_grew(off));
         assert!(!t.observe(false, start + Duration::from_secs(210)));
         assert!(t.observe(false, start + Duration::from_secs(271)));
+    }
+
+    #[test]
+    fn after_the_guards_exit_the_end_of_the_turn_is_told_soon_but_not_before() {
+        let mut t = tracker(60);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        assert!(!t.observe(true, at(0)));
+        t.settle_within(EXITED_SETTLE);
+        assert!(!t.observe(true, at(40)), "it still writes its report");
+        assert!(!t.observe(false, at(41)));
+        assert!(t.observe(false, at(46)));
+        let mut short = tracker(2);
+        short.settle_within(EXITED_SETTLE);
+        assert_eq!(short.settle, Duration::from_secs(2));
     }
 
     #[test]

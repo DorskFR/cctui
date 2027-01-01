@@ -1,7 +1,7 @@
 //! Rule evaluation: Bash segment splitting, git-flag normalization, and the
 //! allow/disallow keyword matcher.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 mod substitution;
 
@@ -32,8 +32,16 @@ pub(crate) fn is_builtin_tool_keyword(kw: &str) -> bool {
     BUILTIN_TOOL_KEYWORDS.contains(&lower.as_str())
 }
 
-/// Whether an allowed list holds built-in tool names and nothing else. Bash is
-/// not judged by those, so such a step lets every shell command run.
+/// The one tool name that is a common command too: in lower case, as only the command is written,
+/// `[allowed]` means both. `task` and the like stay tools, since those commands run anything.
+const GREP: &str = "grep";
+
+/// Whether a word of an allowed list lets a shell command run.
+pub(crate) fn allows_a_command(kw: &str) -> bool {
+    kw == GREP || !is_builtin_tool_keyword(kw)
+}
+
+/// Whether an allowed list holds built-in tool names and nothing else.
 pub(crate) fn names_only_tools(allowed: &[String]) -> bool {
     !allowed.is_empty() && allowed.iter().all(|kw| is_builtin_tool_keyword(kw))
 }
@@ -629,9 +637,27 @@ fn phrase_matches_anchored(match_str: &str, keyword: &str) -> bool {
     hay.get(start..).is_some_and(|rest| rest.starts_with(&needle))
 }
 
+/// Match an allow keyword in `mcp <tool-name> <json-input>` only where it
+/// begins in the tool's name: the name says which tool it is, the input does not.
+pub(crate) fn begins_in_tool_name(match_str: &str, keyword: &str) -> bool {
+    let name_end = match_str.match_indices(' ').nth(1).map_or(match_str.len(), |(at, _)| at);
+    match_str
+        .to_ascii_lowercase()
+        .find(&keyword.to_ascii_lowercase())
+        .is_some_and(|at| at < name_end)
+}
+
+/// An allow keyword for `<tool> <path>` is the tool's name. The agent chooses the path, and can
+/// write any word into it.
+fn names_tool(match_str: &str, keyword: &str) -> bool {
+    match_str.split(' ').next().is_some_and(|tool| tool.eq_ignore_ascii_case(keyword))
+}
+
 /// Check a single match string against allowed/disallowed keyword lists.
 /// Returns `(is_allowed, reason)`. When `token_match` is set, keywords are
-/// matched as argv token phrases; otherwise plain substring (MCP payloads).
+/// matched as argv token phrases, but an allow keyword of a tool that runs no
+/// command only as its name; otherwise plain substring (MCP payloads), where an
+/// allow keyword must begin in the tool's name.
 /// With `anchor_allowed`, allow phrases must sit at the command's start.
 fn check_single(
     match_str: &str,
@@ -648,7 +674,13 @@ fn check_single(
         }
     };
     let allows = |kw: &str| {
-        if anchor_allowed { phrase_matches_anchored(match_str, kw) } else { contains(kw) }
+        if anchor_allowed {
+            phrase_matches_anchored(match_str, kw)
+        } else if token_match {
+            names_tool(match_str, kw)
+        } else {
+            begins_in_tool_name(match_str, kw)
+        }
     };
     let has_wildcard = |v: &[String]| v.iter().any(|s| s == "*");
 
@@ -705,9 +737,39 @@ fn build_match_string(tool: &str, tool_input: &Value) -> String {
         let input = serde_json::to_string(tool_input).unwrap_or_else(|_| "{}".to_string());
         format!("mcp {tool} {input}")
     } else {
-        let file_path = tool_input.get("file_path").and_then(Value::as_str).unwrap_or("");
-        format!("{tool} {file_path}")
+        format!("{tool} {}", target_path(tool_input).unwrap_or(""))
     }
+}
+
+/// The file a tool is about.
+pub(crate) fn target_path(tool_input: &Value) -> Option<&str> {
+    ["file_path", "notebook_path"].iter().find_map(|key| tool_input.get(key)?.as_str())
+}
+
+/// The other names of the file at `path`: without its `.` and `..`, and behind its links. The part
+/// that doesn't exist yet is kept as it is written.
+fn other_names(path: &str) -> Vec<String> {
+    use std::path::{Component, Path, PathBuf};
+    fn real(path: &Path) -> Option<PathBuf> {
+        path.canonicalize().ok().or_else(|| Some(real(path.parent()?)?.join(path.file_name()?)))
+    }
+    let written = Path::new(path);
+    // The guard doesn't know which folder a relative one starts from.
+    if !written.is_absolute() {
+        return Vec::new();
+    }
+    let mut plain = PathBuf::new();
+    for part in written.components() {
+        match part {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            Component::CurDir => {}
+            part => plain.push(part),
+        }
+    }
+    let names = [real(&plain), real(written), Some(plain)];
+    names.into_iter().flatten().map(|name| name.to_string_lossy().into_owned()).collect()
 }
 
 /// The verdict on each segment of a shell command. In an `unread` one, whose substitutions can't be
@@ -747,6 +809,42 @@ fn check_command(
     (true, String::new())
 }
 
+/// Each command of a refused shell line that the rules refuse by itself, as they read it, with the
+/// reason. Empty when only the line as a whole breaks a rule. Where one needs full `Bash`, the rest
+/// may be the text of a here-document, and `Bash` allows what is missing anyway.
+pub(crate) fn refused_commands(
+    cmd: &str,
+    allowed: &[String],
+    disallowed: &[String],
+) -> Vec<(String, String)> {
+    let mut refused: Vec<(String, String)> = Vec::new();
+    for seg in segments_to_judge(cmd) {
+        let (ok, reason) = check_rules("Bash", &json!({ "command": seg }), allowed, disallowed);
+        let seg = normalize_bash_segment(&seg);
+        if !ok && !refused.iter().any(|(known, _)| *known == seg) {
+            refused.push((seg, reason));
+        }
+    }
+    let shell = refused.iter().position(|(_, reason)| reason.contains("requires 'Bash'"));
+    if let Some(shell) = shell.map(|at| refused[at].0.clone()) {
+        refused.retain(|(seg, reason)| *seg == shell || reason.contains("is disallowed in"));
+    }
+    // Forbidden however long the list gets, as in a substitution.
+    let input = json!({ "command": cmd });
+    let (ok, reason) = check_rules("Bash", &input, &["Bash".to_owned()], disallowed);
+    if !ok && !refused.iter().any(|(_, known)| *known == reason) {
+        refused.push((cmd.to_owned(), reason));
+    }
+    refused
+}
+
+/// A command without the variables set in front of it.
+pub(crate) fn without_env(cmd: &str) -> String {
+    let words = shlex::split(cmd).unwrap_or_default();
+    let set = words.iter().take_while(|w| *w == "env" || is_env_assignment(w)).count();
+    words[set..].join(" ")
+}
+
 /// Check whether a tool call is permitted under the current step's rules.
 /// Returns `(is_allowed, reason)`.
 ///
@@ -761,10 +859,18 @@ pub fn check_rules(
     disallowed: &[String],
 ) -> (bool, String) {
     if tool == "Bash" {
-        let allowed: Vec<String> =
-            allowed.iter().filter(|kw| !is_builtin_tool_keyword(kw)).cloned().collect();
-        let disallowed: Vec<String> =
-            disallowed.iter().filter(|kw| !is_builtin_tool_keyword(kw)).cloned().collect();
+        let commands: Vec<String> =
+            allowed.iter().filter(|kw| allows_a_command(kw)).cloned().collect();
+        // An empty list allows everything, so one that only names tools must not become one.
+        if commands.is_empty() && !allowed.is_empty() {
+            return (false, "'Bash' is not in the allowed list for this step".to_string());
+        }
+        let allowed = commands;
+        // Where `grep` lets the command run, forbidding the tool forbids the command as well.
+        let by_grep = !grants_full_bash(&allowed) && allowed.iter().any(|kw| kw == GREP);
+        let forbids =
+            |kw: &str| !is_builtin_tool_keyword(kw) || by_grep && kw.eq_ignore_ascii_case(GREP);
+        let disallowed: Vec<String> = disallowed.iter().filter(|kw| forbids(kw)).cloned().collect();
         let cmd = tool_input.get("command").and_then(Value::as_str).unwrap_or("");
         let apart = substitution::commands_apart(cmd);
         let verdict = check_command(cmd, &allowed, &disallowed, apart.is_none());
@@ -789,6 +895,17 @@ pub fn check_rules(
         named = disallowed.iter().filter(concerns).cloned().collect();
         &named
     };
+    if token_match
+        && disallowed.iter().any(|kw| kw.contains('/'))
+        && let Some(path) = target_path(tool_input)
+    {
+        for name in other_names(path) {
+            let name = format!("{tool} {name}");
+            if let Some(kw) = disallowed.iter().find(|kw| *kw != "*" && phrase_matches(&name, kw)) {
+                return (false, format!("'{kw}' is disallowed in this step"));
+            }
+        }
+    }
     let verdict = check_single(&match_str, allowed, disallowed, token_match, false);
     if verdict.0 && tool == "Monitor" && tool_input.get("command").is_some() {
         // It runs a shell command: a step that allows the tool still forbids
@@ -864,6 +981,27 @@ mod tests {
         assert!(bash("git --no-pager -C /r fetch", &["git fetch"], &[]).0);
     }
 
+    /// Allowing goes by the tool's name, forbidding by the name and the input.
+    #[test]
+    fn an_mcp_tool_is_allowed_by_its_name() {
+        let input = json!({ "body": "already read mcp__fs__list and git log" });
+        let runs = |allowed: &str, disallowed: &[&str]| {
+            let disallowed: Vec<String> = disallowed.iter().map(ToString::to_string).collect();
+            check_rules("mcp__hub__merge", &input, &[allowed.to_string()], &disallowed).0
+        };
+        for word in ["read", "Read", "git log", "mcp__fs__list", "body", "already"] {
+            assert!(!runs(word, &[]), "{word}");
+            assert!(!runs(word, &["*"]), "{word}");
+        }
+        for word in ["git log", "mcp__fs__list", "body", "already"] {
+            assert!(!runs("*", &[word]), "{word}");
+        }
+        for word in ["mcp__hub__merge", "mcp__hub", "MERGE", "mcp__", "merge {\"body\":\"already"] {
+            assert!(runs(word, &[]), "{word}");
+            assert!(runs(word, &["*"]), "{word}");
+        }
+    }
+
     #[test]
     fn mcp_matching_stays_substring() {
         let input = json!({ "path": "/tmp/curlx" });
@@ -871,6 +1009,100 @@ mod tests {
         assert!(ok);
         let (denied, _) = check_rules("mcp__fs__read", &input, &[], &["curlx".to_string()]);
         assert!(!denied);
+    }
+
+    /// A step that names tools and no command allows no command; an empty list allows all.
+    #[test]
+    fn a_list_of_tool_names_allows_no_command() {
+        for allowed in [&["Read"][..], &["read", "Grep", "GLOB"], &["Edit", "Write"]] {
+            for disallowed in [&[][..], &["Write"], &["git push"], &["*"]] {
+                for command in ["ls", "echo read", "read x", "git log"] {
+                    let (ok, why) = bash(command, allowed, disallowed);
+                    assert!(!ok, "{command} {allowed:?} {disallowed:?}");
+                    assert!(why.contains("Bash"), "{why}");
+                }
+            }
+        }
+        assert!(bash("ls", &[], &["Write"]).0, "an empty list allows all");
+        assert!(bash("ls", &["Read", "Bash"], &[]).0);
+        assert!(bash("ls", &["Read", "*"], &[]).0);
+        assert!(bash("git log -1", &["Read", "git log"], &[]).0);
+        assert!(!bash("ls", &["Read", "git log"], &[]).0);
+    }
+
+    /// `grep` in the list lets that command run and nothing that hides behind it.
+    #[test]
+    fn grep_in_the_list_is_the_command_too() {
+        let pass = ["grep -rn x src", "grep x a | grep -v y", "LC_ALL=C grep x a 2>/dev/null"];
+        let smuggle = [
+            "grep x a; rm b",
+            "grep x a && curl y",
+            "grep x a | sh",
+            "grep x a | xargs rm",
+            "grep x a\nrm b",
+            "grep x a & rm b",
+            "grep $(rm b) a",
+            "grep `rm b` a",
+            "grep \"$(rm b)\" a",
+            "grep x <(rm b)",
+            "grep x a > b",
+            "grep x a >> ~/.bashrc",
+            "PATH=/tmp/x grep x a",
+            "LD_PRELOAD=/tmp/x.so grep x a",
+            "BASH_ENV=/tmp/x grep x a",
+            "env -S 'rm b' grep x a",
+            "./grep x a",
+            "/tmp/grep x a",
+            "grepx a",
+            "grep.sh a",
+            "git grep -O'rm b' x",
+            "sudo grep x a",
+            "rm grep",
+            "bash -c 'grep x a; rm b'",
+            "grep() { rm b; }; grep x",
+            "alias grep=rm; grep b",
+            "for f in a; do grep x $f; done",
+            "rm b # \ngrep x a",
+            "if grep x a; then rm b; fi",
+            "read x",
+            "write x",
+            "task x",
+        ];
+        for allowed in [&["grep"][..], &["Read", "grep"], &["ls", "grep", "Edit"]] {
+            for command in pass {
+                for disallowed in [&[][..], &["*"], &["git push", "Edit"]] {
+                    assert!(bash(command, allowed, disallowed).0, "{command} {allowed:?}");
+                }
+                for disallowed in ["grep", "Grep", "GREP"] {
+                    assert!(!bash(command, allowed, &[disallowed]).0, "{command} {disallowed}");
+                }
+            }
+            for command in smuggle {
+                assert!(!bash(command, allowed, &[]).0, "{command} {allowed:?}");
+                assert!(!bash(command, allowed, &["*"]).0, "{command} {allowed:?}");
+            }
+        }
+    }
+
+    /// Only the lower-case word is the command; any other name of a tool stays the tool.
+    #[test]
+    fn no_other_tool_name_lets_a_command_run() {
+        for word in BUILTIN_TOOL_KEYWORDS {
+            let capital = format!("{}{}", word[..1].to_uppercase(), &word[1..]);
+            for written in [(*word).to_owned(), word.to_uppercase(), capital] {
+                for list in [&[written.as_str()][..], &["ls", &written]] {
+                    let ok = bash(&format!("{word} x"), list, &[]).0;
+                    assert_eq!(ok, written == "grep", "{written}");
+                }
+            }
+            let tool = check_rules("Grep", &json!({}), &[(*word).to_owned()], &[]).0;
+            assert_eq!(tool, *word == "grep", "the tool");
+        }
+        for (allowed, disallowed) in
+            [(&["Bash", "grep"][..], "Grep"), (&["echo"], "grep"), (&[], "grep")]
+        {
+            assert!(bash("echo grep", allowed, &[disallowed]).0, "{allowed:?} as before");
+        }
     }
 
     #[test]

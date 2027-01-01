@@ -1,5 +1,6 @@
 use cctui_proto::adapter::PermissionMode;
 use cctui_server_dispatch::dispatch::payload_adapter;
+use cctui_server_dispatch::routes::dispatch::redispatch;
 
 use crate::dispatch_context::{context_record_is_callers, dispatch_context_scope};
 
@@ -59,6 +60,19 @@ fn dispatch_notices_map_to_typed_kinds() {
     let lost = crate::dispatch_context::dispatch_notice(owner, notice(DispatchEvent::CallbackLost));
     assert_eq!((lost.kind, lost.severity), ("dispatch_failed", "high"));
     assert_eq!(lost.collapse_key.as_deref(), Some("dispatch_callback:s1"), "beside the failure");
+
+    let refused =
+        [("s1", "Lost jobs are not reported to h"), ("s2", "Lost jobs are not reported to h")].map(
+            |(session, title)| {
+                let of = DispatchNotification {
+                    session_id: session.into(),
+                    title: title.into(),
+                    ..notice(DispatchEvent::CallbackRefused)
+                };
+                crate::dispatch_context::dispatch_notice(owner, of).collapse_key
+            },
+        );
+    assert_eq!(refused[0], refused[1], "one notice for every dispatch to one address");
 
     let crashed = crate::dispatch_context::dispatch_notice(
         owner,
@@ -775,6 +789,7 @@ async fn a_refused_dispatch_is_listed_and_re_dispatched_with_its_stored_fields()
     let (code, _) = cctui_server_dispatch::routes::dispatch::dispatch(
         State(state.clone()),
         Extension(user.clone()),
+        None,
         user_headers.clone(),
         Json(req),
     )
@@ -796,6 +811,7 @@ async fn a_refused_dispatch_is_listed_and_re_dispatched_with_its_stored_fields()
     let (code, _) = cctui_server_dispatch::routes::dispatch::redispatch(
         State(state.clone()),
         Extension(other_user),
+        None,
         other_headers,
         Path(original.clone()),
     )
@@ -806,6 +822,7 @@ async fn a_refused_dispatch_is_listed_and_re_dispatched_with_its_stored_fields()
     let (code, Json(resp)) = cctui_server_dispatch::routes::dispatch::redispatch(
         State(state.clone()),
         Extension(user.clone()),
+        None,
         user_headers.clone(),
         Path(original.clone()),
     )
@@ -834,14 +851,9 @@ async fn a_refused_dispatch_is_listed_and_re_dispatched_with_its_stored_fields()
             .is_empty(),
         "a re-run record leaves the list"
     );
-    let (code, _) = cctui_server_dispatch::routes::dispatch::redispatch(
-        State(state.clone()),
-        Extension(user),
-        user_headers,
-        Path(original),
-    )
-    .await
-    .unwrap_err();
+    let who = (Extension(user), None, user_headers);
+    let again = redispatch(State(state.clone()), who.0, who.1, who.2, Path(original));
+    let (code, _) = again.await.unwrap_err();
     assert_eq!(code, axum::http::StatusCode::CONFLICT, "re-run once");
 
     for u in [uid, other] {

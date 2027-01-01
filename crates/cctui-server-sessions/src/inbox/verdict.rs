@@ -1,8 +1,11 @@
 //! The daemon's `CommandResult` settles a reply, not the dispatch `Ok`.
 //!
 //! The batch is stamped with its command id before the send, since the verdict
-//! can beat the settle and reach any replica. A batch with no verdict is never
-//! resent: the daemon has no turn dedupe, so a resend could land twice.
+//! can beat the settle and reach any replica. A batch with no verdict
+//! goes out again only when its connection turns out to have been dead
+//! ([`crate::unanswered`]). One whose send failed is retried here, and the daemon
+//! may have it all the same: it goes out under the same command, which the daemon
+//! gives to the agent once.
 
 use std::time::Duration;
 
@@ -16,7 +19,7 @@ use crate::outbox::Retry;
 pub const UNCONFIRMED_AFTER: Duration = Duration::from_mins(10);
 
 pub const UNCONFIRMED: &str =
-    "the daemon never confirmed this delivery; it was not resent automatically";
+    "the daemon never confirmed this delivery; it may still arrive when its machine reconnects";
 
 pub const REFUSED: &str = "the daemon refused the reply";
 
@@ -33,10 +36,15 @@ pub async fn dispatch<S: SessionsContext>(
     reply: Reply,
 ) -> (Uuid, Result<(), crate::bus::BusError>) {
     let Held { batch_id, .. } = held;
-    let command_id = Uuid::new_v4();
-    if let Err(e) = stamp(state.pool(), held, command_id).await {
-        tracing::warn!(%batch_id, %command_id, "inbox: stamping the command failed: {e}");
-    }
+    let fresh = Uuid::new_v4();
+    let command_id = match stamp(state.pool(), held, fresh).await {
+        Ok(stamped) => stamped.unwrap_or(fresh),
+        Err(e) => {
+            tracing::warn!(%batch_id, "inbox: stamping the command failed: {e}");
+            fresh
+        }
+    };
+    crate::lending::others_speak(state.bus(), session_id, Some(command_id));
     let env = state.resume_env_for_session(session_id).await;
     let dispatch = crate::ws::send_tracked(
         state,
@@ -50,24 +58,31 @@ pub async fn dispatch<S: SessionsContext>(
             env,
             command_id: Some(command_id),
             turn_id: Some(batch_id),
+            prompt_id: None,
         },
     )
     .await;
     (command_id, dispatch)
 }
 
+/// The command the batch goes out under: that of an earlier try, unless the daemon refused it. It
+/// refuses one it was cut short with for two hours.
 #[tracing::instrument(target = "otel", skip_all)]
-async fn stamp(pool: &PgPool, held: Held, command_id: Uuid) -> sqlx::Result<()> {
-    sqlx::query(
-        "UPDATE inbox_events SET command_id = $3, delivery_verdict = NULL \
-         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2",
+async fn stamp(pool: &PgPool, held: Held, fresh: Uuid) -> sqlx::Result<Option<Uuid>> {
+    let stamped: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE inbox_events \
+         SET command_id = CASE WHEN delivery_verdict = 'refused' THEN $3 \
+                               ELSE COALESCE(command_id, $3) END, \
+             delivery_verdict = NULL \
+         WHERE batch_id = $1 AND status = 'claimed' AND claim_token = $2 \
+         RETURNING command_id",
     )
     .bind(held.batch_id)
     .bind(held.token)
-    .bind(command_id)
-    .execute(pool)
-    .await
-    .map(|_| ())
+    .bind(fresh)
+    .fetch_all(pool)
+    .await?;
+    Ok(stamped.first().copied())
 }
 
 /// Settles a batch whose reply was queued for the daemon. `Some` when the

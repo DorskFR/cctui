@@ -1,6 +1,6 @@
 //! Per-session control routes: launch, model, account and bindings.
 
-use super::{GET, sess_read, sess_write};
+use super::{GET, SCHEDULE_FROM_SESSION, SPEAKS, sess_read, sess_write};
 use crate::authz::Routes;
 use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
@@ -37,7 +37,7 @@ pub(super) fn register(r: Routes) -> Routes {
             "/sessions/{id}/schedule-repeat",
             post(cctui_server_sessions::routes::presets::repeat_draft::<crate::state::AppState>),
             Authn::Bearer,
-            sess_write(),
+            SCHEDULE_FROM_SESSION,
         )
         .add(
             &[Method::POST],
@@ -51,7 +51,7 @@ pub(super) fn register(r: Routes) -> Routes {
             "/sessions/{id}/draft",
             put(cctui_server_sessions::routes::sessions::update_draft::<crate::state::AppState>),
             Authn::Bearer,
-            sess_write(),
+            SPEAKS,
         )
         .add(
             &[Method::PUT],
@@ -59,7 +59,7 @@ pub(super) fn register(r: Routes) -> Routes {
             put(cctui_server_sessions::routes::spawn::put_draft_attachments::<crate::state::AppState>)
                 .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
             Authn::Bearer,
-            sess_write(),
+            SPEAKS,
         )
 }
 
@@ -74,7 +74,7 @@ pub(super) fn register_control(r: Routes) -> Routes {
     .add(
         &[GET],
         "/sessions/{id}/guard",
-        get(cctui_server_sessions::guard_step::guard_step),
+        get(cctui_server_sessions::guard_step::guard_step::<crate::state::AppState>),
         Authn::Bearer,
         sess_read(),
     )

@@ -26,6 +26,7 @@ pub async fn handle_event<S: SessionsContext>(
     stored: Stored,
 ) -> anyhow::Result<()> {
     if matches!(stored, Stored::Pending) {
+        crate::own_secrets::mask(&mut event);
         crate::routes::daemon::ingest::cap_assistant_text(&mut event);
         state.externalize_event(&mut event).await;
     }
@@ -51,6 +52,7 @@ pub async fn handle_event<S: SessionsContext>(
         }
         e @ (AdapterEvent::PermissionRequest { .. }
         | AdapterEvent::PermissionResolved { .. }
+        | AdapterEvent::HookAsks { .. }
         | AdapterEvent::AskQuestion { .. }
         | AdapterEvent::AskResolved { .. }
         | AdapterEvent::PlanRequest { .. }
@@ -73,6 +75,14 @@ pub async fn handle_event<S: SessionsContext>(
         | AdapterEvent::ReplyHeld { .. }
         | AdapterEvent::CommandResult { .. }) => {
             relay::on_relay_event(state, machine_id, user_id, e).await;
+            Inserted::UNSTORED
+        }
+        AdapterEvent::Purged { local_id, command_id, outcome } => {
+            let pool = state.pool();
+            retrying(|| {
+                crate::client_purge::answered(pool, machine_id, &local_id, command_id, outcome)
+            })
+            .await?;
             Inserted::UNSTORED
         }
         AdapterEvent::Todos { local_id, todos } => {

@@ -22,7 +22,7 @@ the parser lane is rebased                                                      
 │ - rework the reducer                                                                             │
 │ - add the card                                                                                   │
 ├──────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ 1 Yes, and auto-accept edits  2 Yes, and manually approve edits  3 No, keep planning  r Refine…  │
+│ 1 Yes, and stop asking  2 Yes, and manually approve edits  3 No, keep planning  r Refine…  j/k s │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ◆ waiting for input

@@ -637,6 +637,67 @@ mod tests {
         forget_user(&pool, uid).await;
     }
 
+    /// A delivered result is finished work even if the agent left the guard at
+    /// its last step; one of an earlier run under the same id is not.
+    #[tokio::test]
+    async fn a_finished_job_that_delivered_its_result_is_a_completed_session() {
+        let Some(url) = crate::routes::gateway::test_db_url("dispatch_liveness_delivered") else {
+            return;
+        };
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+        let state = AppState::for_test(pool.clone());
+        let (uid, machine) = crate::events::tests::seed_user_machine(&pool, "dl-delivered").await;
+        let name = format!("k8s-{uid}");
+        let dispatcher = seed_dispatcher(&pool, uid, &name).await;
+        let lost: (String, Option<String>, Option<String>) =
+            ("ended".into(), Some("daemon_lost".into()), Some("daemon connection closed".into()));
+        let done = ("ended".into(), Some("completed".into()), Some(EXITED_CLEANLY.into()));
+        let mut cases = Vec::new();
+        for (source, age, want) in [
+            ("result_file", "0 seconds", &done),
+            ("result_file", "1 hour", &lost),
+            ("inferred", "0 seconds", &lost),
+        ] {
+            let sid = crate::events::tests::seed_session(&pool, uid, machine, None).await;
+            sqlx::query(
+                "UPDATE sessions SET status = 'ended', end_reason = 'daemon_lost', \
+                 end_detail = 'daemon connection closed' WHERE id = $1",
+            )
+            .bind(&sid)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let guard = cctui_proto::guard_step::GuardStepState { step: 7, ..Default::default() };
+            sqlx::query("INSERT INTO guard_steps (session_id, state) VALUES ($1, $2)")
+                .bind(&sid)
+                .bind(sqlx::types::Json(&guard))
+                .execute(&pool)
+                .await
+                .unwrap();
+            seed_handle(&pool, &sid, &name, &format!("jobs/cctui-worker-{sid}")).await;
+            sqlx::query(
+                "INSERT INTO session_outcomes (session_id, status, headline, source, created_at) \
+                 VALUES ($1, 'result', 'done', $2, now() - $3::interval)",
+            )
+            .bind(&sid)
+            .bind(source)
+            .bind(age)
+            .execute(&pool)
+            .await
+            .unwrap();
+            cases.push((sid, source, age, want));
+        }
+
+        let fake = fake_dispatcher(&state, dispatcher, (Some("complete"), None));
+        sweep_unlocked(&state).await;
+        fake.abort();
+
+        for (sid, source, age, want) in cases {
+            assert_eq!(&status(&pool, &sid).await, want, "{source}, {age} old");
+        }
+        forget_user(&pool, uid).await;
+    }
+
     #[tokio::test]
     async fn a_failed_job_without_completion_evidence_stays_a_crash() {
         let Some((pool, uid, sid)) = backoff_failure("dispatch_liveness_crash", 2).await else {

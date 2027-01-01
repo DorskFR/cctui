@@ -2,7 +2,9 @@
 	import type { SessionListItem } from '@bindings/SessionListItem';
 	import { Button, ResizablePanel, Scrim, Text } from '@dorsk/tsumikit';
 	import ConversationPane from './ConversationPane.svelte';
+	import { crashText } from '#lib/crash.ts';
 	import { drafts, VIEW_OPTS } from '#lib/drafts.ts';
+	import { keepForMenu } from './conversation/escapeGuard';
 	import { parseViewOpts } from './conversation/filters';
 	import { lockDocumentScroll } from './conversation/scrollLock';
 	import { m } from '#lib/paraglide/messages.js';
@@ -39,7 +41,8 @@
 	const paneWidth = parseViewOpts(drafts.get(VIEW_OPTS)).paneWidth;
 </script>
 
-<div class="drawer-host">
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="drawer-host" onkeydown={keepForMenu}>
 	<Scrim
 		{onclose}
 		hideBelow="959px"
@@ -77,7 +80,7 @@
 				{#snippet failed(error, reset)}
 					<div class="crashed" role="alert">
 						<Text weight="medium">{m.conversation_crashed()}</Text>
-						<pre class="crash-message">{error instanceof Error ? error.message : String(error)}</pre>
+						<pre class="crash-message">{crashText(error)}</pre>
 						<Button onclick={reset}>{m.common_retry()}</Button>
 					</div>
 				{/snippet}

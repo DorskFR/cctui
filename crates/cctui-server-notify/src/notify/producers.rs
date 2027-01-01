@@ -58,6 +58,8 @@ pub struct AddedAction<'a> {
     pub title: &'a str,
     pub detail: Option<&'a str>,
     pub blocking: bool,
+    /// It has options: only an answer settles it, not "Done".
+    pub choice: bool,
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %added.session_id))]
@@ -90,7 +92,7 @@ async fn user_action_notice(
     n.collapse_key = Some(format!("{USER_ACTION}:{}", added.id));
     n.body = added.detail.map(str::to_owned);
     n.anchor_seq = latest_seq(conn, added.session_id).await?;
-    n.actions = user_action_buttons();
+    n.actions = if added.choice { json!([]) } else { user_action_buttons() };
     Ok(Some(n))
 }
 
@@ -116,10 +118,38 @@ async fn answered_late(
         title: &title,
         detail: detail.as_deref(),
         blocking: true,
+        choice: false,
     };
     let Some(n) = user_action_notice(&mut *conn, &added).await? else { return Ok(None) };
     let id = store::upsert(&mut *conn, &n, true).await?.id;
     store::close_in(conn, id, edge).await
+}
+
+/// Closes the notice of an item the person answered. The answer is a message of
+/// its own that can still be taken back, so nothing else tells the agent of it.
+#[tracing::instrument(target = "otel", skip_all, fields(action_id = %action_id))]
+pub async fn user_action_answered(
+    conn: &mut PgConnection,
+    action_id: Uuid,
+    note: &str,
+) -> sqlx::Result<Option<NotificationRecord>> {
+    let Some(id) = open_notice(&mut *conn, action_id).await? else { return Ok(None) };
+    let action = UserActionStatus::Done.as_str();
+    let edge = Edge::Act { action, note: Some(note), channel: "web", by: None };
+    store::transition_in(conn, id, edge).await
+}
+
+#[tracing::instrument(target = "otel", skip_all)]
+async fn open_notice(conn: &mut PgConnection, action_id: Uuid) -> sqlx::Result<Option<Uuid>> {
+    sqlx::query_scalar(
+        "SELECT id FROM notifications \
+         WHERE subject_kind = 'user_action' AND subject_id = $1 \
+           AND state IN ('pending', 'delivered', 'read') \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(action_id.to_string())
+    .fetch_optional(conn)
+    .await
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(action_id = %action_id))]
@@ -133,15 +163,7 @@ pub async fn user_action_ticked(
     if status.is_open() {
         return Ok(None);
     }
-    let open: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM notifications \
-         WHERE subject_kind = 'user_action' AND subject_id = $1 \
-           AND state IN ('pending', 'delivered', 'read') \
-         ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(action_id.to_string())
-    .fetch_optional(&mut *conn)
-    .await?;
+    let open = open_notice(&mut *conn, action_id).await?;
     let edge = match by {
         UserActionResolver::User => {
             Edge::Act { action: status.as_str(), note, channel: "web", by: None }

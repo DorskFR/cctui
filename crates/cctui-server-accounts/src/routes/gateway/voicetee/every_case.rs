@@ -25,6 +25,10 @@ fn the_prompt_is_what_the_user_said_last() {
         (json!({"role": "user", "content": [{"type": "image", "text": "x"}]}), Some("")),
         (json!({"role": "user"}), Some("")),
         (json!({"role": "user", "content": [text("todo"), result]}), None),
+        (
+            json!({"role": "user", "content": [result, text("\n<fork-boilerplate>f")]}),
+            Some("\n<fork-boilerplate>f"),
+        ),
         (json!({"role": "assistant", "content": "d"}), None),
         (json!({"content": "e"}), None),
     ];

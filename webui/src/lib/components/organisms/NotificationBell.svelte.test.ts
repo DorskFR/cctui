@@ -15,6 +15,7 @@ const { toasts } = vi.hoisted(() => ({
 }));
 vi.mock('#lib/toast.svelte.ts', () => ({ toasts }));
 
+import { pendingSpawns } from '#lib/pendingSpawns.svelte.ts';
 import NotificationBell from './NotificationBell.svelte';
 import { m } from '#lib/paraglide/messages.js';
 
@@ -85,6 +86,7 @@ function waitingFor(items: WaitingItem[], api: Partial<WaitingApi> = {}) {
 		list: async () => ({ items }),
 		permission: vi.fn(() => true),
 		tick: vi.fn(async () => ({})),
+		pick: vi.fn(async () => ({ applied: true, sent: true })),
 		approve: vi.fn(async () => ({})),
 		...api
 	});
@@ -207,6 +209,24 @@ describe('NotificationBell', () => {
 		waiting.items = [due('perm-1', { kind: 'permission' })];
 		flushSync();
 		expect(order(), 'it is back with its machine').toEqual(['perm-1']);
+	});
+
+	it.each([
+		['answered elsewhere before', { applied: false, sent: false }, m.user_actions_already_answered(), m.waiting_settled()],
+		['of a session that is over', { applied: true, sent: false }, m.user_actions_kept(), 'Yes'],
+		['that goes to the agent', { applied: true, sent: true }, null, 'Yes']
+	])('says what became of the choice for an item %s', async (_, given, said, row) => {
+		const options = ['Yes', 'No'].map((name, n) => ({ option_id: String(n), name, kind: 'pick' }));
+		const item = due('x', { title: 'Ship it?', detail: undefined, options });
+		const waiting = waitingFor([item], { pick: vi.fn(async () => given) });
+		setup({}, [], undefined, waiting);
+		await openPanel();
+		(document.querySelector('[data-action="pick:0"]') as HTMLElement).click();
+		await vi.waitFor(() => expect(waiting.count).toBe(0));
+		flushSync();
+		if (said) expect(toasts.info).toHaveBeenCalledExactlyOnceWith(said);
+		else expect(toasts.info).not.toHaveBeenCalled();
+		expect(document.body.textContent).toContain(row);
 	});
 
 	it('answers a waiting item in place', async () => {
@@ -543,4 +563,21 @@ describe('desktop notifications switch', () => {
 		expect(toggle()?.getAttribute('aria-checked')).toBe('false');
 		expect(toasts.info).toHaveBeenCalledWith(m.nav_notify_off());
 	});
+});
+
+it('says that a session did not start, counts it, and lets it be dismissed', async () => {
+	pendingSpawns.add({ commandId: 'c1', sessionId: 's1', machineId: 'm', name: 'Fix the build', workingDir: '/w' });
+	setup({});
+	const badge = () => document.querySelector('[data-tsu="NotificationCenter"] [aria-haspopup="dialog"]')?.textContent;
+	expect(badge()).not.toContain('1');
+	pendingSpawns.resolve('c1', false, 'the folder is gone');
+	flushSync();
+	expect(badge()).toContain('1');
+	await openPanel();
+	const row = document.querySelector<HTMLElement>('[data-id="start:c1"]');
+	expect(row?.textContent).toContain('Fix the build did not start');
+	expect(row?.textContent).toContain('the folder is gone');
+	row?.querySelector<HTMLButtonElement>('[aria-label*="ismiss"]')?.click();
+	flushSync();
+	expect(pendingSpawns.items).toEqual([]);
 });

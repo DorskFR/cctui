@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use super::claim::ClaimedLane;
 use crate::context::SessionsContext;
+use crate::scheduled_messages::ANSWER;
 use cctui_server_kernel::notify_types::{self as notify, NewNotification};
 
 pub const EVENTS_PER_HOUR: i64 = 60;
@@ -171,6 +172,7 @@ pub async fn message_lost(
     }))
 }
 
+/// A person's answer waits for a prompt, a usage limit or a machine: they are told of each.
 const FLAG_STUCK_SQL: &str = "\
     UPDATE inbox_lanes l SET stuck_alerted_at = now() \
     WHERE l.id IN ( \
@@ -179,6 +181,7 @@ const FLAG_STUCK_SQL: &str = "\
           AND ($3::uuid IS NULL OR s.id = $3) \
           AND EXISTS (SELECT 1 FROM inbox_events e \
                       WHERE e.lane_id = s.id AND e.status = 'pending' \
+                        AND COALESCE(e.payload->>'origin', '') <> $4 \
                         AND e.not_before < now() - $1::bigint * interval '1 second') \
         LIMIT $2 \
         FOR UPDATE SKIP LOCKED) \
@@ -192,16 +195,19 @@ pub async fn flag_stuck(pool: &PgPool, only: Option<Uuid>) -> sqlx::Result<Vec<N
          WHERE l.stuck_alerted_at IS NOT NULL AND ($2::uuid IS NULL OR l.id = $2) \
            AND NOT EXISTS (SELECT 1 FROM inbox_events e \
                            WHERE e.lane_id = l.id AND e.status = 'pending' \
+                             AND COALESCE(e.payload->>'origin', '') <> $3 \
                              AND e.not_before < now() - $1::bigint * interval '1 second')",
     )
     .bind(STUCK_AFTER_SECS)
     .bind(only)
+    .bind(ANSWER)
     .execute(pool)
     .await?;
     let stuck: Vec<Flagged> = sqlx::query_as(FLAG_STUCK_SQL)
         .bind(STUCK_AFTER_SECS)
         .bind(STUCK_BATCH)
         .bind(only)
+        .bind(ANSWER)
         .fetch_all(pool)
         .await?;
     let minutes = STUCK_AFTER_SECS / 60;

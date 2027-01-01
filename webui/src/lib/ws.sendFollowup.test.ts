@@ -62,6 +62,14 @@ describe('the user-send frame', () => {
 		expect(messages(sock).at(-1)).toMatchObject({ content: 'stay here', followup: 'never' });
 	});
 
+	it('says that the person typed it, on a retry too, and only where it is so', () => {
+		const { c, sock } = setup();
+		c.trackedSend('s1', 'send it', 1, undefined, 't1', undefined, 'auto', undefined, true);
+		c.retryNow('s1', 1);
+		c.trackedSend('s1', 'pasted', 2, undefined, 't2');
+		expect(messages(sock).map((f) => f.typed)).toEqual([true, true, undefined]);
+	});
+
 	it('a plain send carries followup auto', () => {
 		const { c, sock } = setup();
 		c.trackedSend('s1', 'hello', 1);

@@ -50,6 +50,7 @@ export class DictationSession {
 	);
 	readonly #ondictated: (text: string, send: boolean) => void;
 	#send = false;
+	#onleft: ((text: string) => void) | null = null;
 	readonly #blocked: () => boolean;
 	#startedAt = 0;
 	#ticker: ReturnType<typeof setInterval> | null = null;
@@ -114,6 +115,13 @@ export class DictationSession {
 		this.#inflight = null;
 		this.phase = 'idle';
 		this.#dictation.cancel();
+	}
+
+	/** The view goes. Words on their way back from the server go to `onleft`
+	 *  instead; a recording that still runs is dropped. */
+	leave(onleft: (text: string) => void) {
+		if (this.phase === 'transcribing') this.#onleft = onleft;
+		else this.cancel();
 	}
 
 	#armed(): boolean {
@@ -234,6 +242,12 @@ export class DictationSession {
 		if (inflight.signal.aborted) failure = m.voice_transcribe_timeout();
 		this.#inflight = null;
 		this.phase = 'idle';
+		const left = this.#onleft;
+		this.#onleft = null;
+		if (left && failure === null) {
+			if (text) left(text);
+			return;
+		}
 		if (failure !== null) toasts.error(failure);
 		else if (!text) toasts.info(m.voice_dictation_empty());
 		else this.#ondictated(text, send);

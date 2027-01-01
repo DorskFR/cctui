@@ -24,6 +24,7 @@
 	import { serverDrafts } from '#lib/serverDrafts.ts';
 	import { settings, sessionListWidthSize } from '#lib/settings.svelte.ts';
 	import { locale } from '#lib/locale.svelte.ts';
+	import { attention } from '#lib/attention.svelte.ts';
 	import { ws } from '#lib/ws.svelte.ts';
 	import { goto, beforeNavigate, refreshAll } from '$app/navigation';
 	import { sessionFailureToast } from '#lib/sessionFailureToast.ts';
@@ -39,6 +40,7 @@
 	import type { VersionInfo } from '@bindings/VersionInfo';
 	import { installCodeCopy } from '#lib/codecopy.ts';
 	import { installImageLightbox } from '#lib/imagelightbox.ts';
+	import { installOwnLinks } from '#lib/ownLinks.ts';
 	import { Container, Toaster, setLabels } from '@dorsk/tsumikit';
 	import { dockLayout } from '#lib/spawnDock.svelte.ts';
 	import { shell } from '#lib/shell.svelte.ts';
@@ -101,6 +103,8 @@
 	$effect(() => {
 		installCodeCopy();
 	});
+
+	$effect(() => installOwnLinks((href) => void goto(href)));
 
 	// One delegated listener for every inline agent-posted image.
 	$effect(() => {
@@ -205,6 +209,9 @@
 		return () => clearTimeout(timer);
 	});
 
+	// Who talks in a call is there without touching anything. The read marks keep the stricter rule.
+	const talking = $derived(liveSession.active && !liveSession.voice.muted && !liveSession.voice.asleep);
+	$effect(() => ws.present(attention.here || talking));
 	// Keep the websocket alive whenever we hold a valid cookie session.
 	$effect(() => {
 		if (workspaceAvailable === true && auth.isAuthed) {
@@ -297,10 +304,11 @@
 <style>
 	/* The kit Toaster already adds --safe-bottom; the offset lifts it over the
 	   bottom nav or the composer, whichever reaches higher, and over the live
-	   voice bubble while it shows. */
+	   voice bubble and a call on another device while they show. */
 	.toaster-host {
 		--toaster-offset: calc(
-			max(var(--bottom-chrome), var(--composer-clear, 0px)) - var(--safe-bottom)
+			max(var(--bottom-chrome), var(--composer-clear, 0px)) - var(--safe-bottom) +
+				var(--voice-elsewhere-room, 0px)
 		);
 	}
 	.app {

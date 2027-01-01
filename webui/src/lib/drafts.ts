@@ -84,6 +84,17 @@ export function takeFromMessage(sessionId: string, text: string) {
 	draftAdded(key);
 }
 
+/** The words left for the session: out of its message field, unless they were
+ *  changed since. */
+export function sentFromMessage(sessionId: string, words: string) {
+	const key = composerKey(sessionId);
+	const now = drafts.get(key);
+	if (!now) return;
+	if (now.trim() !== words.trim()) return takeFromMessage(sessionId, words);
+	drafts.clear(key);
+	draftAdded(key);
+}
+
 export function draftAdded(key: string) {
 	window.dispatchEvent(new CustomEvent(DRAFT_ADDED, { detail: key }));
 }

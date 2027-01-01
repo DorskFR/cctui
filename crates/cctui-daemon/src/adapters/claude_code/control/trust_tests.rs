@@ -145,6 +145,7 @@ async fn cancelled_trust_session_stays_ended_after_a_reply() {
         env: BTreeMap::new(),
         command_id: Some(reply_id),
         turn_id: None,
+        prompt_id: None,
     };
     d.route_command(&events, reply).await;
     let mut seen = Vec::new();
@@ -273,4 +274,112 @@ async fn unconfirmed_trust_cancel_keeps_job_files() {
             .any(|e| matches!(e, AdapterEvent::SessionEnded { .. })),
         "the session is not ended as declined"
     );
+}
+
+/// The same in a folder inside a git repository, asking for all of it.
+const REPOSITORY_DIALOG: &[u8] = include_bytes!("../fixtures/trust_dialog_repository_2.1.358.bin");
+
+#[tokio::test]
+async fn a_yes_to_the_folder_presses_nothing_on_a_question_for_the_repository() {
+    use super::super::trust_prompt::{Scope, needs};
+    for (asked, typed_len) in [(Scope::Folder, 0), (Scope::Repository, 4)] {
+        let (mut d, mut rx) = driver();
+        let (_, typed) = fake_daemon(&d, REPOSITORY_DIALOG.to_vec());
+        d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+        let (local_id, request_id) = raise_trust_card(&mut d, &mut rx).await;
+        let short = d.pending_trust_short(&request_id).unwrap();
+        // The attach reads the real scope off the screen whenever it gets to it.
+        d.attach.set_trust_scope(SHORT, Scope::Repository);
+        d.pending_perms.get_mut(SHORT).unwrap().needs = needs(asked, "/w");
+        let sock = d.ensure_socket().await.unwrap();
+        let outcome = d.answer_trust(sock, &local_id, short, true).await;
+        assert_eq!(outcome.is_ok(), asked == Scope::Repository);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(typed.lock().unwrap().len(), typed_len, "{asked:?}");
+    }
+}
+
+fn start_notice(evt: AdapterEvent) -> Option<String> {
+    match evt {
+        AdapterEvent::Message { payload, .. } if payload["marker"] == "cctui/start-question" => {
+            Some(payload["text"].as_str().unwrap().to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// The worker's screen stands still: the picture for the held attach is in, and is a minute old.
+async fn stand_still(d: &Driver) {
+    let drawn = async {
+        while d.attach.snapshot(SHORT).is_none_or(|a| a.last_output_at.is_none()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(BOUND, drawn).await.expect("the held attach is drawn");
+    d.attach.set_quiet_since(SHORT, std::time::SystemTime::now() - Duration::from_mins(1));
+}
+
+const UNKNOWN_QUESTION: &str = "\x1b[2J\x1b[H\u{2500}\u{2500}\u{2500}\r\n May the ferret drive?\r\n\r\n \
+     \u{276f} No\r\n   Yes, let it\r\n\r\n Enter to confirm \u{b7} Esc to cancel\r\n";
+
+#[tokio::test]
+async fn an_unknown_question_at_the_start_is_told_once_with_its_text() {
+    let (mut d, mut rx) = driver();
+    let (_, typed) = fake_daemon(&d, UNKNOWN_QUESTION.as_bytes().to_vec());
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    stand_still(&d).await;
+    let told = async {
+        loop {
+            d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some(text) = std::iter::from_fn(|| rx.try_recv().ok()).find_map(start_notice) {
+                return text;
+            }
+            // On a slow machine a read may get no picture; then the next one does.
+            if d.start_questions.got_no_picture(SHORT) {
+                d.start_questions.hurry();
+            }
+        }
+    };
+    let text = tokio::time::timeout(BOUND, told).await.expect("the question is told");
+    assert!(text.contains("May the ferret drive?") && text.contains("Yes, let it"), "{text}");
+    assert!(!text.contains('\u{2500}'), "{text}");
+    assert!(!d.start_questions.due(SHORT, Instant::now() + Duration::from_mins(1)), "told once");
+    assert!(typed.lock().unwrap().is_empty(), "no key reaches the worker");
+}
+
+#[tokio::test]
+async fn a_worker_whose_screen_does_not_come_is_read_again() {
+    let (mut d, _rx) = driver();
+    let _daemon = fake_daemon(&d, Vec::new());
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    d.attach.set_quiet_since(SHORT, std::time::SystemTime::now() - Duration::from_mins(1));
+    d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+    let read = async {
+        while !d.start_questions.got_no_picture(SHORT) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(BOUND, read).await.expect("the read comes to its end");
+}
+
+#[tokio::test]
+async fn no_start_question_is_told_when_nothing_waits_or_the_session_ran() {
+    for (screen, transcript, quiet) in [
+        ("\u{2500}\u{2500}\r\n> \r\n\u{2500}\u{2500}\r\n", false, true),
+        (UNKNOWN_QUESTION, true, true),
+        (UNKNOWN_QUESTION, false, false),
+    ] {
+        let (mut d, mut rx) = driver();
+        let _daemon = fake_daemon(&d, screen.as_bytes().to_vec());
+        if transcript {
+            std::fs::write(transcript_of(&d), "{\"type\":\"user\"}\n").unwrap();
+        }
+        d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+        let back = Duration::from_secs(if quiet { 60 } else { 0 });
+        d.attach.set_quiet_since(SHORT, std::time::SystemTime::now() - back);
+        d.apply_snapshot(vec![snap(SHORT, "running", None)]).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).find_map(start_notice).is_none());
+    }
 }

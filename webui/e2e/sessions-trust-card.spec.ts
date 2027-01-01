@@ -60,6 +60,8 @@ test.describe('folder-trust card', () => {
 		await expect(card(page).getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
 		await expect(page.getByText('No events yet.')).toHaveCount(0);
 
+		// A card that has just come takes no answer yet: the press may have been meant for another.
+		await page.waitForTimeout(700);
 		await card(page).getByRole('button', { name: 'Trust', exact: true }).click();
 		await expect.poll(() => responses(socket).length).toBe(1);
 		expect(responses(socket)[0]).toMatchObject({

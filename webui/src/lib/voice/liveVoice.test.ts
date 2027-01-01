@@ -4,9 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VOICE, type VoiceSettings } from '#lib/settings.svelte.ts';
 import type { ChunkerOptions } from './chunker';
 import {
-	BARGE_IN_MS,
-	CUT_HEARD_MS,
 	CUT_HEARD_MS_PER_CHAR,
+	cutHeardMs,
 	DELIVERY_WAIT_MS,
 	ECHO_TAIL_MS,
 	GIVE_UP_MS,
@@ -73,6 +72,8 @@ class FakeSocket implements SocketLike {
 	}
 }
 
+const CUT_HEARD_MS = cutHeardMs(DEFAULT_VOICE.bargeInMs);
+
 /** Each sent frame as its control type or its binary byte length. */
 function kinds(sent: (string | ArrayBuffer)[]): (string | number)[] {
 	return sent.map((s) => (typeof s === 'string' ? JSON.parse(s).type : s.byteLength));
@@ -98,7 +99,7 @@ function hears(cb: VadCallbacks | null, ms: number, level: number, prob: number,
 function barge(cb: VadCallbacks | null, sampleRate = 1000) {
 	hears(cb, 1200, 0.01, 0.9, sampleRate);
 	cb?.onSpeechStart();
-	hears(cb, BARGE_IN_MS + FRAME_MS, 0.2, 0.9, sampleRate);
+	hears(cb, DEFAULT_VOICE.bargeInMs + FRAME_MS, 0.2, 0.9, sampleRate);
 }
 
 const CALLS = [
@@ -110,6 +111,7 @@ function harness(
 	opts: {
 		vadFails?: boolean;
 		bargeIn?: boolean;
+		bargeInMs?: number;
 		language?: 'auto' | 'en' | 'fr';
 		whisper?: boolean;
 		chunker?: Partial<ChunkerOptions>;
@@ -155,6 +157,7 @@ function harness(
 	const pace = { speed: 1 };
 	const release = vi.fn();
 	const tones = { unlock: vi.fn(), play: vi.fn(), release: vi.fn() };
+	const left = vi.fn();
 	const voice = new LiveVoice({
 		connect: (url) => (socket = new FakeSocket(url)),
 		vad: async (c, o) => {
@@ -167,6 +170,7 @@ function harness(
 		speed: () => pace.speed,
 		playingElsewhere: opts.playingElsewhere,
 		tones,
+		left,
 		moved: opts.moved,
 		voiceOf: opts.voiceOf,
 		talk: opts.talk,
@@ -179,6 +183,7 @@ function harness(
 			...DEFAULT_VOICE,
 			voice: 'af_sky',
 			bargeIn: opts.bargeIn ?? true,
+			bargeInMs: opts.bargeInMs ?? DEFAULT_VOICE.bargeInMs,
 			language: opts.language ?? 'auto',
 			mode: opts.whisper ? 'whisper' : 'voice',
 			sentSound: opts.sentSound ?? true,
@@ -202,6 +207,7 @@ function harness(
 		vad,
 		player,
 		tones,
+		left,
 		release,
 		opened,
 		settle,
@@ -301,7 +307,8 @@ describe('LiveVoice', () => {
 				spoken_style: 'brief',
 				voice: 'af_sky',
 				language: 'auto',
-				commands: true
+				commands: true,
+				stop_words: DEFAULT_VOICE.stopWords
 			}
 		]);
 		expect(h.vad.start).toHaveBeenCalled();
@@ -368,7 +375,7 @@ describe('LiveVoice', () => {
 	});
 
 	it('barges in once speech over a reply is sustained', async () => {
-		const h = harness();
+		const h = harness({ bargeInMs: 600 });
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
@@ -647,7 +654,7 @@ describe('LiveVoice', () => {
 		frame(30, 0.3, 0.9);
 		h.cb?.onSpeechEnd();
 		const sent = h.socket!.sent.slice(before);
-		expect(kinds(sent)).toEqual(['part', 2 * 310, 2 * 50]);
+		expect(kinds(sent)).toEqual(['part', 2 * 310, 'quiet', 2 * 50]);
 		const first = new Int16Array(sent[1] as ArrayBuffer);
 		expect(first[0]).toBe(Math.floor(0.1 * 0x7fff));
 		expect(first[10]).toBe(Math.floor(0.2 * 0x7fff));
@@ -667,16 +674,16 @@ describe('LiveVoice', () => {
 		h.socket?.open();
 		await h.settle();
 		h.socket?.frame({ type: 'listen', part_ms: 100 });
-		expect(utterance()).toEqual(['part', 200, 'part', 200, 'part', 200, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 200, 'part', 200, 'part', 200, 'quiet', 'utterance_end']);
 		h.socket?.frame({ type: 'listen', part_ms: null });
-		expect(utterance()).toEqual(['part', 600, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 600, 'quiet', 'utterance_end']);
 
 		h.socket?.frame({ type: 'listen', part_ms: 100 });
 		h.voice.stop();
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
-		expect(utterance()).toEqual(['part', 600, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 600, 'quiet', 'utterance_end']);
 	});
 
 	it('waits for as much speech as the server asks before sending a part at a pause', async () => {
@@ -693,18 +700,18 @@ describe('LiveVoice', () => {
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
-		expect(utterance()).toEqual(['part', 400, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 400, 'quiet', 'utterance_end']);
 		h.socket?.frame({ type: 'listen', part_ms: null, min_part_ms: 250 });
-		expect(utterance()).toEqual([400]);
+		expect(utterance()).toEqual(['quiet', 400]);
 		h.socket?.frame({ type: 'listen', part_ms: null, min_part_ms: null });
-		expect(utterance()).toEqual(['part', 400, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 400, 'quiet', 'utterance_end']);
 
 		h.socket?.frame({ type: 'listen', part_ms: null, min_part_ms: 250 });
 		h.voice.stop();
 		await h.voice.start('sess');
 		h.socket?.open();
 		await h.settle();
-		expect(utterance()).toEqual(['part', 400, 'utterance_end']);
+		expect(utterance()).toEqual(['part', 400, 'quiet', 'utterance_end']);
 	});
 
 	it('closes a streamed utterance with utterance_end when speech ends on a flush', async () => {
@@ -717,7 +724,7 @@ describe('LiveVoice', () => {
 		for (let i = 0; i < 6; i++) h.cb?.onFrame(new Float32Array(50).fill(0.2), 0.9);
 		h.cb?.onSpeechEnd();
 		const sent = h.socket!.sent.slice(before);
-		expect(kinds(sent)).toEqual(['part', 600, 'utterance_end']);
+		expect(kinds(sent)).toEqual(['part', 600, 'quiet', 'utterance_end']);
 	});
 
 	it('a misfire sends nothing and leaves nothing for the next utterance', async () => {
@@ -807,19 +814,19 @@ describe('LiveVoice', () => {
 		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
 		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
 		h.voice.sendNow();
-		expect(kinds(sock.sent.slice(before))).toEqual([120, 'send_now']);
+		expect(kinds(sock.sent.slice(before))).toEqual(['quiet', 120, 'send_now']);
 		expect(h.voice.hearing).toBe(false);
 
 		h.cb?.onFrame(new Float32Array(30).fill(0.2), 0.9);
 		h.cb?.onSpeechEnd();
-		expect(sock.sent.length).toBe(before + 2);
+		expect(sock.sent.length).toBe(before + 3);
 		sock.frame({ type: 'transcript', text: 'hello there' });
 		expect(h.voice.status).toBe('thinking');
 
 		speak(h, [0.1, 0.1]);
-		const next = sock.sent.slice(before + 2);
-		expect(next).toHaveLength(1);
-		expect(next[0]).toBeInstanceOf(ArrayBuffer);
+		const next = sock.sent.slice(before + 3);
+		expect(kinds(next)).toEqual(['quiet', 64]);
+		expect(next[1]).toBeInstanceOf(ArrayBuffer);
 	});
 
 	it('plays replies at the speed setting without asking the server for it', async () => {
@@ -1490,6 +1497,10 @@ describe('LiveVoice reconnect', () => {
 		expect(sock.texts()).toEqual([expect.objectContaining({ type: 'mode' })]);
 		expect(h.voice.status).toBe('listening');
 		expect(h.voice.muted).toBe(true);
+		h.voice.setMuted(false);
+		sock.drop();
+		back(h);
+		vi.advanceTimersByTime(3000);
 		expect(h.opened).toHaveLength(1);
 		expect(h.vad.destroy).not.toHaveBeenCalled();
 	});
@@ -1520,15 +1531,32 @@ describe('LiveVoice reconnect', () => {
 		h.socket?.frame({ type: 'delivered', utterances: 1, sent: true });
 		h.socket?.drop();
 		const second = back(h);
-		expect(kinds(second.sent)).toEqual(['mode', 1280]);
+		expect(kinds(second.sent)).toEqual(['mode', 'quiet', 1280]);
 		speech(h, 960);
 		second.frame({ type: 'delivered', utterances: 1, sent: true });
 		second.drop();
 		const third = back(h);
-		expect(kinds(third.sent)).toEqual(['mode', 1920]);
+		expect(kinds(third.sent)).toEqual(['mode', 'quiet', 1920]);
 		third.frame({ type: 'delivered', utterances: 1, sent: true });
 		third.drop();
 		expect(kinds(back(h).sent)).toEqual(['mode']);
+	});
+
+	it('tells the next connection that a reply was cut while there was none', async () => {
+		const h = await live();
+		h.socket?.drop();
+		h.voice.stopReading();
+		h.voice.interrupt();
+		h.voice.stopReading();
+		const sock = back(h);
+		const cuts = () => types(sock).filter((t) => t === 'interrupt' || t === 'skip');
+		expect(cuts()).toEqual(['interrupt']);
+		sock.frame({ type: 'speak_start', line_id: '1-1', text: 'Of the reply that was cut.' });
+		expect(h.player.begin).not.toHaveBeenCalled();
+		sock.frame({ type: 'speak_start', line_id: '2-1', text: 'The next.' });
+		expect(h.player.begin).toHaveBeenCalledWith('2-1');
+		sock.drop();
+		expect(types(back(h))).not.toContain('interrupt');
 	});
 
 	it('finishes on the new connection an utterance that began on the old one', async () => {
@@ -1546,7 +1574,7 @@ describe('LiveVoice reconnect', () => {
 		h.cb?.onSpeechEnd();
 		const sent = kinds(back(h).sent).slice(1);
 		expect(sent.slice(0, 2)).toEqual(part);
-		expect(sent).toHaveLength(3);
+		expect(sent).toHaveLength(4);
 	});
 
 	it('retries on microphone frames alone, as timers barely run with the screen off', async () => {
@@ -1588,6 +1616,33 @@ describe('LiveVoice reconnect', () => {
 describe('LiveVoice on a connection that stays open and goes silent', () => {
 	beforeEach(() => vi.useFakeTimers());
 	afterEach(() => vi.useRealTimers());
+
+	it.each([
+		['longer than it would try to reconnect: it is over', GIVE_UP_MS + 1000, false, 'error'],
+		['less: it goes on', GIVE_UP_MS - 60_000, false, 'listening'],
+		['longer, but muted: it goes on', GIVE_UP_MS + 1000, true, 'listening']
+	])('a page that slept %s', async (_, ms, muted, status) => {
+		const h = await live();
+		if (muted) h.voice.setMuted(true);
+		// No timer runs in a page that sleeps.
+		vi.setSystemTime(Date.now() + ms);
+		h.voice.reconnect(true);
+		await h.settle();
+		expect(h.voice.status).toBe(status);
+		expect(h.voice.active && !h.voice.muted).toBe(status === 'listening' && !muted);
+	});
+
+	it('a call ended from another device is over, and does not come back', async () => {
+		const h = await live();
+		const { socket } = h;
+		h.socket?.frame({ type: 'moved', device: 'Chrome · Android', ended: true });
+		expect(h.voice.active).toBe(false);
+		expect(h.left).toHaveBeenCalledWith('Chrome · Android', true);
+		vi.advanceTimersByTime(TRANSCRIPT_WAIT_MS + GIVE_UP_MS);
+		h.voice.reconnect(true);
+		expect(h.voice.active).toBe(false);
+		expect(h.socket).toBe(socket);
+	});
 
 	const FOUND_MS = 10_500;
 
@@ -2352,6 +2407,31 @@ describe('LiveVoice with several sessions', () => {
 			expect(h.socket?.asked('focus')).toEqual(multi ? [{ type: 'focus', session_id: 'b' }] : []);
 			h.voice.stop();
 		}
+	});
+
+	it('picks the session tapped while there was no connection, after what was said before the tap', async () => {
+		vi.useFakeTimers();
+		const h = harness({ multi: true });
+		await h.voice.start('a');
+		h.socket?.open();
+		await h.settle();
+		h.socket?.drop();
+		const say = (ms: number) => {
+			h.cb?.onSpeechStart();
+			hears(h.cb, ms, 0.2, 0.9);
+			h.cb?.onSpeechEnd();
+		};
+		say(320);
+		h.voice.focus('b');
+		say(640);
+		vi.advanceTimersByTime(RETRY_MS[0]);
+		h.socket?.open();
+		const order = (h.socket?.log ?? []).map((d) => (typeof d === 'string' ? JSON.parse(d).type : d.byteLength));
+		const said = order.filter((o) => o === 'focus' || typeof o === 'number');
+		expect(said.slice(0, 2)).toEqual([640, 'focus']);
+		expect(said.slice(2).reduce((sum, bytes) => sum + bytes, 0)).toBe(1280);
+		h.voice.stop();
+		vi.useRealTimers();
 	});
 
 	it('goes on with the session the server moved to, there after a reconnect too', async () => {

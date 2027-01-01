@@ -7,6 +7,7 @@ use cctui_proto::adapter::{AdapterId, PermissionMode, SessionSpec};
 use cctui_proto::api::{SpawnCapability, SpawnChildRequest, SpawnChildResponse};
 use cctui_server_kernel::accounts_types::AccountRef;
 use cctui_server_kernel::error::AppError;
+use cctui_server_kernel::isolation;
 use uuid::Uuid;
 pub const AGENT_PROFILE_ENV: &str = "CCTUI_OPENCODE_AGENT";
 fn deny(code: StatusCode, msg: impl Into<String>) -> AppError {
@@ -71,14 +72,16 @@ pub async fn load_parent(
     session_id: &str,
     caller: Uuid,
 ) -> Result<Parent, AppError> {
-    type ParentRow = (Option<Uuid>, Option<String>, Option<Uuid>, Option<String>);
-    let row: Option<ParentRow> = sqlx::query_as(
-        "SELECT machine_uuid, working_dir, user_id, permission_mode FROM sessions WHERE id = $1",
-    )
+    type ParentRow = (Option<Uuid>, Option<String>, Option<Uuid>, Option<String>, Option<String>);
+    let row: Option<ParentRow> = sqlx::query_as(concat!(
+        "SELECT s.machine_uuid, s.working_dir, s.user_id, s.permission_mode, ",
+        cctui_server_kernel::chosen_mode_sql!("s"),
+        " FROM sessions s WHERE s.id = $1",
+    ))
     .bind(session_id)
     .fetch_optional(state.child_state().pool())
     .await?;
-    let Some((machine_uuid, working_dir, user_id, mode)) = row else {
+    let Some((machine_uuid, working_dir, user_id, reported, chosen)) = row else {
         return Err(deny(StatusCode::NOT_FOUND, "calling session not found"));
     };
     let (Some(machine_uuid), Some(user_id)) = (machine_uuid, user_id) else {
@@ -92,7 +95,7 @@ pub async fn load_parent(
         machine_uuid,
         working_dir,
         user_id,
-        permission_mode: mode.as_deref().and_then(PermissionMode::from_session_label),
+        permission_mode: PermissionMode::to_give(chosen.as_deref(), reported.as_deref()),
     })
 }
 
@@ -470,6 +473,32 @@ fn child_spec(
     }
 }
 
+/// Reserve the start of a session of the person's own under the limits its
+/// starter has for children.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, user_id = %caller))]
+pub async fn reserve_start(
+    state: &impl ChildExecutionContext,
+    caller: Uuid,
+    session_id: &str,
+    req: &SpawnChildRequest,
+    key: Uuid,
+) -> Result<SpawnCapability, AppError> {
+    let parent = load_parent(state, session_id, caller).await?;
+    let cap = capability_for(state, session_id).await;
+    let usage = Usage { parent_mode: parent.permission_mode, ..Usage::default() };
+    let (_, limits) = crate::child_policy::reserve_child(
+        state,
+        state.child_state().pool(),
+        session_id,
+        cap.as_ref(),
+        req,
+        usage,
+        &key.to_string(),
+    )
+    .await?;
+    Ok(limits)
+}
+
 /// Prepare and deliver a child under its parent's existing capability.
 #[tracing::instrument(
     target = "otel",
@@ -844,6 +873,7 @@ pub async fn resolve_child_adapter(
     if child_machine.is_none() {
         return Err(deny(StatusCode::CONFLICT, "child session has no machine"));
     }
+    isolation::refuse_apart(pool, Some(parent.machine_uuid), child_machine).await?;
     adapter_id
         .filter(|a| !a.is_empty())
         .ok_or_else(|| deny(StatusCode::CONFLICT, "child session has no adapter"))
@@ -927,6 +957,7 @@ pub async fn deliver_completion(
             format!("parent session {} is {}", parent.id, parent.state()),
         ));
     }
+    isolation::refuse_apart(pool, child.machine_uuid, parent.machine_uuid).await?;
     let turn = envelope(&child, &cctui_server_kernel::envelope_guard::neutralize(body));
     match deliver(
         state.child_state().pool(),
@@ -990,6 +1021,7 @@ pub async fn archive_descendant(
             .map(|c| c.id)
             .collect();
     swept.push(target.to_owned());
+    isolation::refuse_apart_sessions(state.child_state().pool(), session_id, &swept).await?;
     if !state.archive_child_tree(caller, session_id, target).await? {
         return Err(deny(
             StatusCode::CONFLICT,

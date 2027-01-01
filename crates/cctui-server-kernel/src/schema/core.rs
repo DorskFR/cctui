@@ -44,6 +44,8 @@ pub const MIGRATIONS: &[Migration] = &[
     migration!(version: 24, include_str!("../../schema/core/0024_gateway_rate_budget.sql")),
     migration!(version: 25, include_str!("../../schema/core/0025_session_archived_at.sql")),
     migration!(version: 26, include_str!("../../schema/core/0026_usage_provider.sql")),
+    migration!(version: 27, include_str!("../../schema/core/0027_purged_usage.sql")),
+    migration!(version: 28, include_str!("../../schema/core/0028_machine_isolated.sql")),
 ];
 
 const LEGACY_LAST: &str = include_str!("../../../../migrations/191_file_blobs.up.sql");

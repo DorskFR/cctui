@@ -241,6 +241,10 @@ pub const ROUTES: &[Route] = routes! {
         "Whether speech is enabled and its effective models and voice.";
     "get_voice_voices": Get "/voice/voices" in Voice,
         "The voices of the instance text-to-speech model.";
+    "get_voice_calls": Get "/voice/calls" gives "VoiceCalls" in Voice,
+        "The caller's running call and, with `?session=`, those others hold with that session.";
+    "post_voice_calls_end": Post "/voice/calls/end" takes "VoiceCallEnd" in Voice,
+        "End a running call on whatever device it runs.";
     "post_voice_transcribe": Post "/voice/transcribe" in Voice,
         "Transcribe a multipart `file` audio part (size-capped) to text.";
     "post_voice_speak": Post "/voice/speak" in Voice,
@@ -339,6 +343,8 @@ pub const ROUTES: &[Route] = routes! {
         "List dispatch targets available for a spawn.";
     "get_dispatch_records_failed": Get "/dispatch-records/failed" gives "FailedDispatch[]",
         "Dispatches the dispatcher refused or whose worker never ran to a session.";
+    "get_dispatch_records_worker_jobs": Get "/dispatch-records/worker-jobs" gives "WorkerJobs",
+        "Worker jobs that were lost and need the user, and those waiting for room on a node.";
     "post_dispatch_records_by_id_redispatch": Post "/dispatch-records/{id}/redispatch" gives "DispatchResponse",
         "Send a recorded dispatch again as a new dispatch.";
     "post_dispatch_records_by_id_dismiss": Post "/dispatch-records/{id}/dismiss",
@@ -401,6 +407,8 @@ pub const ROUTES: &[Route] = routes! {
         "The harness table: ids, families, capabilities and permission modes.";
     "get_models_by_harness": Get "/models/{harness}" gives "HarnessModels",
         "Model and effort options for a harness picker (optional machine_id).";
+    "get_client_models": Get "/client/models" gives "ClientModels",
+        "For a program's own key: the models it may name when it starts a session.";
     "get_meta_usage_probes": Get "/meta/usage-probes" gives "UsageProbeInfo[]",
         "The quota-probe registry, for the account usage-probe picker.";
     "get_me": Get "/me" gives "MeResponse",
@@ -617,6 +625,16 @@ pub const ROUTES: &[Route] = routes! {
         "Deregister a session (mark it gone).";
     "post_sessions_spawn": Post "/sessions/spawn" in MachineSpawn,
         "Spawn a new session on a machine, with optional file uploads.";
+    "post_uploads": Post "/uploads" takes "UploadRequest" gives "UploadState" in Uploads,
+        "Begin the upload of one file in parts.";
+    "get_uploads_by_id": Get "/uploads/{id}" gives "UploadState" in Uploads,
+        "Which parts of an upload have arrived, to resume it.";
+    "delete_uploads_by_id": Delete "/uploads/{id}" in Uploads,
+        "Cancel an upload and remove what arrived of it.";
+    "put_uploads_by_id_parts_by_part": Put "/uploads/{id}/parts/{part}" in Uploads,
+        "Send one part of an upload as the raw request body.";
+    "post_uploads_by_id_finish": Post "/uploads/{id}/finish" gives "UploadedFile" in Uploads,
+        "Make a file of the parts, to name it in a later request.";
     "post_sessions_by_id_files": Post "/sessions/{id}/files" in Uploads,
         "Attach files to a live session mid-conversation.";
     "get_sessions": Get "/sessions",
@@ -701,6 +719,8 @@ pub const ROUTES: &[Route] = routes! {
         "Rename a session.";
     "get_sessions_by_id_conversation": Get "/sessions/{id}/conversation",
         "Fetch a session's normalized conversation transcript.";
+    "get_sessions_by_id_text": Get "/sessions/{id}/text",
+        "Follow a session's reply text as newline-delimited JSON, with a client key only.";
     "get_sessions_by_id_result": Get "/sessions/{id}/result" gives "SessionResult",
         "Completion state and final assistant text of a session.";
     "get_sessions_by_id_search": Get "/sessions/{id}/search" in TranscriptSearch,
@@ -753,6 +773,10 @@ pub const ROUTES: &[Route] = routes! {
         "What the agent is waiting on from the user.";
     "post_sessions_by_id_user_actions_by_aid_tick": Post "/sessions/{id}/user-actions/{aid}/tick",
         "Resolve one user action as the user (done or dropped).";
+    "post_sessions_by_id_user_actions_by_aid_answer": Post "/sessions/{id}/user-actions/{aid}/answer" takes "AnswerUserActionRequest" gives "UserActionAnswered",
+        "Answer one user action with its options or own words; the agent gets it as a message.";
+    "delete_sessions_by_id_user_actions_by_aid_answer": Delete "/sessions/{id}/user-actions/{aid}/answer" gives "UserActionAnswered",
+        "Take an answer back, as long as it has not gone to the agent.";
     "get_presets": Get "/presets" gives "LaunchPreset" in Automation,
         "List your launch presets, or save one.";
     "post_presets": Post "/presets" takes "LaunchPresetRequest" gives "LaunchPreset" in Automation,
@@ -847,6 +871,12 @@ pub const ROUTES: &[Route] = routes! {
         "Revoke a user's API key (admin).";
     "patch_users_by_id_keys_by_kid_acls": Patch "/users/{id}/keys/{kid}/acls",
         "Set a key's scope grant (admin).";
+    "get_users_by_id_keys_by_kid_purge": Get "/users/{id}/keys/{kid}/purge" gives "ClientKeyPurge" in MachineSpawn,
+        "Dry run: which sessions of a client key would be deleted now, and which stay and why (self or admin, a person).";
+    "put_users_by_id_keys_by_kid_purge": Put "/users/{id}/keys/{kid}/purge" takes "ClientKeyPurgeRequest" in MachineSpawn,
+        "Set after how many quiet hours the sessions of a client key are deleted for good; has to be confirmed (self or admin, a person).";
+    "post_users_by_id_keys_by_kid_purge_confirm": Post "/users/{id}/keys/{kid}/purge/confirm" takes "ClientKeyPurgeRequest" in MachineSpawn,
+        "Confirm that deletion for exactly these hours; nothing is deleted before (self or admin, a person).";
     "post_version_refresh": Post "/version/refresh" in SelfUpdate,
         "Probe upstream for a newer release now instead of waiting out the background interval.";
     "get_version_changelog": Get "/version/changelog" gives "ChangelogResponse" in SelfUpdate,
@@ -857,6 +887,16 @@ pub const ROUTES: &[Route] = routes! {
         "The most recent update-hook run and where it got to.";
     "post_otlp_v1_traces": Post "/otlp/v1/traces" in Observability,
         "Forward the webui's OTLP trace export to this server's collector.";
+    "get_lending": Get "/lending" gives "LentApp[]" in Plugins,
+        "The caller's apps that can be lent, whether each runs, and the session that has it.";
+    "get_lending_orders": Get "/lending/orders" in Plugins,
+        "For such an app itself: who has it, and what its owner said to that session.";
+    "put_sessions_by_id_lending_by_app": Put "/sessions/{id}/lending/{app}" in Plugins,
+        "Lend an app to this session.";
+    "delete_sessions_by_id_lending_by_app": Delete "/sessions/{id}/lending/{app}" in Plugins,
+        "Take a lent app back from this session.";
+    "post_page_errors": Post "/page-errors" in Observability,
+        "Write an error of the web page to the server's log, without what was on the page.";
     "post_users_by_id_keys_revoke": Post "/users/{id}/keys/revoke" takes "RevokeKeysRequest" gives "RevokeKeysResponse",
         "Revoke several of a user's API keys at once, with one outcome per key (self or admin).";
     "put_sessions_by_id_auto_archive": Put "/sessions/{id}/auto-archive" takes "AutoArchiveRequest",

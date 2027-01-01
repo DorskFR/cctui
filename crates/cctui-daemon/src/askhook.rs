@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -50,6 +50,11 @@ pub fn run(event: &str, sock: &Path, deny: bool) -> anyhow::Result<()> {
         eprintln!("cctui-daemon ask-hook: payload missing session_id");
         return Ok(());
     };
+
+    if event == "perm-ask" {
+        run_perm_ask(sock, session_id, &payload);
+        return Ok(());
+    }
 
     if event == "perm" {
         run_perm(sock, session_id, &payload);
@@ -322,21 +327,102 @@ fn run_perm(sock: &Path, session_id: &str, payload: &Value) {
     }
 }
 
-/// Send `line` to the daemon and block reading a single newline-delimited JSON
-/// decision back on the same connection. Returns `Ok(None)` if the
-/// daemon closes without a decision or the reply isn't JSON. The read has no
-/// explicit timeout: the daemon bounds its own wait and always writes a
-/// decision (`defer` on its timeout) before the hook's configured `timeout`
-/// ceiling, so this can't hang the turn indefinitely.
+/// Handle a `PermissionRequest` hook. It fires only when Claude Code shows its dialog, in any mode,
+/// so no mode is skipped. Without an answer it prints nothing and the dialog stays.
+fn run_perm_ask(sock: &Path, session_id: &str, payload: &Value) {
+    let request = json!({
+        "kind": "perm-request",
+        "dialog": true,
+        "session_id": session_id,
+        "hook_id": format!("{session_id}-{}", std::process::id()),
+        "tool": payload.get("tool_name").and_then(Value::as_str).unwrap_or_default(),
+        "input": payload.get("tool_input").cloned().unwrap_or(Value::Null),
+    });
+    match request_decision(sock, &request.to_string()) {
+        Ok(decision) => {
+            if let Some(decision) = decision.filter(answers_dialog) {
+                println!("{decision}");
+            }
+        }
+        Err(err) => eprintln!("cctui-daemon ask-hook: perm decision unavailable: {err}"),
+    }
+}
+
+/// A daemon older than this hook answers in the `PreToolUse` format.
+fn answers_dialog(decision: &Value) -> bool {
+    decision.pointer("/hookSpecificOutput/hookEventName").and_then(Value::as_str)
+        == Some("PermissionRequest")
+}
+
+/// How long a permission question waits for a daemon that is away: up to four seconds at an update,
+/// six after a crash.
+const DAEMON_AWAY: Duration = Duration::from_secs(20);
+/// How often it is asked again of a daemon that hangs up at once.
+const ASK_AGAIN: usize = 3;
+/// A daemon that held the question this long was replaced meanwhile, it did not hang up at once.
+const HELD: Duration = Duration::from_secs(10);
+
+/// Ask the daemon, and ask again under the same id when it went away without a word. The dialog
+/// that takes over from this hook is not reported by every worker, so nobody might see it.
 fn request_decision(sock: &Path, line: &str) -> std::io::Result<Option<Value>> {
+    ask_until_answered(sock, line, DAEMON_AWAY, HELD)
+}
+
+/// Says that a question waited for the daemon of `sock` in vain, so that the next one does not. The
+/// daemon removes it when it listens again.
+pub(crate) fn stopped_mark(sock: &Path) -> std::path::PathBuf {
+    let mut name = sock.as_os_str().to_owned();
+    name.push(".stopped");
+    name.into()
+}
+
+fn ask_until_answered(
+    sock: &Path,
+    line: &str,
+    away: Duration,
+    held: Duration,
+) -> std::io::Result<Option<Value>> {
+    let mut lost = Instant::now();
+    let mut asked = 0;
+    let stopped = stopped_mark(sock);
+    loop {
+        let sent = Instant::now();
+        let result = ask_once(sock, line);
+        if sent.elapsed() >= held {
+            asked = 0;
+        }
+        match &result {
+            Ok(answer) if !answer.trim().is_empty() => {
+                return Ok(serde_json::from_str(answer.trim()).ok());
+            }
+            Ok(_) if asked < ASK_AGAIN => {
+                asked += 1;
+                lost = Instant::now();
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::PermissionDenied && !stopped.exists() => {
+                if lost.elapsed() >= away {
+                    let _ = std::fs::write(&stopped, "");
+                    return result.map(|_| None);
+                }
+            }
+            _ => return result.map(|_| None),
+        }
+        std::thread::sleep(Duration::from_millis(500).min(away));
+    }
+}
+
+/// Send `line` to the daemon and block reading a single newline-delimited JSON
+/// decision back on the same connection. Empty when the daemon closes without one. The read has no
+/// explicit timeout: the daemon bounds its own wait and always writes a
+/// decision (`defer` on its timeout) before the hook's configured `timeout`.
+fn ask_once(sock: &Path, line: &str) -> std::io::Result<String> {
     let mut stream = send(sock, line)?;
     let mut buf = String::new();
-    stream.read_to_string(&mut buf)?;
-    let buf = buf.trim();
-    if buf.is_empty() {
-        return Ok(None);
+    // A daemon that dies resets the connection: the same as closing it without a word.
+    match stream.read_to_string(&mut buf) {
+        Err(err) if err.kind() != std::io::ErrorKind::ConnectionReset => Err(err),
+        _ => Ok(buf),
     }
-    Ok(serde_json::from_str(buf).ok())
 }
 
 /// Fallback for a missing/truncated `tool_input.plan`: read the most
@@ -636,6 +722,74 @@ mod tests {
         assert_eq!(scan_preamble("not json\n{also not\n"), None);
     }
 
+    /// A daemon on `sock` that takes one question per answer; without one it hangs up.
+    fn daemon(
+        sock: std::path::PathBuf,
+        answers: Vec<Option<&'static str>>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        std::thread::spawn(move || {
+            let mut heard = Vec::new();
+            for answer in answers {
+                let _ = std::fs::remove_file(&sock);
+                let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line)
+                    .unwrap();
+                heard.push(line.trim().to_owned());
+                if let Some(answer) = answer {
+                    (&stream).write_all(answer.as_bytes()).unwrap();
+                }
+            }
+            heard
+        })
+    }
+
+    #[test]
+    fn a_question_outlives_a_daemon_that_goes_away() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("d.sock");
+        let secs = Duration::from_secs;
+        let ask = |away, held| ask_until_answered(&sock, "q", away, held);
+        let server = daemon(sock.clone(), vec![None, None, Some("{\"a\":1}\n")]);
+        assert_eq!(ask(secs(5), secs(60)).unwrap(), Some(json!({ "a": 1 })));
+        assert_eq!(server.join().unwrap(), ["q", "q", "q"], "the same question each time");
+
+        let mut restarts = vec![None; ASK_AGAIN + 2];
+        restarts.push(Some("{\"a\":1}\n"));
+        let server = daemon(sock.clone(), restarts);
+        assert_eq!(ask(secs(5), Duration::ZERO).unwrap(), Some(json!({ "a": 1 })), "each held it");
+        server.join().unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        assert!(ask(Duration::from_millis(50), secs(60)).is_err(), "nobody came back");
+    }
+
+    #[test]
+    fn only_the_first_question_waits_for_a_daemon_that_is_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("d.sock");
+        let took = || {
+            let start = Instant::now();
+            ask_until_answered(&sock, "q", Duration::from_secs(1), Duration::from_mins(1))
+                .unwrap_err();
+            start.elapsed()
+        };
+        assert!(took() >= Duration::from_secs(1));
+        assert!(took() + took() < Duration::from_millis(200));
+        std::fs::remove_file(stopped_mark(&sock)).unwrap();
+        assert!(took() >= Duration::from_secs(1), "it had been back in between");
+    }
+
+    #[test]
+    fn a_daemon_that_keeps_hanging_up_is_not_asked_for_ever() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("d.sock");
+        let server = daemon(sock.clone(), vec![None; ASK_AGAIN + 1]);
+        let answer = ask_until_answered(&sock, "q", Duration::from_secs(5), Duration::from_mins(1));
+        assert_eq!(answer.unwrap(), None);
+        assert_eq!(server.join().unwrap().len(), ASK_AGAIN + 1);
+    }
+
     #[test]
     fn perm_hook_defers_in_bypass_mode() {
         // yolo (bypassPermissions) must never park a tool for a human
@@ -790,5 +944,17 @@ mod tests {
             assert!(worktree_isolation_decision(&payload).is_none(), "{payload}");
         }
         assert!(worktree_isolation_decision(&json!({"tool_name": "Agent"})).is_none());
+    }
+
+    #[test]
+    fn a_dialog_hook_repeats_only_an_answer_to_a_dialog() {
+        let answer = json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest"}});
+        assert!(answers_dialog(&answer));
+        for other in [
+            Value::Null,
+            json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "defer"}}),
+        ] {
+            assert!(!answers_dialog(&other), "{other}");
+        }
     }
 }

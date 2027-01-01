@@ -12,7 +12,7 @@ use std::time::Instant;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use cctui_server_kernel::envelope_guard;
+use cctui_server_kernel::{envelope_guard, isolation};
 use serde_json::{Value, json};
 
 use cctui_proto::api::PeerMessageRequest;
@@ -178,9 +178,11 @@ async fn remote_link(
     let Some(link_id) = crate::cctuiverse::parse_remote_ref(target) else {
         return Err(refuse(Refusal::Unknown));
     };
-    crate::cctuiverse::link_for_session(state.pool(), &me.id, link_id)
+    let link = crate::cctuiverse::link_for_session(state.pool(), &me.id, link_id)
         .await?
-        .ok_or_else(|| refuse(Refusal::Unknown))
+        .ok_or_else(|| refuse(Refusal::Unknown))?;
+    isolation::refuse_apart(state.pool(), me.machine_uuid, None).await?;
+    Ok(link)
 }
 
 /// Hostname of each link's peer URL, the only thing a roster says about where a
@@ -258,7 +260,9 @@ pub async fn list_peers<S: ExtrasContext>(
     for peer in &mut peers {
         peer.waiting_on = prompts.remove(&peer.session_id);
     }
-    peers.extend(remote_peers(state.pool(), &me.id).await?);
+    if !isolation::machines_apart(state.pool(), me.machine_uuid, None).await? {
+        peers.extend(remote_peers(state.pool(), &me.id).await?);
+    }
     Ok(Json(json!({ "session_id": me.id, "peers": peers })))
 }
 
@@ -624,6 +628,8 @@ pub async fn thread_history(
         .conversation(reader, &target.id, cursor, limit)
         .await?
         .ok_or_else(|| AppError::not_found("session not found"))?;
+    let line: Vec<String> = page.generations.iter().map(|g| g.session_id.clone()).collect();
+    isolation::refuse_apart_sessions(state.pool(), &target.id, &line).await?;
     let mut roles = parse_roles(params.roles.as_deref());
     if roles.is_empty() {
         roles = vec!["user".to_owned(), "assistant".to_owned()];

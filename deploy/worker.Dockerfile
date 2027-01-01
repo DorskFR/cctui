@@ -13,7 +13,7 @@
 #
 # This repo is PUBLIC: neutral placeholders only, no private registries or hosts.
 
-ARG WORKER_BASE=ghcr.io/dorskfr/base-alpine:3.24@sha256:362703c19ee8e3004e86b0d787dd333e590a4ec8bdf4301b8423a714a56e33a1
+ARG WORKER_BASE=ghcr.io/dorskfr/base-alpine:3.24@sha256:a99f58d200e6c84e59cf8eb7cf7ccc4c7ac50f06b0c784e19104cfb781a6c4c8
 
 # ── Builder: compile the worker binaries ────────────────────────────────────
 # musl, like the release's static binaries, to run on the Alpine runtime.
@@ -99,6 +99,8 @@ COPY deploy/guard-proxy-entrypoint.sh /usr/local/bin/cctui-guard-proxy-entrypoin
 # Fail-closed pre-tool shims (opencode plugin, codex hook) that the entrypoint
 # installs when the guard is on.
 COPY --chmod=0755 deploy/guard-shims/ /usr/local/share/cctui/guard-shims/
+# Claude's hook to the guard, where the agent can neither edit nor outrank it.
+COPY --chmod=0644 deploy/claude-managed-settings.json /etc/claude-code/managed-settings.json
 
 # Sandbox state dirs the entrypoint and proxy/guard write into. /opt/context is
 # the context-pack mount target (read-only after fetch). /workspace and

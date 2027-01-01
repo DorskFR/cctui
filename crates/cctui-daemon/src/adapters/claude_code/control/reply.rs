@@ -1,4 +1,8 @@
 use super::{AdapterEvent, Driver, json, socket, transcript};
+use crate::adapters::StatusFields;
+use cctui_proto::adapter::PermissionMode;
+
+mod past_line;
 
 /// How long Claude Code may take to show it took a spoken multiline reply on
 /// its own before the Enter-driven submit takes over.
@@ -16,10 +20,34 @@ const QUESTION_TEXT: &str = "Not taken yet: Claude Code asks something in its te
 const OUT_OF_SIGHT_TEXT: &str = "cctui cannot see whether the last message was taken. Look into \
      the terminal before you send it again.";
 
+const NOT_BACK_TEXT: &str = "Not delivered: the session was restarting and did not come back in \
+     time. Send the last message again.";
+
+pub(super) const NOT_HERE_TEXT: &str = "Not delivered: this session cannot go on, because its \
+     conversation is no longer on the machine. Start a follow-up and send the last message there.";
+
+const NOT_STARTED_TEXT: &str = "Not delivered: the session could not be started again. Send the \
+     last message again.";
+
+/// How long a message waits for a worker that Claude Code is starting again.
+const COMES_BACK: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 600 } else { 120_000 });
+
+/// The worker died and Claude Code starts it again. What it refuses until then never arrives, so
+/// sending it once more cannot deliver it twice.
+fn is_restarting(err: &anyhow::Error) -> bool {
+    err.to_string().starts_with("daemon op failed: ERESPAWNING")
+}
+
 /// The worker ended with the message still in its input line.
 #[derive(Debug, thiserror::Error)]
 #[error("message not sent: the session ended while it stood in the input line")]
 pub(super) struct NotTaken;
+
+/// The worker did not come back, and nothing was typed.
+#[derive(Debug, thiserror::Error)]
+#[error("message not sent: the session was restarting and did not come back in time")]
+pub(super) struct NotBack;
 
 /// Whether `job` sits on an open `AskUserQuestion` form. Without hooks such a
 /// form is invisible to cctui except through the roster.
@@ -40,6 +68,82 @@ fn is_question(needs: &str) -> bool {
 /// before an ESC, which would abort the turn if the form already closed.
 async fn still_asking(sock: &std::path::Path, short: &str) -> bool {
     listed(sock, short, asking).await
+}
+
+/// Whether the dialog a card stands for is still in the terminal. The card can outlive it: one
+/// answered or closed there fires no hook every time, and a key meant for it would then approve
+/// the next prompt, or an ESC stop claude's work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    Up,
+    Gone,
+    /// The screen shows neither it nor that claude went on.
+    Unseen,
+}
+
+/// Nothing was typed; the card stays.
+#[derive(Debug, thiserror::Error)]
+#[error("answer not sent: the terminal does not show this question right now, try again")]
+struct NotSeen;
+
+/// Looks for the dialog of `asked`, or of any question where its words are not known.
+async fn dialog(sock: &std::path::Path, short: &str, asked: Option<&serde_json::Value>) -> Dialog {
+    let plan = asked.is_some_and(is_plan);
+    let needs = waits_on(sock, short).await.unwrap_or_default();
+    let needs = needs.trim();
+    if if plan { needs == PLAN_NEEDS } else { is_question(needs) } {
+        return Dialog::Up;
+    }
+    if !needs.is_empty() {
+        return Dialog::Gone;
+    }
+    // The roster is behind the screen, or says nothing at all. A card can also be ahead of it: only
+    // the second look without a menu counts.
+    for last in [false, true] {
+        match socket::menu_seen(sock, short).await {
+            Some(None) if last => break,
+            Some(None) => tokio::time::sleep(SECOND_LOOK).await,
+            Some(Some(menu)) if asked.is_none_or(|asked| shows(&menu, asked)) => return Dialog::Up,
+            None | Some(Some(_)) => return Dialog::Unseen,
+        }
+    }
+    Dialog::Gone
+}
+
+const SECOND_LOOK: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 20 } else { 500 });
+
+/// Claude Code's `needs` for its plan dialog.
+const PLAN_NEEDS: &str = "approve plan";
+
+fn is_plan(questions: &serde_json::Value) -> bool {
+    *questions == super::super::plan_form_questions()
+}
+
+/// Whether `menu` is the dialog of `asked`. By its question, not its options: a permission prompt
+/// has a "1. Yes" too. The words are placed by cursor moves, so their spaces may be missing.
+fn shows(menu: &str, asked: &serde_json::Value) -> bool {
+    let tight = |text: &str| {
+        text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
+    };
+    let menu = tight(menu);
+    if is_plan(asked) {
+        return menu.contains("tellclaudewhattochange") || menu.contains("keepplanning");
+    }
+    // The beginning of a question longer than the screen has scrolled away.
+    let question: Vec<char> =
+        asked[0]["question"].as_str().map(tight).unwrap_or_default().chars().collect();
+    let begin: String = question.iter().take(24).collect();
+    let end: String = question.iter().skip(question.len().saturating_sub(24)).collect();
+    !begin.is_empty() && (menu.contains(&begin) || menu.contains(&end))
+}
+
+/// What `short` is blocked on, by its live roster entry.
+async fn waits_on(sock: &std::path::Path, short: &str) -> Option<String> {
+    let list = json!({"proto": 1, "op": "list"});
+    let resp = socket::call::<super::ListResponse>(sock, &list).await.ok()?;
+    let job = resp.jobs.into_iter().find(|j| j.short == short)?;
+    (!job.dying && job.tempo.as_deref() == Some("blocked")).then_some(job.needs).flatten()
 }
 
 /// Whether `short`'s live roster entry still waits on the tool prompt `needs`.
@@ -242,17 +346,19 @@ impl Driver {
         self.note_turn(local_id, text, turn_id);
         self.note_delivered(local_id, text);
         // A hibernated session has left `short_by_session`, so derive the short
-        // from the session id. That resolves on any machine, so without the
-        // on-disk job check a misrouted reply would cold-resume a duplicate
-        // worker for another daemon's session.
+        // from the session id. That resolves on any machine, so without a trace
+        // of the session on disk a misrouted reply would cold-resume a duplicate
+        // worker for another daemon's session. Claude Code keeps no job folder
+        // for a session it served from a spare; the conversation is there.
         let short = if let Ok(short) = self.resolve_short(local_id) {
             short
         } else {
             let short = self.resolve_short_for_removal(local_id)?;
-            anyhow::ensure!(
-                self.cfg.jobs_root.join(&short).is_dir(),
-                "session {local_id} is not on this machine",
-            );
+            let here = self.cfg.jobs_root.join(&short).is_dir()
+                || transcript::launch_cwd(&self.cfg.projects_root, local_id).is_some();
+            if !here {
+                return Err(NotHere(local_id.to_owned()).into());
+            }
             short
         };
         Ok(self.reply_job_for(sock, &short, local_id, text, ask_picks, env))
@@ -275,13 +381,19 @@ impl Driver {
             ask_picks,
             env,
             busy: self.is_busy(short),
+            started: self.last_status.get(short).and_then(|s| s.started_at),
+            past_line: past_line::holds_for(
+                self.last_status.get(short).and_then(|s| s.version.as_deref()),
+            ),
             pinned_transcript: self.transcript_locations.get(short).map(|loc| loc.path.clone()),
             pending_asks: self.pending_asks.clone(),
             form_open: self.last_status.get(short).is_some_and(|s| s.asking),
-            blocked: self
-                .last_status
-                .get(short)
-                .is_some_and(|s| s.tempo.as_deref() == Some("blocked")),
+            // The roster calls a worker at the folder-trust dialog active.
+            blocked: self.attach.snapshot(short).is_some_and(|a| a.trust_prompt)
+                || self
+                    .last_status
+                    .get(short)
+                    .is_some_and(|s| s.tempo.as_deref() == Some("blocked")),
             voice: std::sync::Arc::clone(&self.voice),
             launcher: self.launcher(),
             patience: None,
@@ -320,17 +432,25 @@ pub(super) struct OpenForm {
     asked: Option<serde_json::Value>,
     /// The keys that pick the options; without them the form is closed.
     keys: Option<Vec<Vec<u8>>>,
+    /// Closing it is the whole answer.
+    keeps_planning: bool,
 }
 
 impl OpenForm {
     pub(super) const fn picked(&self) -> bool {
-        self.keys.is_some()
+        self.keys.is_some() || self.keeps_planning
     }
 
-    pub(super) async fn answer(self) -> anyhow::Result<()> {
-        let done = match &self.keys {
-            Some(keys) => socket::attach_answer_keys(&self.sock, &self.short, keys).await,
-            None => socket::attach_interrupt(&self.sock, &self.short).await,
+    /// `false`: a pick of a question that was gone, still to be said in words.
+    pub(super) async fn answer(self) -> anyhow::Result<bool> {
+        let up = dialog(&self.sock, &self.short, self.asked.as_ref()).await;
+        let done = match (up, &self.keys) {
+            (Dialog::Up, Some(keys)) => {
+                socket::attach_answer_keys(&self.sock, &self.short, keys).await
+            }
+            (Dialog::Up, None) => socket::attach_interrupt(&self.sock, &self.short).await,
+            (Dialog::Gone, _) => Ok(()),
+            (Dialog::Unseen, _) => Err(NotSeen.into()),
         };
         if let Err(err) = done {
             // Still open: the next try finds it again.
@@ -339,10 +459,15 @@ impl OpenForm {
             }
             return Err(err);
         }
+        let plan = self.asked.as_ref().is_some_and(is_plan);
+        if up == Dialog::Gone && plan && self.picked() {
+            let _ = self.events.send(answered_already(&self.local_id)).await;
+        }
+        let said = up == Dialog::Up || plan || !self.picked();
         let local_id = self.local_id;
         let _ = self.events.send(AdapterEvent::AskResolved { local_id: local_id.clone() }).await;
         let _ = self.events.send(AdapterEvent::PlanResolved { local_id }).await;
-        Ok(())
+        Ok(said)
     }
 }
 
@@ -360,8 +485,12 @@ impl Driver {
             return None;
         }
         let asked = asked.flatten();
-        let keys =
-            asked.as_ref().zip(picks).and_then(|(asked, picks)| ask_keystrokes(asked, picks));
+        let keeps_planning = keeps_planning(asked.as_ref(), picks);
+        let keys = asked
+            .as_ref()
+            .zip(picks)
+            .filter(|_| !keeps_planning)
+            .and_then(|(asked, picks)| ask_keystrokes(asked, picks));
         Some(OpenForm {
             sock: self.cfg.discovery.locate()?,
             short,
@@ -370,6 +499,7 @@ impl Driver {
             pending_asks: self.pending_asks.clone(),
             asked,
             keys,
+            keeps_planning,
         })
     }
 }
@@ -377,6 +507,7 @@ impl Driver {
 /// One reply on its way into a worker. The loop-owned state it needs is
 /// read when the job is built: the session's lane keeps every other command
 /// for it waiting until the job is done.
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct ReplyJob {
     sock: std::path::PathBuf,
     short: String,
@@ -385,6 +516,10 @@ pub(super) struct ReplyJob {
     ask_picks: Option<Vec<Vec<usize>>>,
     env: std::collections::BTreeMap<String, String>,
     busy: bool,
+    /// When the worker started, as the last roster poll said.
+    started: Option<i64>,
+    /// See [`past_line`].
+    past_line: bool,
     pinned_transcript: Option<std::path::PathBuf>,
     pending_asks: super::super::PendingAsks,
     /// The last roster poll showed a question form no hook reported.
@@ -408,11 +543,25 @@ impl ReplyJob {
         let _ = self.launcher.events.send(lost).await;
     }
 
+    /// A sender whose page is closed, or a program, never hears of the command's failure.
+    pub(super) async fn say_undelivered(&self, err: &anyhow::Error) {
+        if err.is::<NotBack>() {
+            self.say_in_timeline(NOT_BACK_TEXT).await;
+        } else if err.is::<WorkerDown>() {
+            self.say_in_timeline(NOT_STARTED_TEXT).await;
+        }
+    }
+
     async fn resolved(&self) {
         let local_id = self.local_id.clone();
         let events = &self.launcher.events;
         let _ = events.send(AdapterEvent::AskResolved { local_id: local_id.clone() }).await;
         let _ = events.send(AdapterEvent::PlanResolved { local_id }).await;
+    }
+
+    async fn chose(&self, mode: PermissionMode) {
+        let fields = StatusFields { chosen_mode: Some(mode), ..StatusFields::default() };
+        let _ = self.launcher.events.send(fields.event(self.local_id.clone())).await;
     }
 
     /// Deliver a user message to a worker, handling a pending `AskUserQuestion`
@@ -445,16 +594,56 @@ impl ReplyJob {
             return Err(AskOpened.into());
         }
         let pending_ask = pending_ask.or_else(|| hookless_form.then_some(None));
-        let had_pending_ask = pending_ask.is_some();
+        let mut had_pending_ask = pending_ask.is_some();
         if let Some(questions) = pending_ask {
+            let up = dialog(sock, short, questions.as_ref()).await;
+            let plan = questions.as_ref().is_some_and(is_plan);
+            let keep = keeps_planning(questions.as_ref(), self.ask_picks.as_deref());
+            if !hookless_form && up == Dialog::Unseen {
+                if let Ok(mut asks) = self.pending_asks.lock() {
+                    asks.entry(local_id.clone()).or_insert(questions);
+                }
+                return Err(NotSeen.into());
+            }
+            if plan && self.ask_picks.is_some() && (keep || up == Dialog::Gone) {
+                if up == Dialog::Gone {
+                    let _ = self.launcher.events.send(answered_already(local_id)).await;
+                } else if let Err(err) = socket::attach_interrupt(sock, short).await {
+                    if let Ok(mut asks) = self.pending_asks.lock() {
+                        asks.entry(local_id.clone()).or_insert(questions);
+                    }
+                    return Err(err);
+                }
+                self.resolved().await;
+                return Ok(());
+            }
             let native_picks = self
                 .ask_picks
                 .as_ref()
                 .and_then(|picks| questions.as_ref().and_then(|q| ask_keystrokes(q, picks)));
-            if let Some(chunks) = native_picks {
+            if up != Dialog::Up {
+                tracing::info!(%short, ?up, "the form was gone before its answer; delivering the text");
+                had_pending_ask = false;
+            } else if let Some(chunks) = native_picks {
+                let accepts_plan = questions.as_ref() == Some(&super::super::plan_form_questions())
+                    && self.ask_picks.as_deref() == Some(&[vec![0]]);
+                let plan_mode = if accepts_plan {
+                    let screen = socket::menu_on_screen(sock, short).await;
+                    Some(super::settings::plan_mode_on_screen(screen.as_deref()))
+                } else {
+                    None
+                };
                 match socket::attach_answer_keys(sock, short, &chunks).await {
                     Ok(()) => {
-                        tracing::info!(%short, "answered ask form natively via keystrokes");
+                        tracing::info!(%short, ?plan_mode, "answered ask form natively via keystrokes");
+                        if let Some(mode) = plan_mode {
+                            let key = self.launcher.machine_key.as_deref();
+                            super::settings::choose_mode(short, mode, key);
+                            // Edits alone have no name of their own on the server.
+                            if mode == PermissionMode::Auto.claude_flag() {
+                                self.chose(PermissionMode::Auto).await;
+                            }
+                        }
                         // PostToolUse emits `resolved` too; this one drops the
                         // live card at once (idempotent client-side).
                         self.resolved().await;
@@ -502,46 +691,36 @@ impl ReplyJob {
         // The `reply` op types into the live composer, which is not empty after
         // an ESC ESC draft restore. Only an idle worker with no form up is safe
         // to clear (mid-turn the composer is a queue, and a form eats the keys).
-        // The clear is skipped for a spoken prompt when the last reply left the
-        // composer empty and no ESC came since, or when one screen probe reads
-        // the composer empty.
+        // The clear is skipped when a look at the screen finds the composer empty.
+        // The first whole picture is enough for that where the last reply of ours
+        // left it empty; a worker just started, or one whose last delivery failed,
+        // is looked at until its screen is quiet.
+        let at_once = socket::take_known_empty(short, self.started);
         let may_clear = !had_pending_ask && !self.busy;
-        if may_clear && spoken && socket::composer_known_empty(short) {
-            tracing::debug!(%short, composer_clear = "skipped_known_empty", "pre-reply clear");
-            hop("composer clear skipped");
-        } else if may_clear {
-            let mut clear = socket::attach_clear_composer_unless_empty(sock, short).await;
-            if matches!(&clear, Err(err) if err.is::<socket::QuestionOpen>()) {
-                self.wait_for_answer().await?;
-                clear = socket::attach_clear_composer_unless_empty(sock, short).await;
-            }
-            let clear = match clear {
-                Err(err) if err.is::<socket::QuestionOpen>() => return Err(err),
-                clear => clear,
-            };
-            let outcome = clear.unwrap_or_else(|err| {
-                tracing::warn!(%err, %short, "failed to clear composer before reply");
-                socket::ComposerClear::Cleared
-            });
-            tracing::debug!(%short, composer_clear = outcome.as_str(), "pre-reply clear");
+        if may_clear {
+            let outcome = self.empty_composer(at_once).await?;
             hop(match outcome {
+                socket::ComposerClear::SeenAtOnce => "composer empty at once",
                 socket::ComposerClear::Skipped => "composer empty on screen",
                 socket::ComposerClear::Cleared => "composer cleared",
+                socket::ComposerClear::Kept => "composer left as it is",
             });
         }
         // Typed into an open prompt, the text would choose an option.
         if self.blocked && !had_pending_ask && socket::menu_is_open(sock, short).await {
             self.wait_for_answer().await?;
         }
-        // Baseline before the reply op: a build that auto-submits multiline
-        // replies grows the transcript immediately, and a later baseline would
-        // hide that submit from the confirm loop.
-        let confirm = self.submit_confirm();
-        let sent_at = chrono::Utc::now().timestamp_millis();
-        let resp: serde_json::Value =
-            socket::call(sock, &json!({"proto":1,"op":"reply","short":short,"text":text})).await?;
-        tracing::debug!(?resp, %short, "reply ack");
+        let watch = self.past_line.then(|| past_line::Watch::begin(self)).flatten();
+        let (confirm, sent_at) = self.reply_once_it_runs().await?;
         hop("reply op acked");
+        // An Enter would send what somebody has begun to write there.
+        if self.past_line {
+            if let Some(watch) = watch {
+                tokio::spawn(watch.compare());
+            }
+            socket::note_composer_emptied(short, epoch, self.started);
+            return Ok(());
+        }
         let submitted = if text.contains('\n') {
             if spoken && self.prompt_taken(&confirm, sent_at).await {
                 hop("submitted without an Enter");
@@ -559,9 +738,96 @@ impl ReplyJob {
             true
         };
         if submitted {
-            socket::note_composer_emptied(short, epoch);
+            socket::note_composer_emptied(short, epoch, self.started);
         }
         Ok(())
+    }
+
+    /// Leave nothing in the composer that the text could be glued to, if it could, and wait out a
+    /// menu.
+    async fn empty_composer(&self, at_once: bool) -> anyhow::Result<socket::ComposerClear> {
+        let (sock, short) = (self.sock.as_path(), self.short.as_str());
+        let keep = self.past_line;
+        let looked = std::time::Instant::now();
+        let mut clear =
+            socket::attach_clear_composer_unless_empty(sock, short, at_once, keep).await;
+        let ms = u64::try_from(looked.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let way = clear.as_ref().map_or("question_or_error", |clear| clear.as_str());
+        tracing::info!(%short, way, ms, "look at the composer before a message");
+        if matches!(&clear, Err(err) if err.is::<socket::QuestionOpen>()) {
+            self.wait_for_answer().await?;
+            clear = socket::attach_clear_composer_unless_empty(sock, short, false, keep).await;
+        }
+        let clear = match clear {
+            Err(err) if err.is::<socket::QuestionOpen>() => return Err(err),
+            clear => clear,
+        };
+        let outcome = clear.unwrap_or_else(|err| {
+            tracing::warn!(%err, %short, "failed to clear composer before reply");
+            socket::ComposerClear::Cleared
+        });
+        tracing::debug!(%short, composer_clear = outcome.as_str(), "pre-reply clear");
+        Ok(outcome)
+    }
+
+    /// The `reply` op, tried again while the worker is starting. Returns what a submit is
+    /// confirmed by and when the text went out.
+    async fn reply_once_it_runs(&self) -> anyhow::Result<(socket::SubmitConfirm, i64)> {
+        const AGAIN: std::time::Duration =
+            std::time::Duration::from_millis(if cfg!(test) { 20 } else { 500 });
+        let (sock, short) = (self.sock.as_path(), self.short.as_str());
+        let request = json!({"proto":1,"op":"reply","short":short,"text":self.text});
+        let since = tokio::time::Instant::now();
+        let mut waited = false;
+        loop {
+            // Baseline before the reply op: a build that auto-submits multiline
+            // replies grows the transcript immediately, and a later baseline would
+            // hide that submit from the confirm loop. A worker that came back wrote
+            // lines of its own, and is no longer in the middle of a turn.
+            let confirm = self.submit_confirm(self.busy && !waited);
+            let sent_at = chrono::Utc::now().timestamp_millis();
+            match socket::call::<serde_json::Value>(sock, &request).await {
+                Err(err) if is_restarting(&err) => {}
+                sent => {
+                    if waited {
+                        self.patience.iter().for_each(super::lanes::Patience::end);
+                        let ms = u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        tracing::info!(%short, ms, ok = sent.is_ok(), "message waited for a restart");
+                    }
+                    let resp = sent?;
+                    tracing::debug!(?resp, %short, "reply ack");
+                    return Ok((confirm, sent_at));
+                }
+            }
+            if !waited && let Some(patience) = &self.patience {
+                self.begin_waiting(patience).await;
+            }
+            waited = true;
+            if since.elapsed() >= COMES_BACK {
+                self.patience.iter().for_each(super::lanes::Patience::end);
+                return Err(NotBack.into());
+            }
+            let stopped = async {
+                match &self.patience {
+                    Some(patience) => patience.stop.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = stopped => return Err(super::lanes::CalledOff { untyped: true }.into()),
+                () = tokio::time::sleep(AGAIN) => {}
+            }
+            // Claude Code may give the restart up: then the worker is started from here.
+            self.launcher
+                .resume_if_hibernated(sock, short, &self.local_id, &self.env)
+                .await
+                .map_err(WorkerDown)?;
+            // The new worker may stand in a dialog, or have a draft restored.
+            self.empty_composer(false).await?;
+            if let Some(patience) = &self.patience {
+                patience.begin();
+            }
+        }
     }
 
     /// Wait for a message that `failed` to submit: no confirmation while it stands in the input
@@ -601,7 +867,7 @@ impl ReplyJob {
                 Ok(false)
             }
             socket::Stood::Lost if patience.stop.is_cancelled() => {
-                Err(super::lanes::CalledOff.into())
+                Err(super::lanes::CalledOff { untyped: false }.into())
             }
             socket::Stood::Lost => {
                 // The page and the terminal app stopped listening for the result long ago.
@@ -637,7 +903,7 @@ impl ReplyJob {
                 self.say_in_timeline(QUESTION_TEXT).await;
             }
             tokio::select! {
-                () = patience.stop.cancelled() => return Err(super::lanes::CalledOff.into()),
+                () = patience.stop.cancelled() => return Err(super::lanes::CalledOff { untyped: true }.into()),
                 () = tokio::time::sleep(LOOK) => {}
             }
         }
@@ -646,15 +912,7 @@ impl ReplyJob {
     }
 
     async fn say_in_timeline(&self, text: &str) {
-        let payload = json!({
-            "role": "system_marker",
-            "marker": "cctui/message-stands",
-            "text": text,
-            "notice": true,
-            "at": chrono::Utc::now().timestamp_millis(),
-        });
-        let local_id = self.local_id.clone();
-        let said = AdapterEvent::Message { local_id, payload, turn_id: None };
+        let said = notice(&self.local_id, text);
         let _ = self.launcher.events.send(said).await;
     }
 
@@ -688,8 +946,8 @@ impl ReplyJob {
     /// emptying when mid-turn (a submit only queues the message, so the
     /// transcript won't grow and the spinner repaints either way), repaint when
     /// no transcript can be located.
-    fn submit_confirm(&self) -> socket::SubmitConfirm {
-        if self.busy {
+    fn submit_confirm(&self, busy: bool) -> socket::SubmitConfirm {
+        if busy {
             return socket::SubmitConfirm::Composer;
         }
         let path = self.pinned_transcript.clone().or_else(|| {
@@ -794,6 +1052,12 @@ fn valid_recovery_env(env: &std::collections::BTreeMap<String, String>) -> bool 
         && env.get("ANTHROPIC_BASE_URL").is_some_and(|url| !url.trim().is_empty())
 }
 
+/// Whether the pick is "No, keep planning". That row of claude's dialog is a text field by now,
+/// where claude would wait and hold every later message, so the dialog is closed instead.
+fn keeps_planning(questions: Option<&serde_json::Value>, picks: Option<&[Vec<usize>]>) -> bool {
+    picks == Some(&[vec![super::super::PLAN_KEEP_PLANNING]]) && questions.is_some_and(is_plan)
+}
+
 /// Translate a structured ask answer into the keystroke chunks that drive the
 /// real `AskUserQuestion` form. `questions` is the raw
 /// `tool_input.questions` array captured by the ask-hook; `picks` is one list
@@ -859,6 +1123,27 @@ pub(super) fn ask_keystrokes(
 #[error("an ask form is open; the peer turn waits for it")]
 pub(super) struct AskOpened;
 
+/// What became of a message, for the conversation.
+pub(super) fn notice(local_id: &str, text: &str) -> AdapterEvent {
+    let payload = json!({
+        "role": "system_marker",
+        "marker": "cctui/message-stands",
+        "text": text,
+        "notice": true,
+        "at": chrono::Utc::now().timestamp_millis(),
+    });
+    AdapterEvent::Message { local_id: local_id.to_owned(), payload, turn_id: None }
+}
+
+fn answered_already(local_id: &str) -> AdapterEvent {
+    notice(local_id, "The plan was already answered in the terminal, so nothing was sent.")
+}
+
+/// Neither a job folder nor a conversation of the session is on this machine.
+#[derive(Debug, thiserror::Error)]
+#[error("session {0} is not on this machine")]
+pub(super) struct NotHere(String);
+
 /// The worker could not be started, so nothing was typed: trying again later
 /// cannot deliver the text twice.
 #[derive(Debug, thiserror::Error)]
@@ -869,12 +1154,37 @@ pub(super) struct WorkerDown(anyhow::Error);
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_session_without_a_job_folder_is_known_by_its_conversation() {
+        let (d, _events) = super::super::test_support::driver();
+        let sock = std::path::Path::new("/run/none.sock");
+        let id = "deadbeef-0000-4000-8000-00000000000a";
+        let job = || d.reply_job(sock, id, "hello", None, std::collections::BTreeMap::new(), None);
+        let refused = job().err().expect("no trace of it here");
+        assert!(refused.is::<NotHere>(), "{refused}");
+        let filed = d.cfg.projects_root.join("-work-a");
+        std::fs::create_dir_all(&filed).unwrap();
+        std::fs::write(filed.join(format!("{id}.jsonl")), "{\"cwd\":\"/work/a\"}\n").unwrap();
+        assert!(job().is_ok(), "its conversation is here");
+    }
+
     #[test]
     fn ask_keystrokes_single_question_single_select() {
         // One single-select question: the digit submits directly, no review.
         let qs =
             json!([{ "question": "Red or blue?", "options": [{"label":"Red"},{"label":"Blue"}] }]);
         assert_eq!(ask_keystrokes(&qs, &[vec![1]]), Some(vec![b"2".to_vec()]));
+    }
+
+    #[test]
+    fn only_the_third_row_of_a_plan_keeps_planning() {
+        let plan = super::super::super::plan_form_questions();
+        assert!(keeps_planning(Some(&plan), Some(&[vec![2]])));
+        assert!(!keeps_planning(Some(&plan), Some(&[vec![1]])));
+        assert!(!keeps_planning(Some(&plan), None));
+        let ask =
+            json!([{ "question": "?", "options": [{"label":"A"},{"label":"B"},{"label":"C"}] }]);
+        assert!(!keeps_planning(Some(&ask), Some(&[vec![2]])));
     }
 
     #[test]
@@ -950,6 +1260,7 @@ mod auth_recovery_tests {
             model: None,
             effort: None,
             source: None,
+            version: None,
             started_at: None,
             asking: false,
         };
@@ -1168,6 +1479,7 @@ mod auth_recovery_tests {
             model: None,
             effort: None,
             source: Some("respawn".into()),
+            version: None,
             started_at: Some(started_at),
             asking: false,
         }
@@ -1292,6 +1604,13 @@ mod submit_tests {
     const DRAFT_SCREEN: &str =
         "\x1b[2J\x1b[1;1H\u{256d}\x1b[2;1H\u{2502} > restored draft \u{2502}\x1b[3;1H\u{2570}";
 
+    /// As claude 2.1.358 draws one: between the marks of a synchronized update.
+    const WHOLE_EMPTY: &str = "\x1b[?2026h\x1b[2J\x1b[H\u{2500}\u{2500}\r\n\u{276f}\u{a0}\x1b[7m \x1b[27m\r\n\u{2500}\u{2500}\x1b[?2026l";
+    const WHOLE_DRAFT: &str = "\x1b[?2026h\x1b[2J\x1b[H\u{2500}\u{2500}\r\n\u{276f}\u{a0}half a draft\r\n\u{2500}\u{2500}\x1b[?2026l";
+    /// The worker draws the rest a little later, but before its screen counts as quiet.
+    const PAUSE: &str = "<pause>";
+    const LIFE: Option<i64> = Some(7);
+
     type Log<T> = Arc<Mutex<Vec<T>>>;
 
     /// A control socket recording each request's op and every keystroke typed
@@ -1336,7 +1655,12 @@ mod submit_tests {
                 if op != "attach" {
                     continue;
                 }
-                write.write_all(screen.as_bytes()).await.unwrap();
+                for (i, part) in screen.split(PAUSE).enumerate() {
+                    if i > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    let _ = write.write_all(part.as_bytes()).await;
+                }
                 let mut keys = [0_u8; 64];
                 while let Ok(n) = reader.read(&mut keys).await {
                     if n == 0 {
@@ -1352,8 +1676,24 @@ mod submit_tests {
         (server, ops, typed)
     }
 
+    fn idle_since(started_at: Option<i64>) -> super::super::StatusSnapshot {
+        super::super::StatusSnapshot {
+            tempo: Some("idle".into()),
+            state: None,
+            detail: None,
+            name: None,
+            activity: None,
+            model: None,
+            effort: None,
+            source: None,
+            version: None,
+            started_at,
+            asking: false,
+        }
+    }
+
     async fn deliver(text: &str, known_empty: bool, taken: Taken) -> Vec<String> {
-        deliver_onto("", text, known_empty, taken).await.0
+        deliver_onto(WHOLE_EMPTY, text, known_empty, taken).await.0
     }
 
     /// Deliver `text` to a worker whose attach repaints `screen`; returns the
@@ -1364,6 +1704,32 @@ mod submit_tests {
         known_empty: bool,
         taken: Taken,
     ) -> (Vec<String>, Vec<u8>) {
+        let known = if known_empty { LIFE } else { None };
+        let (sent, ops, typed) = send_onto(screen, text, known, false, taken).await;
+        sent.unwrap();
+        (ops, typed)
+    }
+
+    /// Send `text` to a worker started at [`LIFE`]; `known`: the start of the worker whose
+    /// composer the last reply left empty.
+    async fn send_onto(
+        screen: &'static str,
+        text: &str,
+        known: Option<i64>,
+        busy: bool,
+        taken: Taken,
+    ) -> (anyhow::Result<()>, Vec<String>, Vec<u8>) {
+        send_with(screen, text, known, busy, taken, false).await
+    }
+
+    async fn send_with(
+        screen: &'static str,
+        text: &str,
+        known: Option<i64>,
+        busy: bool,
+        taken: Taken,
+        past_line: bool,
+    ) -> (anyhow::Result<()>, Vec<String>, Vec<u8>) {
         let (mut driver, _events) = super::super::test_support::driver();
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("control.sock");
@@ -1379,9 +1745,8 @@ mod submit_tests {
                 offset_key: "sess".into(),
             },
         );
-        if known_empty {
-            socket::note_composer_emptied(&short, socket::keys_epoch(&short));
-        }
+        socket::note_composer_emptied(&short, socket::keys_epoch(&short), known);
+        driver.last_status.insert(short.clone(), idle_since(LIFE));
         let jobs_root = driver.cfg.jobs_root.clone();
         if matches!(taken, Taken::WorkingBeforeTheReply) {
             write_state(&jobs_root, &short, "active", chrono::Utc::now().timestamp_millis() - 5000);
@@ -1389,24 +1754,31 @@ mod submit_tests {
         let (server, ops, typed) =
             fake_daemon(&sock, transcript, (jobs_root, short.clone()), taken, screen);
         let env = std::collections::BTreeMap::default();
-        let job = driver.reply_job_for(&sock, &short, "sess", text, None, env);
+        let mut job = driver.reply_job_for(&sock, &short, "sess", text, None, env);
+        job.past_line = past_line;
+        job.busy = busy;
         let submit = Box::pin(job.submit_text(false));
-        tokio::time::timeout(std::time::Duration::from_secs(10), submit).await.unwrap().unwrap();
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(10), submit).await.unwrap();
         server.abort();
-        assert!(socket::composer_known_empty(&short), "a submitted reply empties the composer");
+        assert_eq!(
+            socket::take_known_empty(&short, LIFE),
+            sent.is_ok(),
+            "a submitted reply empties the composer, a failed one leaves nothing known"
+        );
         let ops = ops.lock().unwrap().clone();
         let typed = typed.lock().unwrap().clone();
-        (ops, typed)
+        (sent, ops, typed)
     }
 
     #[tokio::test]
-    async fn a_spoken_prompt_into_an_empty_composer_is_one_reply_op() {
-        assert_eq!(deliver(SPOKEN, true, Taken::UserLine).await, ["reply"]);
+    async fn a_spoken_prompt_into_an_empty_composer_is_a_look_and_a_reply() {
+        assert_eq!(deliver(SPOKEN, true, Taken::UserLine).await, ["attach", "reply"]);
     }
 
     #[tokio::test]
     async fn a_spoken_prompt_still_clears_a_composer_not_known_empty() {
-        assert_eq!(deliver(SPOKEN, false, Taken::UserLine).await, ["attach", "attach", "reply"]);
+        let (ops, _) = deliver_onto("", SPOKEN, false, Taken::UserLine).await;
+        assert_eq!(ops, ["attach", "attach", "reply"]);
     }
 
     /// An idle worker whose screen shows an empty composer gets the reply
@@ -1444,32 +1816,192 @@ mod submit_tests {
     #[tokio::test]
     async fn a_spoken_prompt_taken_before_its_user_line_gets_no_enter() {
         let started = std::time::Instant::now();
-        assert_eq!(deliver(SPOKEN, true, Taken::Working).await, ["reply"]);
-        assert_eq!(deliver(SPOKEN, true, Taken::AnswerStarts).await, ["reply"]);
+        assert_eq!(deliver(SPOKEN, true, Taken::Working).await, ["attach", "reply"]);
+        assert_eq!(deliver(SPOKEN, true, Taken::AnswerStarts).await, ["attach", "reply"]);
         assert!(started.elapsed() < TAKEN_WAIT, "no wait once the worker took the prompt");
     }
 
     #[tokio::test]
     async fn a_spoken_prompt_that_does_not_submit_itself_gets_its_enter() {
-        assert_eq!(deliver(SPOKEN, true, Taken::Never).await, ["reply", "attach"]);
+        assert_eq!(deliver(SPOKEN, true, Taken::Never).await, ["attach", "reply", "attach"]);
         assert_eq!(
             deliver(SPOKEN, true, Taken::WorkingBeforeTheReply).await,
-            ["reply", "attach"],
+            ["attach", "reply", "attach"],
             "a working tempo written before the reply proves nothing",
         );
     }
 
     #[tokio::test]
-    async fn a_typed_reply_keeps_the_clear_and_the_enter() {
-        assert_eq!(
-            deliver("line one\nline two", true, Taken::UserLine).await,
-            ["attach", "attach", "reply", "attach"]
-        );
-        assert_eq!(
-            deliver("line one\nline two", true, Taken::Working).await,
-            ["attach", "attach", "reply", "attach"]
-        );
-        assert_eq!(deliver("one line", true, Taken::UserLine).await, ["attach", "attach", "reply"]);
+    async fn a_typed_reply_of_several_lines_gets_its_enter_and_no_other_key() {
+        for text in ["line one\nline two", "look\n/tmp/a/shot.png\n/tmp/a/other.png"] {
+            for taken in [Taken::UserLine, Taken::Working] {
+                let (ops, typed) = deliver_onto(WHOLE_EMPTY, text, true, taken).await;
+                assert_eq!(ops, ["attach", "reply", "attach"], "{text:?}");
+                assert!(typed.iter().all(|&key| key == b'\r'), "{text:?}: {typed:?}");
+            }
+        }
+        assert_eq!(deliver("one line", true, Taken::UserLine).await, ["attach", "reply"]);
+    }
+
+    /// Claude redraws within the time a screen needs to count as quiet: who looks until then
+    /// sees the draft, who takes the first whole picture does not.
+    const EMPTY_THEN_DRAFT: [&str; 3] = [WHOLE_EMPTY, PAUSE, WHOLE_DRAFT];
+
+    fn drawn(parts: &[&str]) -> &'static str {
+        Box::leak(parts.concat().into_boxed_str())
+    }
+
+    #[tokio::test]
+    async fn the_first_whole_picture_is_enough_only_for_the_worker_we_left_empty() {
+        let screen = drawn(&EMPTY_THEN_DRAFT);
+        for text in [SPOKEN, "one line"] {
+            let (sent, ops, typed) = send_onto(screen, text, LIFE, false, Taken::UserLine).await;
+            sent.unwrap();
+            assert_eq!(ops, ["attach", "reply"], "one look, over at the first picture");
+            assert!(typed.is_empty(), "{typed:?}");
+            // Never seen, or another process under the same name: just started or resumed.
+            for known in [None, Some(6)] {
+                let (sent, ops, _) = send_onto(screen, text, known, false, Taken::UserLine).await;
+                sent.unwrap();
+                assert_eq!(ops, ["attach", "attach", "reply"], "{known:?}: looked until quiet");
+            }
+        }
+    }
+
+    /// Every key typed here would erase or send what somebody has begun to write.
+    #[tokio::test]
+    async fn a_claude_that_takes_messages_past_the_line_gets_no_key() {
+        for screen in [WHOLE_DRAFT, WHOLE_EMPTY, "  Read(foo.rs)\n", ""] {
+            for text in ["one line", "line one\nline two", "look\n/tmp/a/shot.png", SPOKEN] {
+                for (busy, wanted) in [(false, &["attach", "reply"][..]), (true, &["reply"])] {
+                    for taken in [Taken::UserLine, Taken::Never] {
+                        let (sent, ops, typed) =
+                            send_with(screen, text, None, busy, taken, true).await;
+                        sent.unwrap();
+                        assert_eq!(ops, wanted, "{text:?} on {screen:?}, busy {busy}");
+                        assert!(typed.is_empty(), "{text:?} on {screen:?}: {typed:?}");
+                    }
+                }
+            }
+        }
+        let menu = drawn(&[
+            "\x1b[?2026h\x1b[2J\x1b[HDo you want to proceed?\r\n\u{276f} 1. Yes\r\n  2. No\r\n",
+            "Esc to cancel\x1b[?2026l",
+        ]);
+        let (sent, ops, _) = send_with(menu, "one\ntwo", None, false, Taken::Never, true).await;
+        assert!(sent.unwrap_err().is::<socket::QuestionOpen>());
+        assert_eq!(ops, ["attach"], "a question is waited for as before");
+    }
+
+    #[tokio::test]
+    async fn a_draft_in_the_composer_is_never_glued_to_the_message() {
+        for text in [SPOKEN, "one line"] {
+            let (ops, typed) = deliver_onto(WHOLE_DRAFT, text, true, Taken::UserLine).await;
+            assert_eq!(ops, ["attach", "attach", "reply"], "{text:?}");
+            assert_eq!(typed, b"\x15\x7f".repeat(socket::CLEAR_COMPOSER_LINES), "{text:?}");
+        }
+    }
+
+    /// The message before is still in the composer in the first picture and gone in the next.
+    #[tokio::test]
+    async fn a_message_right_behind_another_waits_for_it_and_erases_nothing() {
+        let screen = drawn(&[WHOLE_DRAFT, PAUSE, WHOLE_EMPTY]);
+        let (ops, typed) = deliver_onto(screen, "the second", true, Taken::UserLine).await;
+        assert_eq!(ops, ["attach", "reply"]);
+        assert!(typed.is_empty(), "{typed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_message_into_a_working_session_is_queued_without_a_look() {
+        let (sent, ops, typed) =
+            send_onto(WHOLE_DRAFT, "one line", LIFE, true, Taken::UserLine).await;
+        sent.unwrap();
+        assert_eq!(ops, ["reply"]);
+        assert!(typed.is_empty(), "{typed:?}");
+    }
+
+    #[tokio::test]
+    async fn an_open_menu_is_never_answered_by_a_message() {
+        let menus = [
+            "Do you want to proceed?\r\n\u{276f} 1. Yes\r\n  2. No\r\nEsc to cancel",
+            "Select model\r\n  3. Haiku\r\n\u{276f} 4. Sonnet\r\nEnter to confirm",
+            "Do you trust this folder?\r\n\u{276f} 1. Yes, proceed\r\n  2. No, exit\r\nEnter to confirm",
+        ];
+        for menu in menus {
+            let whole = drawn(&["\x1b[?2026h\x1b[2J\x1b[H", menu, "\x1b[?2026l"]);
+            // The input is drawn first and the menu after it, in one picture that isn't over yet.
+            let begun = drawn(&[
+                "\x1b[?2026h\x1b[2J\x1b[H\u{2500}\u{2500}\r\n\u{276f}\u{a0} \r\n\u{2500}\u{2500}\r\n",
+                PAUSE,
+                menu,
+                "\x1b[?2026l",
+            ]);
+            for screen in [whole, begun] {
+                for text in [SPOKEN, "one line"] {
+                    let (sent, ops, typed) =
+                        send_onto(screen, text, LIFE, false, Taken::UserLine).await;
+                    assert!(sent.unwrap_err().is::<socket::QuestionOpen>(), "{menu:?}");
+                    assert_eq!(ops, ["attach"], "{menu:?}");
+                    assert!(typed.is_empty(), "{menu:?}: {typed:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_waits_at_the_folder_trust_dialog_of_a_worker_that_counts_as_active() {
+        let screen = drawn(&[
+            "\x1b[?2026h\x1b[2J\x1b[HDo you trust this folder?\r\n\u{276f} 1. Yes, proceed\r\n",
+            "  2. No, exit\r\nEnter to confirm\x1b[?2026l",
+        ]);
+        for (at_dialog, wanted) in [(true, ["attach"]), (false, ["reply"])] {
+            let (mut driver, _events) = super::super::test_support::driver();
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("control.sock");
+            let short = format!("s-{}", uuid::Uuid::new_v4());
+            driver.last_status.insert(
+                short.clone(),
+                super::super::StatusSnapshot {
+                    tempo: Some("active".into()),
+                    version: Some("2.1.358".into()),
+                    ..idle_since(LIFE)
+                },
+            );
+            driver.attach.set_trust_prompt(&short, at_dialog);
+            let state = (driver.cfg.jobs_root.clone(), short.clone());
+            let transcript = dir.path().join("session.jsonl");
+            let (server, ops, typed) = fake_daemon(&sock, transcript, state, Taken::Never, screen);
+            let env = std::collections::BTreeMap::default();
+            let job = driver.reply_job_for(&sock, &short, "sess", "one\ntwo", None, env);
+            let sent = Box::pin(job.submit_text(false)).await;
+            server.abort();
+            assert_eq!(sent.is_err(), at_dialog, "{sent:?}");
+            assert_eq!(*ops.lock().unwrap(), wanted, "at the dialog: {at_dialog}");
+            assert!(typed.lock().unwrap().is_empty(), "no key reaches the worker");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resumed_worker_is_not_known() {
+        let (driver, _events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        socket::note_composer_emptied(&short, socket::keys_epoch(&short), LIFE);
+        let env = std::collections::BTreeMap::default();
+        let launcher = driver.launcher();
+        let ended = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            tokio::io::BufReader::new(read).read_line(&mut line).await.unwrap();
+            write.write_all(b"{\"ok\":true,\"alive\":false}\n").await.unwrap();
+        };
+        let resume = Box::pin(launcher.resume_if_hibernated(&sock, &short, "sess", &env));
+        let (resumed, ()) = tokio::join!(resume, ended);
+        assert!(resumed.is_err(), "nothing on disk to resume");
+        assert!(!socket::take_known_empty(&short, LIFE));
     }
 
     #[test]
@@ -1493,10 +2025,13 @@ mod submit_tests {
 
 #[cfg(test)]
 mod refused_tests {
+    use super::socket;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
     /// The text never reached the worker: no Enter may follow, and the sender
     /// must not be told that it arrived.
+    const LIFE: Option<i64> = Some(7);
+
     #[tokio::test]
     async fn a_refused_reply_is_an_error_and_gets_no_enter() {
         let (driver, _events) = super::super::test_support::driver();
@@ -1508,6 +2043,8 @@ mod refused_tests {
             let env = std::collections::BTreeMap::default();
             let mut job = driver.reply_job_for(&sock, &short, "sess", text, None, env);
             job.busy = true;
+            job.started = LIFE;
+            socket::note_composer_emptied(&short, socket::keys_epoch(&short), LIFE);
             let refuse = async {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (read, mut write) = stream.into_split();
@@ -1519,9 +2056,125 @@ mod refused_tests {
             };
             let (sent, ()) = tokio::join!(Box::pin(job.submit_text(false)), refuse);
             assert!(sent.unwrap_err().to_string().contains("ENOJOB"), "{text:?}");
+            assert!(!socket::take_known_empty(&short, LIFE), "{text:?}");
             let more = std::time::Duration::from_millis(50);
             assert!(tokio::time::timeout(more, listener.accept()).await.is_err(), "{text:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::*;
+
+    const RESTARTING: &str =
+        "{\"ok\":false,\"code\":\"ERESPAWNING\",\"error\":\"the session is still starting\"}\n";
+
+    const TRUST: &str = "\x1b[?2026h\x1b[2J\x1b[HDo you trust this folder?\r\n\u{276f} 1. Yes, \
+         proceed\r\n  2. No, exit\r\nEnter to confirm\x1b[?2026l";
+
+    /// Refuses the first `refused` replies as claude 2.1.358 does, and shows `screen` to whoever
+    /// attaches; returns every op it got.
+    fn restarting_daemon(
+        sock: &std::path::Path,
+        refused: usize,
+        screen: &'static str,
+    ) -> (tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::UnixListener::bind(sock).unwrap();
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ops);
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut line = String::new();
+                let mut reader = tokio::io::BufReader::new(read);
+                reader.read_line(&mut line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let op = request["op"].as_str().unwrap().to_owned();
+                let ack = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(op.clone());
+                    let replies = seen.iter().filter(|op| *op == "reply").count();
+                    if op == "reply" && replies <= refused {
+                        RESTARTING
+                    } else {
+                        "{\"ok\":true,\"alive\":true}\n"
+                    }
+                };
+                write.write_all(ack.as_bytes()).await.unwrap();
+                if op == "attach" && !screen.is_empty() {
+                    let _ = write.write_all(screen.as_bytes()).await;
+                    let mut keys = Vec::new();
+                    let _ = reader.read_to_end(&mut keys).await;
+                    seen.lock().unwrap().extend((!keys.is_empty()).then(|| "keys".to_owned()));
+                }
+            }
+        });
+        (server, ops)
+    }
+
+    async fn send(refused: usize) -> (anyhow::Result<()>, usize, Vec<String>) {
+        send_onto(refused, "").await
+    }
+
+    async fn send_onto(
+        refused: usize,
+        screen: &'static str,
+    ) -> (anyhow::Result<()>, usize, Vec<String>) {
+        let (driver, mut events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let (server, ops) = restarting_daemon(&sock, refused, screen);
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        let mut job = driver.reply_job_for(
+            &sock,
+            &short,
+            "sess",
+            "hi",
+            None,
+            std::collections::BTreeMap::default(),
+        );
+        job.busy = true;
+        let sent = Box::pin(job.deliver()).await;
+        if let Err(err) = &sent {
+            job.say_undelivered(err).await;
+        }
+        server.abort();
+        let mut said = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let AdapterEvent::Message { payload, .. } = event {
+                said.push(payload["text"].as_str().unwrap().to_owned());
+            }
+        }
+        let replies = ops.lock().unwrap().iter().filter(|op| *op == "reply").count();
+        (sent, replies, said)
+    }
+
+    #[tokio::test]
+    async fn a_message_waits_for_the_restart_and_arrives_once() {
+        let (sent, replies, said) = send(3).await;
+        sent.unwrap();
+        assert_eq!((replies, said), (4, Vec::new()), "three refused, one taken");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_does_not_come_back_returns_the_message_visibly() {
+        let (sent, _, said) = send(usize::MAX).await;
+        let err = sent.unwrap_err();
+        assert!(err.is::<NotBack>(), "{err}");
+        assert_eq!(said, [NOT_BACK_TEXT]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_typed_into_a_dialog_the_new_worker_stands_in() {
+        let (sent, replies, _) = send_onto(1, TRUST).await;
+        assert!(sent.unwrap_err().is::<socket::QuestionOpen>());
+        assert_eq!(replies, 1, "the refused one alone");
     }
 }
 
@@ -1611,6 +2264,7 @@ mod hookless_form_tests {
                 model: None,
                 effort: None,
                 source: None,
+                version: None,
                 started_at: None,
                 asking: true,
             },
@@ -1622,7 +2276,7 @@ mod hookless_form_tests {
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(10), delivered).await.unwrap();
         server.abort();
-        socket::note_composer_emptied(&short, socket::keys_epoch(&short));
+        socket::note_composer_emptied(&short, socket::keys_epoch(&short), None);
         let ops = ops.lock().unwrap().clone();
         let typed = typed.lock().unwrap().clone();
         (result, ops, typed)
@@ -1758,8 +2412,133 @@ mod hookless_form_tests {
         let (result, ops, typed) =
             deliver("B2, ship it", Some("answer: Which runner? (B1 · B2)")).await;
         result.unwrap();
-        assert_eq!(ops, ["has", "list", "attach", "reply"]);
+        assert_eq!(ops, ["has", "list", "list", "attach", "reply"]);
         assert_eq!(typed, b"\x1b", "the form goes before the text lands");
+    }
+
+    const WORKING: &str =
+        "\x1b[2J\x1b[H\u{2500}\u{2500}\r\n\u{276f}\u{a0}\r\n\u{2500}\u{2500}\r\n esc to interrupt";
+    /// Recorded from claude 2.1.358.
+    const PLAN: &str = include_str!("../fixtures/menu_plan_2.1.358.bin");
+    const BASH: &str =
+        "\x1b[2J\x1b[HDo you want to proceed?\r\n\u{276f} 1. Yes\r\n  2. No\r\n Esc to cancel";
+    const RUNNER: &str =
+        "\x1b[2J\x1b[HWhich runner?\r\n\u{276f} 1. Yes\r\n  2. No\r\n Esc to cancel";
+
+    struct Answered {
+        result: anyhow::Result<()>,
+        said: bool,
+        typed: Vec<u8>,
+        /// The card is still answerable.
+        kept: bool,
+        notices: usize,
+    }
+
+    /// Answer the card of `asked` while the live roster shows `needs` and the terminal `screen`.
+    async fn answer_card(
+        asked: serde_json::Value,
+        pick: Option<usize>,
+        needs: Option<&'static str>,
+        screen: &'static str,
+    ) -> Answered {
+        let (driver, mut events) = super::super::test_support::driver();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let short = format!("s-{}", uuid::Uuid::new_v4());
+        driver.pending_asks.lock().unwrap().insert("sess".into(), Some(asked));
+        let (server, ops, typed) = fake_screen(&sock, short.clone(), needs, screen);
+        let picks = pick.map(|p| vec![vec![p]]);
+        let env = std::collections::BTreeMap::default();
+        let job = driver.reply_job_for(&sock, &short, "sess", "words", picks, env);
+        let delivered = Box::pin(job.deliver());
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(10), delivered).await.unwrap();
+        server.abort();
+        let mut notices = 0;
+        while let Ok(event) = events.try_recv() {
+            notices +=
+                usize::from(matches!(event, cctui_proto::adapter::AdapterEvent::Message { .. }));
+        }
+        let kept = driver.pending_asks.lock().unwrap().contains_key("sess");
+        let said = ops.lock().unwrap().contains(&"reply".to_owned());
+        let typed = typed.lock().unwrap().clone();
+        Answered { result, said, typed, kept, notices }
+    }
+
+    fn plan() -> serde_json::Value {
+        super::super::super::plan_form_questions()
+    }
+
+    fn runner() -> serde_json::Value {
+        serde_json::json!([{ "question": "Which runner?", "options": [{"label":"Yes"},{"label":"No"}] }])
+    }
+
+    #[tokio::test]
+    async fn a_pick_reaches_its_own_dialog() {
+        for (asked, pick, needs, screen, keys) in [
+            (plan(), 1, Some("approve plan"), "", b"2"),
+            (plan(), 1, None, PLAN, b"2"),
+            (plan(), 2, Some("approve plan"), "", b"\x1b"),
+            (plan(), 2, None, PLAN, b"\x1b"),
+            (runner(), 0, Some("answer: Which runner? (Yes \u{b7} No)"), "", b"1"),
+            (runner(), 0, None, RUNNER, b"1"),
+        ] {
+            let a = answer_card(asked, Some(pick), needs, screen).await;
+            a.result.unwrap();
+            assert_eq!(a.typed, keys, "{needs:?}");
+            assert!(!a.said && !a.kept && a.notices == 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_yes_to_a_plan_approves_no_other_prompt_and_types_nothing() {
+        for (needs, screen) in [(Some("approve Bash: rm -rf build"), BASH), (None, WORKING)] {
+            for pick in [0, 1, 2] {
+                let a = answer_card(plan(), Some(pick), needs, screen).await;
+                a.result.unwrap();
+                assert!(a.typed.is_empty(), "{pick} {needs:?}: {:?}", a.typed);
+                assert!(!a.said && !a.kept);
+                assert_eq!(a.notices, 1, "the timeline says so");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_pick_of_a_question_is_said_in_words() {
+        let a = answer_card(runner(), Some(0), None, WORKING).await;
+        a.result.unwrap();
+        assert!(a.said && !a.kept);
+        assert!(!a.typed.contains(&b'1') && !a.typed.contains(&0x1b), "{:?}", a.typed);
+    }
+
+    #[tokio::test]
+    async fn late_words_stop_no_work() {
+        for asked in [plan(), runner()] {
+            let a = answer_card(asked, None, None, WORKING).await;
+            a.result.unwrap();
+            assert!(a.said, "the words still arrive");
+            assert!(!a.typed.contains(&0x1b), "an ESC would abort the turn: {:?}", a.typed);
+        }
+    }
+
+    #[test]
+    fn a_question_is_known_by_its_beginning_or_its_end() {
+        let asked = serde_json::json!([{ "question": "Should the nightly build run there as well, although it is slower and shares its disk?" }]);
+        assert!(super::shows("Should the nightly build run there as well,\n1. Yes\n2. No", &asked));
+        assert!(super::shows("is slower andsharesits\ndisk?\n1. Yes\n2. No", &asked));
+        assert!(!super::shows("Do you want to proceed?\n1. Yes\n2. No", &asked));
+        assert!(!super::shows("1. Yes\n2. No", &serde_json::json!([{ "question": "" }])));
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_dialog_cannot_be_seen_types_nothing_and_keeps_the_card() {
+        for asked in [plan(), runner()] {
+            for (pick, screen) in [(Some(0), ""), (Some(0), BASH), (None, ""), (None, BASH)] {
+                let a = answer_card(asked.clone(), pick, None, screen).await;
+                assert!(a.result.unwrap_err().is::<super::NotSeen>());
+                assert!(a.typed.is_empty() && !a.said && a.kept);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2026,6 +2805,7 @@ mod live_after_end_recovery_tests {
                 model: None,
                 effort: None,
                 source: None,
+                version: None,
                 started_at: None,
                 asking: false,
             },

@@ -12,7 +12,6 @@ mod command;
 pub mod context;
 pub mod desk;
 mod engine;
-mod mainline;
 mod question;
 mod resume;
 pub mod routes;
@@ -21,6 +20,7 @@ pub mod speech;
 pub mod text;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
@@ -42,6 +42,8 @@ use crate::resume::{Claim, Conversations, Floor};
 use crate::speech::{SpeechClient, SpeechError, SttStream};
 use cctui_server_kernel::auth::{AuthContext, Keepalive, KeyKind, SocketCredential};
 use cctui_server_kernel::bus::{VOICE_WATCH_REFRESH, VoiceEvent};
+use cctui_server_kernel::mainline;
+pub use command::{Lend, lend, waits};
 pub use engine::{
     AudioStream, Block, Delivery, Heir, Inbound, MERGE_GRACE, OnItsWay, Outbound, Parting, Prefs,
     Queued, Signal, VoiceBackend, picked_language, run_voice_loop,
@@ -59,10 +61,27 @@ const WARM_UP_SILENCE: [u8; 16_000] = [0; 16_000];
 const FOLLOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Longest the start of a conversation waits for the list of voices.
 const VOICES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-/// How the session stream renders a prompt the agent received.
-const USER_PREFIX: &str = "▷ User:";
-/// The annotation claude-code writes when a turn is over.
-const TURN_DURATION: &str = "turn_duration";
+
+/// A call as an open connection holds it; its end resolves with the device it was
+/// ended from.
+#[cfg(feature = "test-support")]
+pub fn held_call(
+    bus: &cctui_server_kernel::bus::Bus,
+    user: uuid::Uuid,
+    conversation: &str,
+    device: &str,
+    session: &str,
+) -> impl Future<Output = Option<String>> + use<> {
+    let device = Some(device.to_owned());
+    let calls = Conversations::shared(bus);
+    let mut floor = calls.speak(&user.to_string(), conversation, None, device, session);
+    async move { floor.moved().await.device }
+}
+
+/// Learns of the calls the other pods hold, before the first page asks.
+pub fn watch_calls(bus: &cctui_server_kernel::bus::Bus) {
+    Conversations::shared(bus);
+}
 
 #[derive(Debug, Deserialize)]
 pub struct VoiceQuery {
@@ -134,6 +153,8 @@ pub struct ServerBackend<S> {
     ctx: AuthContext,
     client: SpeechClient,
     course: Course,
+    /// The call this connection belongs to.
+    call: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Who the conversation is with, and which session the relay streams.
@@ -164,6 +185,10 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
             .map_err(|e| e.to_string())
     }
 
+    fn keepalive(&self, language: Option<&str>) -> std::time::Duration {
+        self.client.stt_keepalive(language)
+    }
+
     fn streams(&self, language: Option<&str>) -> bool {
         self.client.stt_streams(language)
     }
@@ -183,12 +208,17 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(session_id = %self.session_id))]
-    async fn send_message(&self, to: Option<String>, text: String) -> Result<Delivery, String> {
+    async fn send_message(
+        &self,
+        to: Option<String>,
+        text: String,
+        own: bool,
+    ) -> Result<Delivery, String> {
         let to = to.as_deref().unwrap_or(&self.session_id);
         if to != self.session_id {
             self.authorize(to).await?;
         }
-        self.state.voice_reply(&self.ctx, to, text).await.map_err(|e| e.to_string())
+        self.state.voice_reply(&self.ctx, to, text, own).await.map_err(|e| e.to_string())
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(session_id = %self.session_id))]
@@ -204,6 +234,20 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
             .map_err(|e| e.to_string())
     }
 
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %self.session_id))]
+    async fn said_stop(&self, word: &str) {
+        self.state.voice_said_stop(&self.ctx, word).await;
+    }
+
+    #[tracing::instrument(target = "otel", skip_all, fields(session_id = %self.session_id))]
+    async fn lost_on(&self, to: Option<&str>, text: &str) -> Option<String> {
+        self.state.voice_lost_on(&self.ctx, to.unwrap_or(&self.session_id), text).await
+    }
+
+    async fn said_over(&self, text: &str) -> Option<String> {
+        self.state.voice_said_over(&self.ctx, text).await
+    }
+
     fn speaks(
         &self,
         conversation: &str,
@@ -211,8 +255,20 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         device: Option<String>,
     ) -> Option<Floor> {
         let scope = self.ctx.user_id.to_string();
-        let device = device.map(|d| d.chars().take(MAX_DEVICE_CHARS).collect());
-        Some(Conversations::shared(self.state.bus()).speak(&scope, conversation, ticket, device))
+        let device: Option<String> =
+            device.map(|d| d.chars().take(MAX_DEVICE_CHARS).filter(|c| !c.is_control()).collect());
+        let session = self.course.follow.borrow().clone();
+        *self.call.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(conversation.to_owned());
+        tracing::info!(
+            user_id = %self.ctx.user_id,
+            session_id = %session,
+            device = device.as_deref().unwrap_or_default(),
+            again = ticket.is_some(),
+            "voice call: a device speaks"
+        );
+        let conversations = Conversations::shared(self.state.bus());
+        Some(conversations.speak(&scope, conversation, ticket, device, &session))
     }
 
     fn ends(&self, conversation: String) {
@@ -260,6 +316,10 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
         self.state.voice_open_prompt(session).await
     }
 
+    async fn in_turn(&self, session: &str) -> bool {
+        self.state.voice_in_turn(session).await
+    }
+
     async fn permits(&self, session: &str) -> bool {
         let pool = self.state.pool();
         cctui_server_kernel::authz::authorize_session_write(&self.ctx, session, pool).await.is_ok()
@@ -275,6 +335,11 @@ impl<S: VoiceContext> VoiceBackend for ServerBackend<S> {
             return;
         }
         self.course.follow.send_replace(session.clone());
+        let call = self.call.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(call) = call {
+            let scope = self.ctx.user_id.to_string();
+            Conversations::shared(self.state.bus()).follow(&scope, &call, &session);
+        }
         let mut followed = self.course.followed.clone();
         let _ = tokio::time::timeout(FOLLOW_TIMEOUT, followed.wait_for(|s| *s == session)).await;
     }
@@ -303,12 +368,25 @@ struct Admitted {
     heir: Option<Named>,
 }
 
-fn spawn_writer(
-    mut sink: futures_util::stream::SplitSink<WebSocket, Message>,
+/// A device that vanished takes nothing more, and says nothing: a write that
+/// lasts longer ends the call there. As long as a daemon's socket gets.
+///
+/// The end of the writer is told by `gone`: the reader holds the other half of the
+/// socket and would wait on.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn spawn_writer<K, C>(
+    mut sink: K,
     mut rx: mpsc::Receiver<Outbound>,
-    mut keepalive: Keepalive<SocketCredential>,
-) -> tokio::task::JoinHandle<()> {
+    mut keepalive: Keepalive<C>,
+    gone: tokio_util::sync::DropGuard,
+) -> tokio::task::JoinHandle<()>
+where
+    K: futures_util::Sink<Message> + Unpin + Send + 'static,
+    C: cctui_server_kernel::auth::CredentialCheck,
+{
     tokio::spawn(async move {
+        let _gone = gone;
         loop {
             let msg = tokio::select! {
                 frame = rx.recv() => match frame {
@@ -320,13 +398,14 @@ fn spawn_writer(
                     None => break,
                 },
                 () = keepalive.tick() => {
-                    if keepalive.close_if_lapsed(&mut sink).await {
+                    let checked = keepalive.close_if_lapsed(&mut sink);
+                    if tokio::time::timeout(WRITE_TIMEOUT, checked).await != Ok(false) {
                         break;
                     }
                     Message::Ping(Vec::new().into())
                 }
             };
-            if sink.send(msg).await.is_err() {
+            if !matches!(tokio::time::timeout(WRITE_TIMEOUT, sink.send(msg)).await, Ok(Ok(()))) {
                 break;
             }
         }
@@ -337,13 +416,16 @@ async fn read_socket(
     mut stream: impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
     inbound: mpsc::Sender<Inbound>,
     out: mpsc::Sender<Outbound>,
+    closed: Arc<AtomicBool>,
 ) {
-    let (mut part_next, mut peek_next) = (false, false);
+    let (mut part_next, mut peek_next, mut stop_next) = (false, false, false);
     while let Some(Ok(msg)) = stream.next().await {
         let item = match msg {
             Message::Binary(bytes) if bytes.len() >= 2 => {
                 if std::mem::take(&mut peek_next) {
                     Inbound::Peek(bytes)
+                } else if std::mem::take(&mut stop_next) {
+                    Inbound::StopPeek(bytes)
                 } else if std::mem::take(&mut part_next) {
                     Inbound::Part(bytes)
                 } else {
@@ -353,6 +435,10 @@ async fn read_socket(
             Message::Text(text) => match serde_json::from_str::<VoiceClientMsg>(&text) {
                 Ok(VoiceClientMsg::Peek {}) => {
                     peek_next = true;
+                    continue;
+                }
+                Ok(VoiceClientMsg::StopPeek {}) => {
+                    stop_next = true;
                     continue;
                 }
                 Ok(VoiceClientMsg::Part {}) => {
@@ -372,7 +458,10 @@ async fn read_socket(
                     continue;
                 }
             },
-            Message::Close(_) => break,
+            Message::Close(_) => {
+                closed.store(true, Ordering::Relaxed);
+                break;
+            }
             _ => continue,
         };
         if inbound.send(item).await.is_err() {
@@ -384,17 +473,13 @@ async fn read_socket(
 /// What a session event means to the loop: a prompt echo starts a turn,
 /// visible assistant prose is read out.
 fn signal_of(event: &AgentEvent) -> Option<Signal> {
+    if mainline::ends_turn(event) {
+        return Some(Signal::TurnEnd);
+    }
+    if let Some(prompt) = mainline::prompt_of(event) {
+        return Some(Signal::TurnStart(prompt.to_owned()));
+    }
     match event {
-        AgentEvent::TurnEnd { .. } => Some(Signal::TurnEnd),
-        AgentEvent::Text { content, kind: Some(kind), .. }
-            if kind == "turn_annotation" && content.starts_with(TURN_DURATION) =>
-        {
-            Some(Signal::TurnEnd)
-        }
-        AgentEvent::Text { content, kind: None, .. } if content.starts_with(USER_PREFIX) => {
-            let prompt = content.strip_prefix(USER_PREFIX).unwrap_or_default();
-            Some(Signal::TurnStart(prompt.trim().to_owned()))
-        }
         AgentEvent::Text { content, meta: false, kind: None, seq, .. } => {
             Some(Signal::Text(Block { content: content.clone(), seq: *seq }))
         }
@@ -404,7 +489,7 @@ fn signal_of(event: &AgentEvent) -> Option<Signal> {
 
 fn voice_signal(event: VoiceEvent, session_id: &str) -> Option<Signal> {
     match event {
-        VoiceEvent::Request { session_id: sid, request_id, user_text } if sid == session_id => {
+        VoiceEvent::Request { session_id: sid, request_id, user_text, .. } if sid == session_id => {
             Some(Signal::Request { id: request_id, user_text })
         }
         VoiceEvent::Delta { session_id: sid, item_id, delta } if sid == session_id => {
@@ -475,7 +560,9 @@ impl<'a, S: VoiceContext> Watched<'a, S> {
 
     fn beacon(&self, on: bool) {
         let session_id = self.session_id.clone();
-        self.state.bus().publish_voice(VoiceEvent::Watch { session_id, watcher: self.watcher, on });
+        let watcher = self.watcher;
+        let watch = VoiceEvent::Watch { session_id, watcher, on, lingers: false };
+        self.state.bus().publish_voice(watch);
     }
 
     #[tracing::instrument(target = "otel", skip_all)]
@@ -606,7 +693,7 @@ pub fn backend<S: VoiceContext>(
     desk: Desk,
 ) -> (ServerBackend<S>, Following) {
     let (course, following) = course(desk);
-    (ServerBackend { state, session_id, ctx, client, course }, following)
+    (ServerBackend { state, session_id, ctx, client, course, call: Arc::default() }, following)
 }
 
 async fn several<S: VoiceContext>(
@@ -646,9 +733,16 @@ async fn handle_voice_ws<S: VoiceContext>(
     let Admitted { ctx, credential, multi, heir } = admitted;
     let (sink, stream) = socket.split();
     let (keepalive, lapse) = Keepalive::new(KEEPALIVE, credential);
-    let stream = stream.take_until(Box::pin(lapse.wait()));
+    let gone = CancellationToken::new();
+    let writer_gone = gone.clone();
+    let stream = stream.take_until(Box::pin(async move {
+        tokio::select! {
+            () = lapse.wait() => {}
+            () = writer_gone.cancelled() => {}
+        }
+    }));
     let (out_tx, out_rx) = mpsc::channel::<Outbound>(256);
-    let writer = spawn_writer(sink, out_rx, keepalive);
+    let writer = spawn_writer(sink, out_rx, keepalive, gone.drop_guard());
 
     let client = match state.speech_client().await {
         Ok(c) => c,
@@ -672,10 +766,12 @@ async fn handle_voice_ws<S: VoiceContext>(
         Desk::alone(Named { id: session_id.clone(), name: String::new(), helper: false })
     };
     let user = ctx.user_id.to_string();
+    let (bus, scope) = (state.bus().clone(), user.clone());
+    let closed = Arc::new(AtomicBool::new(false));
     let (backend, following) = backend(state.clone(), session_id.clone(), ctx, client, desk);
     let (in_tx, in_rx) = mpsc::channel(16);
     let (sig_tx, sig_rx) = mpsc::channel(256);
-    let reader = tokio::spawn(read_socket(stream, in_tx, out_tx.clone()));
+    let reader = tokio::spawn(read_socket(stream, in_tx, out_tx.clone(), closed.clone()));
     let cancel = CancellationToken::new();
     let relay = tokio::spawn(relay_signals(
         state,
@@ -685,18 +781,24 @@ async fn handle_voice_ws<S: VoiceContext>(
         sig_tx,
         cancel.clone(),
     ));
+    let call = backend.call.clone();
     let backend = Arc::new(backend);
 
+    tracing::info!(%session_id, "voice call: connection opened");
     let prefs = Prefs { barge_in: true, language, merge_grace: MERGE_GRACE, ..Prefs::default() };
     run_voice_loop(backend, prefs, in_rx, sig_rx, out_tx)
         .instrument(tracing::info_span!("voice", session = %session_id))
         .await;
 
     reader.abort();
+    let call = call.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    if let Some(call) = call.filter(|_| closed.load(Ordering::Relaxed)) {
+        Conversations::shared(&bus).closed(&scope, &call);
+    }
     cancel.cancel();
     let _ = relay.await;
     writer.abort();
-    tracing::debug!(%session_id, "voice WebSocket disconnected");
+    tracing::info!(%session_id, "voice call: connection closed");
 }
 
 #[cfg(test)]
@@ -713,6 +815,33 @@ mod tests {
             scopes: scopes.iter().copied().collect::<BTreeSet<_>>(),
             expires_at: None,
         }
+    }
+
+    /// A phone that vanished: its socket never finishes a write, and nothing comes from it.
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_that_takes_nothing_ends_the_call() {
+        let stuck = futures_util::sink::unfold((), |(), _: Message| {
+            std::future::pending::<Result<(), std::convert::Infallible>>()
+        });
+        let credential = cctui_server_kernel::auth::AlwaysHolds;
+        let (keepalive, _lapse) = Keepalive::new(KEEPALIVE, credential);
+        let (out, rx) = mpsc::channel(4);
+        let gone = CancellationToken::new();
+        let silent = futures_util::stream::pending::<Result<Message, axum::Error>>()
+            .take_until(Box::pin(gone.clone().cancelled_owned()));
+        let _writer = spawn_writer(stuck, rx, keepalive, gone.drop_guard());
+        let (inbound, mut heard) = mpsc::channel(4);
+        let closed = Arc::new(AtomicBool::new(false));
+        tokio::spawn(read_socket(silent, inbound, out.clone(), closed));
+        for _ in 0..3 {
+            out.send(Outbound::Audio(Bytes::from_static(b"speech"))).await.unwrap();
+        }
+        // The loop of a call ends when nothing more can come from the device.
+        let end = tokio::time::timeout(WRITE_TIMEOUT * 3, async {
+            while heard.recv().await.is_some() {}
+        });
+        end.await.expect("the reader stops with the writer");
+        assert!(out.is_closed());
     }
 
     #[test]
@@ -742,7 +871,7 @@ mod tests {
         let (in_tx, _in_rx) = mpsc::channel(1);
         let (out_tx, mut out_rx) = mpsc::channel(4);
         let ping = Message::Text(r#"{"type":"ping"}"#.into());
-        read_socket(futures_util::stream::iter([Ok(ping)]), in_tx, out_tx).await;
+        read_socket(futures_util::stream::iter([Ok(ping)]), in_tx, out_tx, Arc::default()).await;
         assert_eq!(out_rx.recv().await, Some(Outbound::Control(VoiceServerMsg::Pong {})));
     }
 
@@ -826,13 +955,14 @@ mod tests {
             session_id: "s".into(),
             request_id: "r".into(),
             user_text: "go".into(),
+            literals: Vec::new(),
         };
         assert_eq!(
             voice_signal(request, "s"),
             Some(Signal::Request { id: "r".into(), user_text: "go".into() })
         );
         let watcher = uuid::Uuid::nil();
-        let watch = VoiceEvent::Watch { session_id: "s".into(), watcher, on: true };
+        let watch = VoiceEvent::Watch { session_id: "s".into(), watcher, on: true, lingers: false };
         assert_eq!(voice_signal(watch, "s"), None);
     }
 }

@@ -14,6 +14,8 @@ use super::{AdapterEvent, Driver};
 pub(super) struct LaneDone {
     local_id: String,
     undelivered: Vec<PeerTurn>,
+    /// Runs once the lane is free, behind what waits there.
+    again: Option<AdapterCommand>,
     /// Not done: the op waits for the worker to take a message, or no longer does.
     waiting: Option<bool>,
 }
@@ -59,7 +61,7 @@ impl Patience {
     fn say(&self, waiting: bool) {
         let local_id = self.local_id.clone();
         let (undelivered, waiting) = (Vec::new(), Some(waiting));
-        let _ = self.lanes.send(LaneDone { local_id, undelivered, waiting });
+        let _ = self.lanes.send(LaneDone { local_id, undelivered, again: None, waiting });
     }
 
     /// What tells a server that its reply is held.
@@ -70,20 +72,25 @@ impl Patience {
     }
 }
 
-/// The session was removed while a message stood in its input line. Reported as nothing: a sender
-/// told of a failure sends again, and would wake the session.
+/// The session was removed while a message waited for it, or the daemon stops. Reported as nothing:
+/// a sender told of a failure sends again, and would wake the session.
 #[derive(Debug, thiserror::Error)]
 #[error("the session was ended before it took the message")]
-pub(super) struct CalledOff;
+pub(super) struct CalledOff {
+    /// Nothing of the message is in the worker's input line.
+    pub(super) untyped: bool,
+}
 
 pub(super) struct LaneOutcome {
     pub(super) result: anyhow::Result<()>,
     pub(super) undelivered: Vec<PeerTurn>,
+    /// Not carried out: it goes through the lane once more, and reports then.
+    again: Option<AdapterCommand>,
 }
 
 impl From<anyhow::Result<()>> for LaneOutcome {
     fn from(result: anyhow::Result<()>) -> Self {
-        Self { result, undelivered: Vec::new() }
+        Self { result, undelivered: Vec::new(), again: None }
     }
 }
 
@@ -170,7 +177,8 @@ fn ordered_session(cmd: &AdapterCommand) -> Option<&str> {
         | AdapterCommand::Resume { local_id, .. }
         | AdapterCommand::PermissionResponse { local_id, .. }
         | AdapterCommand::Rename { local_id, .. }
-        | AdapterCommand::SetModel { local_id, .. } => Some(local_id),
+        | AdapterCommand::SetModel { local_id, .. }
+        | AdapterCommand::Purge { local_id, .. } => Some(local_id),
         _ => None,
     }
 }
@@ -179,6 +187,7 @@ fn ordered_session(cmd: &AdapterCommand) -> Option<&str> {
 struct LaneTicket {
     local_id: String,
     undelivered: Vec<PeerTurn>,
+    again: Option<AdapterCommand>,
     done: mpsc::UnboundedSender<LaneDone>,
 }
 
@@ -187,6 +196,7 @@ impl Drop for LaneTicket {
         let _ = self.done.send(LaneDone {
             local_id: std::mem::take(&mut self.local_id),
             undelivered: std::mem::take(&mut self.undelivered),
+            again: self.again.take(),
             waiting: None,
         });
     }
@@ -217,17 +227,20 @@ impl Driver {
         let mut ticket = LaneTicket {
             local_id: local_id.to_owned(),
             undelivered: Vec::new(),
+            again: None,
             done: self.lanes.done_tx.clone(),
         };
         let events = self.events.clone();
         tokio::spawn(
             async move {
-                let LaneOutcome { result, undelivered } = op.await;
+                let LaneOutcome { result, undelivered, again } = op.await;
                 if let Err(err) = &result {
                     tracing::warn!(local_id = %ticket.local_id, %err, "command dispatch failed");
                 }
                 ticket.undelivered = undelivered;
-                if !matches!(&result, Err(err) if err.is::<CalledOff>()) {
+                let final_word = again.is_none();
+                ticket.again = again;
+                if final_word && !matches!(&result, Err(err) if err.is::<CalledOff>()) {
                     Self::report_command(&events, command_id, result).await;
                 }
                 drop(ticket);
@@ -236,12 +249,65 @@ impl Driver {
         );
     }
 
+    /// How long the messages of the daemon before wait for the list of sessions.
+    pub(super) const LEFT_WAITS: std::time::Duration = std::time::Duration::from_mins(1);
+
+    /// This daemon stops. What it has not begun to type is left to the next one, in its order.
+    pub(super) async fn leave_waiting(&mut self) {
+        const ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+        // A session that is being ended gets nothing any more.
+        let lanes =
+            self.lanes.busy.values_mut().filter(|lane| !lane.queue.iter().any(ends_session));
+        let queued = lanes.flat_map(|lane| lane.queue.drain(..));
+        let unread = std::iter::from_fn(|| self.commands.try_recv().ok());
+        let mut not_kept = Vec::new();
+        for cmd in queued.chain(unread) {
+            if matches!(cmd, AdapterCommand::Reply { .. } | AdapterCommand::SendMessage { .. }) {
+                not_kept.extend(self.waiting_replies.keep(cmd, false));
+            }
+        }
+        for result in not_kept {
+            let _ = self.events.send(result).await;
+        }
+        // The ones that wait themselves hear of the end, and put theirs before these.
+        let mut waiting = self.lanes.busy.values().filter(|lane| lane.waiting).count();
+        let ended = async {
+            while waiting > 0 {
+                match self.lanes.done_rx.recv().await {
+                    Some(LaneDone { waiting: None, .. }) => waiting -= 1,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        };
+        if tokio::time::timeout(ENDS_WITHIN, ended).await.is_err() {
+            tracing::warn!("a waiting message did not end with the daemon");
+        }
+    }
+
+    /// The list of sessions tells most about where a message goes, but new messages
+    /// line up behind the left ones: a list that keeps failing must not hold them all.
+    pub(super) async fn after_poll(&mut self, events: &mpsc::Sender<AdapterEvent>, listed: bool) {
+        if listed || std::time::Instant::now() >= self.left_until {
+            self.deliver_left(events).await;
+        }
+    }
+
+    /// Delivers what the daemon before had not begun to type.
+    pub(super) async fn deliver_left(&mut self, events: &mpsc::Sender<AdapterEvent>) {
+        for cmd in self.waiting_replies.take() {
+            tracing::info!(command_id = ?cmd.command_id(), "a message waited since the daemon before");
+            crate::user_redact::note_command(&cmd);
+            self.route_command(events, cmd).await;
+        }
+    }
+
     pub(super) async fn finish_lane(
         &mut self,
         events: &mpsc::Sender<AdapterEvent>,
         done: LaneDone,
     ) {
-        let LaneDone { local_id, undelivered, waiting } = done;
+        let LaneDone { local_id, undelivered, again, waiting } = done;
         match waiting {
             Some(true) => return self.release_answers(events, &local_id).await,
             Some(false) => {
@@ -257,6 +323,7 @@ impl Driver {
             self.deferred_peer.put_back(&local_id, undelivered);
         }
         if let Some(lane) = self.lanes.busy.get_mut(&local_id) {
+            lane.queue.extend(again);
             lane.running = lane.running.saturating_sub(1);
             if lane.running > 0 {
                 return;
@@ -314,10 +381,14 @@ impl Driver {
         };
         let (local_id, command_id) = (local_id.clone(), *command_id);
         let picked = form.picked();
-        self.run_in_lane(&local_id, command_id.filter(|_| picked), async move {
-            form.answer().await.into()
-        });
-        if !picked {
+        if picked {
+            self.run_in_lane(&local_id, command_id, async move {
+                let answered = form.answer().await;
+                let again = matches!(answered, Ok(false)).then_some(cmd);
+                LaneOutcome { again, ..answered.map(drop).into() }
+            });
+        } else {
+            self.run_in_lane(&local_id, None, async move { form.answer().await.map(drop).into() });
             self.lanes.queue(&local_id, cmd);
         }
         None
@@ -329,6 +400,7 @@ impl Driver {
 fn undelivered(err: &anyhow::Error) -> bool {
     let menu = err.downcast_ref::<super::socket::QuestionOpen>();
     err.is::<super::reply::AskOpened>()
+        || err.is::<super::reply::NotBack>()
         || err.is::<super::reply::NotTaken>()
         || menu == Some(&super::socket::QuestionOpen::BeforeTyping)
 }
@@ -341,11 +413,11 @@ pub(super) async fn deliver_in_order(jobs: Vec<(super::reply::ReplyJob, PeerTurn
         match Box::pin(job.deliver()).await {
             Ok(()) => {}
             Err(err) if err.is::<CalledOff>() => {
-                return LaneOutcome { result: Err(err), undelivered: Vec::new() };
+                return LaneOutcome { result: Err(err), undelivered: Vec::new(), again: None };
             }
             Err(err) if undelivered(&err) => {
                 let undelivered = std::iter::once(turn).chain(jobs.map(|(_, t)| t)).collect();
-                return LaneOutcome { result: Ok(()), undelivered };
+                return LaneOutcome { result: Ok(()), undelivered, again: None };
             }
             Err(err) => {
                 tracing::warn!(%err, "peer turn not delivered");
@@ -356,7 +428,7 @@ pub(super) async fn deliver_in_order(jobs: Vec<(super::reply::ReplyJob, PeerTurn
                 };
                 if let Some(turn) = retry {
                     let undelivered = std::iter::once(turn).chain(jobs.map(|(_, t)| t)).collect();
-                    return LaneOutcome { result: Ok(()), undelivered };
+                    return LaneOutcome { result: Ok(()), undelivered, again: None };
                 }
                 job.report_lost(&turn, &err).await;
             }

@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import { readFileSync } from 'node:fs';
 import type { UserAction } from '@bindings/UserAction';
+import { m } from '#lib/paraglide/messages.js';
+import { noteOf } from './conversation/userActions';
 import UserActionsCard from './UserActionsCard.svelte';
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -25,15 +27,23 @@ const action = (over: Partial<UserAction>): UserAction => ({
 	note: over.note ?? null,
 	created_at: over.created_at ?? '2026-09-30T10:00:00Z',
 	resolved_at: over.resolved_at ?? null,
-	resolved_by: over.resolved_by ?? null
+	resolved_by: over.resolved_by ?? null,
+	options: over.options,
+	multi: over.multi,
+	undo_until: over.undo_until
 });
 
 async function render(actions: UserAction[], interactive = true, scope?: string) {
 	const ontick = vi.fn();
-	comp = mount(UserActionsCard, { target: document.body, props: { actions, interactive, ontick, scope } });
+	onanswer = vi.fn(async () => ({ session_id: 's', items: [], applied: true, sent: true }));
+	onundo = vi.fn(async () => ({ session_id: 's', items: [], applied: true, sent: false }));
+	comp = mount(UserActionsCard, { target: document.body, props: { actions, interactive, ontick, scope, onanswer, onundo } });
 	await flush();
 	return ontick;
 }
+
+let onanswer = vi.fn();
+let onundo = vi.fn();
 
 const rowTitles = () =>
 	[...document.querySelectorAll<HTMLElement>('[data-ua-row] [data-ua-title]')].map((t) => t.textContent?.trim());
@@ -47,6 +57,138 @@ const mustFind = (re: RegExp): HTMLButtonElement => {
 	if (!b) throw new Error(`no button matching ${re}`);
 	return b;
 };
+
+describe('an item with options', () => {
+	const asks = (over: Partial<UserAction> = {}) =>
+		action({
+			id: 'q',
+			title: 'Ship it?',
+			kind: 'decision',
+			detail: 'It goes to every machine.',
+			options: [{ label: 'Yes', description: 'Today', recommended: true }, { label: 'No' }, { label: 'Later' }],
+			...over
+		});
+	const tap = async (re: RegExp) => {
+		mustFind(re).click();
+		await flush();
+	};
+	const send = async () => tap(/^\s*Send/);
+
+	it('shows its text before the tap, one tap answers, and there is no tick', async () => {
+		const ontick = await render([asks()]);
+		expect(document.querySelector('[data-ua-row] input[type=checkbox]')).toBeNull();
+		expect(document.querySelector('.ua-detail')?.textContent).toContain('It goes to every machine.');
+		expect(text()).toContain('recommended');
+		await tap(/^\s*Yes/);
+		expect(onanswer).toHaveBeenCalledExactlyOnceWith('q', { picks: [0] });
+		expect(ontick).not.toHaveBeenCalled();
+	});
+
+	it('takes several, or own words with a choice as their note', async () => {
+		await render([asks({ multi: true })]);
+		expect(mustFind(/^\s*Send/).disabled).toBe(true);
+		await tap(/^\s*Later/);
+		await tap(/^\s*Yes/);
+		await send();
+		expect(onanswer).toHaveBeenLastCalledWith('q', { picks: [0, 2], text: undefined });
+		if (comp) unmount(comp);
+		await render([asks()]);
+		await tap(/^\s*Something else/);
+		const input = document.querySelector('[data-ua-options] input') as HTMLInputElement;
+		input.value = ' only after lunch ';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await flush();
+		await tap(/^\s*Yes/);
+		expect(onanswer, 'a tap with own words waits for Send').not.toHaveBeenCalled();
+		await send();
+		expect(onanswer).toHaveBeenLastCalledWith('q', { picks: [0], text: 'only after lunch' });
+	});
+
+	it('keeps the answer in its place with Undo until it has gone out', async () => {
+		const given = asks({ status: 'done', note: 'Yes', undo_until: '2026-12-26T00:00:06Z' });
+		await render([given]);
+		expect(text()).toContain('Your answer: Yes');
+		await tap(/^\s*Undo/);
+		expect(onundo).toHaveBeenCalledExactlyOnceWith('q');
+		if (comp) unmount(comp);
+		await render([asks({ status: 'done', note: 'Yes' }), action({ id: 'o' })]);
+		expect(buttonByName(/^\s*Undo/)).toBeUndefined();
+	});
+
+	const words = () => document.querySelector('[data-ua-options] input') as HTMLInputElement | null;
+	const write = async (value: string) => {
+		await tap(/^\s*Something else/);
+		words()!.value = value;
+		words()!.dispatchEvent(new Event('input', { bubbles: true }));
+		await flush();
+	};
+	const leave = async () => {
+		if (comp) await unmount(comp);
+		comp = null;
+		document.body.innerHTML = '';
+	};
+
+	it('keeps what is written until it is answered for good', async () => {
+		await render([asks()]);
+		await write('only after lunch');
+		await leave();
+		await render([asks({ id: 'other' }), asks()]);
+		const fields = [...document.querySelectorAll<HTMLInputElement>('[data-ua-options] input')];
+		expect(fields.map((f) => f.value), 'under its own question').toEqual(['only after lunch']);
+		expect(document.activeElement, 'without the focus').not.toBe(fields[0]);
+		await leave();
+		await render([asks({ status: 'done', note: 'x', undo_until: '2026-12-31T00:00:06Z' })]);
+		await leave();
+		await render([asks()]);
+		expect(words()?.value, 'Undo brings it back').toBe('only after lunch');
+		await leave();
+		await render([asks({ status: 'done', note: 'x' }), action({ id: 'o' })]);
+		await leave();
+		await render([asks()]);
+		expect(words()).toBeNull();
+	});
+
+	it('comes back with the choice made beside words still to be written', async () => {
+		await render([asks()]);
+		await tap(/^\s*Something else/);
+		await tap(/^\s*No/);
+		await leave();
+		await render([asks()]);
+		expect(words()?.value).toBe('');
+		await send();
+		expect(onanswer).toHaveBeenCalledExactlyOnceWith('q', { picks: [1], text: undefined });
+	});
+
+	it.each([
+		['while it composes', { isComposing: true }],
+		['as Safari tells it, after it', { keyCode: 229 }]
+	])('the Enter that confirms a conversion does not send, %s', async (_, more) => {
+		await render([asks()]);
+		await write('昼食の後');
+		const enter = (init: object) =>
+			words()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init }));
+		enter(more);
+		await flush();
+		expect(onanswer).not.toHaveBeenCalled();
+		enter({});
+		await flush();
+		expect(onanswer).toHaveBeenCalledExactlyOnceWith('q', { picks: [], text: '昼食の後' });
+	});
+
+	it('says that an approval is still to be applied in the language of the page', async () => {
+		const note = "Approved, not applied yet: that happens with the session's next turn.";
+		expect(noteOf({ note })).toBe(m.user_actions_not_yet());
+		expect(m.user_actions_not_yet({}, { locale: 'fr' })).toContain('Approuvé');
+		expect(noteOf({ note: 'Yes' })).toBe('Yes');
+		const server = readFileSync('../crates/cctui-server-sessions/src/schedule_tool/proposals.rs', 'utf8');
+		expect(server, 'the words the page knows it by').toContain(`"${note}"`);
+	});
+
+	it('offers nothing to tap where the list is only read', async () => {
+		await render([asks()], false);
+		expect(document.querySelector('[data-ua-options]')).toBeNull();
+	});
+});
 
 describe('UserActionsCard', () => {
 	it('groups blocking items first in their own tinted list, oldest first after', async () => {
@@ -214,28 +356,34 @@ describe('UserActionsCard', () => {
 		expect(clashes).toEqual([]);
 	});
 
-	it('folds to its heading per session, and only a new blocking item opens it again', async () => {
+	it('starts as one line and keeps what was chosen for each session', async () => {
 		const items = [action({ id: 'a' }), action({ id: 'b', blocking: true })];
 		const show = async (actions: UserAction[], scope?: string) => {
 			if (comp) unmount(comp);
 			await render(actions, true, scope);
 			return mustFind(/Needs you/);
 		};
+		const isOpen = (head: HTMLElement) => head.getAttribute('aria-expanded') === 'true';
 		const head = await show(items, 's1');
-		expect(head.getAttribute('aria-expanded')).toBe('true');
-		head.click();
-		await flush();
-		expect(head.getAttribute('aria-expanded')).toBe('false');
+		expect(isOpen(head)).toBe(false);
+		expect(head.textContent).toMatch(/2.*Blocking/s);
 		expect(document.querySelector('[data-ua-row]')?.closest('[hidden]')).not.toBeNull();
 
-		const plain = action({ id: 'c' });
-		const more = await show([...items, plain], 's1');
-		expect(more.getAttribute('aria-expanded')).toBe('false');
-		expect(more.textContent).toContain('3');
-		expect((await show(items, 's2')).getAttribute('aria-expanded'), 'another session').toBe('true');
-		expect((await show(items)).getAttribute('aria-expanded'), 'above the composer').toBe('true');
-		const urgent = [...items, plain, action({ id: 'd', blocking: true })];
-		expect((await show(urgent, 's1')).getAttribute('aria-expanded')).toBe('true');
+		const more = [...items, action({ id: 'c' }), action({ id: 'd', blocking: true })];
+		const grown = await show(more, 's1');
+		expect(isOpen(grown), 'a new item, blocking or not, opens nothing').toBe(false);
+		expect(grown.textContent).toContain('4');
+
+		grown.click();
+		await flush();
+		expect(isOpen(grown)).toBe(true);
+		expect(isOpen(await show(more, 's2')), 'another session').toBe(false);
+		const again = await show(items, 's1');
+		expect(isOpen(again), 'the next visit').toBe(true);
+		again.click();
+		await flush();
+		expect(isOpen(await show(items, 's1')), 'closed again').toBe(false);
+		expect(isOpen(await show(items)), 'above the composer, where a tap brought it').toBe(true);
 	});
 
 	it('renders nothing when no item is open', async () => {

@@ -71,7 +71,19 @@ fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-fn enclosing_fn(before: &str) -> &str {
+/// Of all server crates.
+pub(super) fn production_sources() -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap().to_string_lossy().starts_with("cctui-server") {
+            sources(&path.join("src"), &mut files);
+        }
+    }
+    files
+}
+
+pub(super) fn enclosing_fn(before: &str) -> &str {
     let name = &before[before.rfind("fn ").unwrap() + 3..];
     &name[..name.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(name.len())]
 }
@@ -100,13 +112,7 @@ fn every_function_that_writes_a_credential_is_accounted_for() {
         // The tokens of the server's own environment, at startup.
         "seed_admin",
     ];
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.file_name().unwrap().to_string_lossy().starts_with("cctui-server") {
-            sources(&path.join("src"), &mut files);
-        }
-    }
+    let files = production_sources();
     let mut found = BTreeSet::new();
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
@@ -211,9 +217,9 @@ async fn asked(state: &AppState, token: &str, sent: Sent, method: Method, path: 
     asked
 }
 
-const ORIGIN: &str = "https://cctui.example.com";
+pub(super) const ORIGIN: &str = "https://cctui.example.com";
 
-fn with_passkeys(mut state: AppState, pool: &sqlx::PgPool) -> AppState {
+pub(super) fn with_passkeys(mut state: AppState, pool: &sqlx::PgPool) -> AppState {
     let passkeys =
         cctui_server_accounts::relying_party::build(ORIGIN, None, &[], pool.clone(), b"test");
     state.passkeys = Some(std::sync::Arc::new(passkeys.expect("relying party")));
@@ -222,20 +228,68 @@ fn with_passkeys(mut state: AppState, pool: &sqlx::PgPool) -> AppState {
 }
 
 /// A passkey that signs, so the routes verify a real answer.
-struct Authenticator {
+pub(super) struct Authenticator {
     key: EcdsaKeyPair,
     id: String,
     user: Uuid,
 }
 
 impl Authenticator {
-    async fn enrolled(pool: &sqlx::PgPool, user: Uuid) -> Self {
+    /// One that no server knows yet: a few lines of any program.
+    pub(super) fn made_up(user: Uuid) -> Self {
         let (alg, rng) = (&ECDSA_P256_SHA256_ASN1_SIGNING, SystemRandom::new());
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
         let key = EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap();
+        Self { key, id: URL_SAFE_NO_PAD.encode(Uuid::new_v4().as_bytes()), user }
+    }
+
+    /// What it answers when a page asks it to register.
+    pub(super) fn registers(&self, options: &Value) -> Value {
+        const PRESENT_VERIFIED_BACKED_UP_NEW: u8 = 0b101_1101;
+        let client = json!({
+            "type": "webauthn.create",
+            "challenge": options["publicKey"]["challenge"],
+            "origin": ORIGIN,
+            "crossOrigin": false,
+        });
+        let raw = URL_SAFE_NO_PAD.decode(&self.id).unwrap();
+        let (x, y) = self.key.public_key().as_ref()[1..].split_at(32);
+        let site = options["publicKey"]["rp"]["id"].as_str().unwrap();
+        let mut data = Sha256::digest(site).to_vec();
+        data.push(PRESENT_VERIFIED_BACKED_UP_NEW);
+        data.extend([0; 4 + 16]);
+        data.extend(u16::try_from(raw.len()).unwrap().to_be_bytes());
+        data.extend(&raw);
+        // CBOR {1: 2, 3: -7, -1: 1, -2: x, -3: y}: an ES256 key.
+        data.extend([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+        data.extend(x);
+        data.extend([0x22, 0x58, 0x20]);
+        data.extend(y);
+        // CBOR {"fmt": "none", "attStmt": {}, "authData": data}
+        let mut object = b"\xa3\x63fmt\x64none\x67attStmt\xa0\x68authData\x58".to_vec();
+        object.push(u8::try_from(data.len()).unwrap());
+        object.extend(data);
+        json!({
+            "id": self.id,
+            "rawId": self.id,
+            "type": "public-key",
+            "response": {
+                "attestationObject": URL_SAFE_NO_PAD.encode(object),
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(client.to_string()),
+                "transports": ["internal"],
+            },
+            "clientExtensionResults": { "credProps": { "rk": true } },
+        })
+    }
+
+    pub(super) fn raw_id(&self) -> Vec<u8> {
+        URL_SAFE_NO_PAD.decode(&self.id).unwrap()
+    }
+
+    pub(super) async fn enrolled(pool: &sqlx::PgPool, user: Uuid) -> Self {
+        let Self { key, id, .. } = Self::made_up(user);
+        let raw = URL_SAFE_NO_PAD.decode(&id).unwrap();
         let (x, y) = key.public_key().as_ref()[1..].split_at(32);
-        let raw = Uuid::new_v4();
-        let id = URL_SAFE_NO_PAD.encode(raw.as_bytes());
         let (x, y) = (URL_SAFE_NO_PAD.encode(x), URL_SAFE_NO_PAD.encode(y));
         let unasked = "NotRequested";
         let stored = json!({ "cred": {
@@ -259,7 +313,7 @@ impl Authenticator {
              VALUES ($1, $2, $3, 'test')",
         )
         .bind(user)
-        .bind(raw.as_bytes().as_slice())
+        .bind(raw.as_slice())
         .bind(stored)
         .execute(pool)
         .await
@@ -267,7 +321,7 @@ impl Authenticator {
         Self { key, id, user }
     }
 
-    fn answer(&self, options: &Value) -> Value {
+    pub(super) fn answer(&self, options: &Value) -> Value {
         const PRESENT_VERIFIED_BACKED_UP: u8 = 0b1_1101;
         let client = json!({
             "type": "webauthn.get",

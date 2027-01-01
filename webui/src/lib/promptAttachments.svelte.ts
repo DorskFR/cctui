@@ -1,5 +1,5 @@
 // Construct during component init: it opens effects.
-import { tick } from 'svelte';
+import { tick, untrack } from 'svelte';
 import { errMessage } from '#lib/api.ts';
 import {
 	attachFiles,
@@ -21,6 +21,7 @@ import {
 import { attachmentDraftSync, attachmentStore, restoreDraftTokens } from '#lib/attachmentStore.ts';
 import { drafts } from '#lib/drafts.ts';
 import { uploadCaps } from '#lib/uploadCaps.svelte.ts';
+import { uploads } from '#lib/uploads.svelte.ts';
 import { imageAttachments } from '#lib/imageAttachments.svelte.ts';
 import { toasts } from '#lib/toast.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
@@ -74,6 +75,11 @@ export class PromptAttachments {
 		this.#o = o;
 		this.#sync = o.sync ?? attachmentDraftSync();
 		$effect(() => () => this.images.reset());
+		$effect(() => {
+			if (this.error || !(o.enabled?.() ?? true)) return;
+			const files = [...this.files];
+			untrack(() => uploads.begin(files));
+		});
 		const draftKey = o.draftKey;
 		if (!draftKey) return;
 		$effect(() => {
@@ -153,6 +159,7 @@ export class PromptAttachments {
 	};
 
 	remove = (name: string): void => {
+		for (const f of this.files) if (f.name === name) uploads.cancel(f);
 		this.files = removeFileByName(this.files, name);
 		const text = this.#o.input();
 		const next = removeFileToken(text, name);
@@ -218,11 +225,14 @@ export class PromptAttachments {
 	): Promise<string | null> {
 		if (!this.files.length) return text;
 		this.uploading = true;
+		const key = this.#o.draftKey?.();
 		try {
 			const staged = [...this.files];
 			const uploaded = await stageFiles(staged);
+			// The field may be another session's by now: its list says nothing of these.
+			const here = key === this.#o.draftKey?.();
 			// What a spoken message took along meanwhile does not go a second time.
-			const left = new Set(this.files.map(fileId));
+			const left = new Set((here ? this.files : staged).map(fileId));
 			const files = staged.filter((f) => left.has(fileId(f)));
 			const paths = uploaded.paths.filter((_, i) => !staged[i] || left.has(fileId(staged[i])));
 			const own = withoutTokens(
@@ -233,11 +243,10 @@ export class PromptAttachments {
 			const prose = prefixImageTokens(rewriteFileTokens(own, files, paths), files, paths);
 			const list = paths.map((p) => `- ${p}`).join('\n');
 			const header = paths.length === 1 ? 'Attached file:' : `Attached files (${paths.length}):`;
-			this.files = [];
-			const key = this.#o.draftKey?.();
+			if (here) this.files = [];
 			if (key) {
-				this.#key = key;
-				void this.#sync.discard(key);
+				if (here) this.#key = key;
+				void (here ? this.#sync.discard(key) : this.#sync.persist(key, []));
 			}
 			return prose ? `${prose}\n\n${header}\n${list}` : `${header}\n${list}`;
 		} catch (e) {

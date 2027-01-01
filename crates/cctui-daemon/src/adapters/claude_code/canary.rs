@@ -89,6 +89,9 @@ pub(super) struct Observed {
     pub detail: Option<String>,
     /// Epoch ms at which the supervisor (re)started the worker.
     pub started_at_ms: Option<i64>,
+    /// A question of its startup is open, such as the folder-trust dialog: no
+    /// hook can run before it is answered.
+    pub asks: bool,
 }
 
 #[derive(Debug)]
@@ -252,6 +255,10 @@ fn step(
             (false, _) => Step::Wait,
         };
     }
+    if job.asks {
+        watch.live_since = Some(now);
+        return Step::Wait;
+    }
     let since = *watch.live_since.get_or_insert(now);
     if now.duration_since(since) < WINDOW {
         return Step::Wait;
@@ -327,7 +334,13 @@ mod tests {
 
     const T0_MS: i64 = 1_000_000;
     fn live(short: &str) -> Observed {
-        Observed { short: short.to_owned(), exited: false, detail: None, started_at_ms: None }
+        Observed {
+            short: short.to_owned(),
+            exited: false,
+            detail: None,
+            started_at_ms: None,
+            asks: false,
+        }
     }
 
     fn armed(mcp: Option<&str>) -> (Canary, Instant) {
@@ -339,6 +352,17 @@ mod tests {
 
     fn never(_: &str) -> bool {
         false
+    }
+
+    #[test]
+    fn a_worker_at_its_startup_question_is_not_called_hookless() {
+        let (mut c, t0) = armed(None);
+        let asks = [Observed { asks: true, ..live("abcd1234") }];
+        c.observe(&asks, t0, &never);
+        assert!(c.observe(&asks, t0 + 3 * WINDOW, &never).is_empty());
+        let answered = [live("abcd1234")];
+        assert!(c.observe(&answered, t0 + 3 * WINDOW, &never).is_empty(), "the clock starts now");
+        assert_eq!(c.observe(&answered, t0 + 4 * WINDOW, &never).len(), 1);
     }
 
     #[test]
@@ -394,6 +418,7 @@ mod tests {
     fn a_worker_that_exits_before_any_hook_reports_its_detail() {
         let (mut c, t0) = armed(None);
         let roster = [Observed {
+            asks: false,
             short: "abcd1234".into(),
             exited: true,
             detail: Some("--mcp-config is disabled by policy".into()),

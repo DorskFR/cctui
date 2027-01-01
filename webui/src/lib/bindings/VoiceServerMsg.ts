@@ -5,7 +5,7 @@ import type { VoiceState } from "./VoiceState";
 /**
  * Server → browser.
  */
-export type VoiceServerMsg = { "type": "transcript", text: string, } | { "type": "commands", } | { "type": "command", command: VoiceCommand, } | { "type": "state", state: VoiceState, } | { "type": "speak_start", line_id: string, text: string, 
+export type VoiceServerMsg = { "type": "transcript", text: string, } | { "type": "commands", } | { "type": "command", command: VoiceCommand, } | { "type": "stop_words", } | { "type": "stop", word: string, } | { "type": "state", state: VoiceState, } | { "type": "speak_start", line_id: string, text: string, 
 /**
  * Whose words these are, when there are several sessions.
  */
@@ -56,4 +56,8 @@ follows: boolean, } | { "type": "resumed", utterances: number,
 /**
  * Shown again by the next connection of this conversation.
  */
-ticket?: string, } | { "type": "moved", device: string | null, } | { "type": "listen", part_ms: number | null, min_part_ms: number | null, };
+ticket?: string, } | { "type": "moved", device: string | null, 
+/**
+ * The user ended this call from there, and nobody speaks.
+ */
+ended?: boolean, } | { "type": "listen", part_ms: number | null, min_part_ms: number | null, };

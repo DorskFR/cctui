@@ -61,12 +61,15 @@ for (const [name, size] of SIZES) {
 			await expect(toggle).toContainText('2');
 			const item = (text: string) => page.getByText(text).filter({ visible: true }).first();
 			await expect(item('Plug in the blue key')).not.toBeInViewport();
-			const text = (await page.getByText('Waiting for you').last().boundingBox())!;
-			const edge = (await page.locator('[data-journey="activity"]').boundingBox())!;
-			expect(text.x - edge.x, 'the text starts at the left').toBeLessThan(40);
-			// The whole line is the button, not only its right end.
+			await expect(toggle).toContainText('Waiting for you');
 			const line = (await page.locator('[data-journey="activity"]').boundingBox())!;
+			const word = (await toggle.boundingBox())!;
+			expect(word.width, 'only the words are the button').toBeLessThan(200);
+			expect(line.x + line.width - word.x - word.width, 'at the right end').toBeLessThan(24);
+			expect(word.height, 'as high as its line').toBeGreaterThanOrEqual(22);
 			await page.mouse.click(line.x + 40, line.y + line.height / 2);
+			await expect(toggle, 'the line itself does nothing').toHaveAttribute('aria-expanded', 'false');
+			await toggle.click();
 			await expect(page.locator('[data-ua-row]'), 'shown in one place only').toHaveCount(2);
 			await expect(page.locator('[data-ua-row]').first()).toBeInViewport();
 			await expect(page.locator('[data-ua-row]').last()).toBeInViewport();
@@ -77,6 +80,15 @@ for (const [name, size] of SIZES) {
 			await expect(toggle).toHaveAttribute('aria-expanded', 'true');
 			await toggle.click();
 			await expect(page.getByTestId('needs-you-dock')).toBeHidden();
+		});
+
+		test('the card in the transcript shows its whole list when it is opened', async ({ page }) => {
+			await open(page, [...OPEN, action('a3', 'Read the plan', null), action('a4', 'Say when', null)]);
+			const head = page.getByRole('button', { name: /Needs you/ });
+			await expect(head).toHaveAttribute('aria-expanded', 'false');
+			await head.click();
+			await expect(page.locator('[data-ua-row]').first()).toBeInViewport({ ratio: 1 });
+			await expect(page.locator('[data-ua-row]').last()).toBeInViewport({ ratio: 1 });
 		});
 
 		test('a half-filled answer survives opening and closing', async ({ page }) => {

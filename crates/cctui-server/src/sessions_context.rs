@@ -249,6 +249,15 @@ impl SessionsDispatch for AppState {
     ) -> Result<SpawnChildResponse, AppError> {
         cctui_server_dispatch::child_exec::spawn_child(self, caller, session_id, req).await
     }
+    async fn reserve_start(
+        &self,
+        caller: Uuid,
+        session_id: &str,
+        req: &SpawnChildRequest,
+        key: Uuid,
+    ) -> Result<SpawnCapability, AppError> {
+        cctui_server_dispatch::child_exec::reserve_start(self, caller, session_id, req, key).await
+    }
     async fn message_child(
         &self,
         caller: Uuid,
@@ -312,8 +321,9 @@ impl SessionsDispatch for AppState {
         &self,
         machine_uuid: Uuid,
         requested: Option<&str>,
+        working_dir: &str,
     ) -> Result<String, (StatusCode, Json<ApiError>)> {
-        machine_policy::spawn_adapter_on(self, machine_uuid, requested).await
+        machine_policy::spawn_adapter_on(self, machine_uuid, requested, working_dir).await
     }
     async fn persist_spawn_capability(
         &self,
@@ -518,6 +528,22 @@ impl SessionsExtras for AppState {
     fn session_plugins(&self, settings: Option<&Value>) -> Vec<SessionPlugin> {
         cctui_server_extras::plugins::session_plugins(&self.plugins, settings)
     }
+    fn lendable(&self) -> Vec<cctui_server_sessions::lending::Lendable> {
+        if !self.config.features.contains(cctui_proto::features::Feature::Plugins) {
+            return Vec::new();
+        }
+        let of = |p: cctui_server_extras::plugins::Plugin| {
+            Some(cctui_server_sessions::lending::Lendable {
+                heard: p.manifest.lend?.heard,
+                app: p.manifest.id,
+                name: p.manifest.name,
+            })
+        };
+        self.plugins.all().into_iter().filter_map(of).collect()
+    }
+    fn page_code(&self) -> Vec<String> {
+        self.plugins.page_code()
+    }
     async fn sync_or_warn(&self) {
         cctui_server_extras::plugin_store::sync_or_warn(&self.pool, &self.plugins, self).await;
     }
@@ -684,7 +710,6 @@ impl ChildExecutionContext for AppState {
         child: Uuid,
         mut spec: cctui_proto::adapter::SessionSpec,
     ) -> Result<(), AppError> {
-        use cctui_server_dispatch::launch::launch_durable;
         cctui_server_sessions::routes::spawn_child::apply_template(
             &self.pool,
             &child.to_string(),
@@ -709,9 +734,10 @@ impl ChildExecutionContext for AppState {
             spec,
             failed,
             route_session: Some(parent.session_id.clone()),
+            answer_within: cctui_server_kernel::bus::PATIENT_ANSWER_TIMEOUT,
         };
         let machine = parent.machine_uuid;
-        match launch_durable(&self.core, actor, spawn).await {
+        match launch_child(&self.core, actor, spawn).await {
             Ok(()) => Ok(()),
             Err(LaunchError::Storage(error)) => Err(AppError::Db(error)),
             Err(LaunchError::Policy(detail)) => {
@@ -728,6 +754,38 @@ impl ChildExecutionContext for AppState {
             )),
         }
     }
+}
+
+/// How long a child's start waits for its machine: longer than a daemon takes to notice that its
+/// connection is dead and to make a new one.
+const CHILD_LINE_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+
+/// The agent that asks runs on the same machine, so its connection comes back: the start waits for
+/// it inside the call.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %actor, machine_id = %spawn.machine_id))]
+async fn launch_child(
+    core: &crate::core_state::CoreState,
+    actor: Uuid,
+    spawn: MachineSpawn,
+) -> Result<(), LaunchError> {
+    use cctui_server_dispatch::launch::{launch_durable, wait_for_line};
+    let (machine, route) = (spawn.machine_id, spawn.route_session.clone());
+    let until = tokio::time::Instant::now() + CHILD_LINE_WAIT;
+    wait_for_line(&core.bus, machine, route.as_deref(), until, |_| true).await;
+    match launch_durable(core, actor, spawn.clone()).await {
+        Err(LaunchError::Unconfirmed) => {}
+        settled => return settled,
+    }
+    let again = |line: &cctui_server_kernel::bus::Answered| line.knows_repeats;
+    if wait_for_line(&core.bus, machine, route.as_deref(), until, again).await {
+        match launch_durable(core, actor, spawn).await {
+            Err(LaunchError::Unconfirmed) => {}
+            settled => return settled,
+        }
+    }
+    // The daemon may have it: the launch deadline says so if it never answers.
+    Ok(())
 }
 
 impl cctui_server_dispatch::child_exec::ChildArchiveContext for AppState {

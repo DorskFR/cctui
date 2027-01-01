@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use crate::store::client_keys::{self, CLIENT_KIND};
 
 /// A resolved principal, its credential kind and, for a dispatched worker's
 /// key, its session.
@@ -32,6 +34,19 @@ pub enum KeyKind {
     Worker,
     /// A host-minted plugin token, confined to that plugin's backend proxy.
     Plugin(String),
+    /// A program's key, confined to [`client_route`]: it starts sessions with one
+    /// profile in one folder of one machine and reaches no others.
+    Client(ClientGrant),
+}
+
+/// What a [`KeyKind::Client`] key is bound to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientGrant {
+    pub key_id: Uuid,
+    pub label: Option<String>,
+    pub profile_id: Uuid,
+    pub machine_id: Uuid,
+    pub working_dir: String,
 }
 
 impl KeyKind {
@@ -47,14 +62,26 @@ impl KeyKind {
         if ctx.machine_id.is_some() { Self::Machine } else { Self::Human }
     }
 
-    fn classify(kind: &str, label: Option<&str>, machine: bool, dispatcher: bool) -> Self {
-        match kind {
+    /// The grant of a client key, `None` for any other.
+    #[must_use]
+    pub const fn client(&self) -> Option<&ClientGrant> {
+        match self {
+            Self::Client(grant) => Some(grant),
+            _ => None,
+        }
+    }
+
+    /// `None` for a client key: its kind is what `client_keys` binds it to, and
+    /// without that it is no key at all.
+    fn classify(kind: &str, label: Option<&str>, machine: bool, dispatcher: bool) -> Option<Self> {
+        Some(match kind {
+            CLIENT_KIND => return None,
             "ephemeral" => Self::Worker,
             _ if dispatcher || kind == "dispatcher" => Self::Dispatcher,
             "plugin" => Self::Plugin(plugin_of_label(label).unwrap_or_default().to_owned()),
             _ if machine || kind == "machine" => Self::Machine,
             _ => plugin_of_label(label).map_or(Self::Human, |id| Self::Plugin(id.to_owned())),
-        }
+        })
     }
 }
 
@@ -63,6 +90,13 @@ impl KeyKind {
 #[must_use]
 pub fn human_reader(ctx: &AuthContext, kind: &KeyKind) -> bool {
     kind.is_human() && ctx.machine_id.is_none() && ctx.has(Scope::Read)
+}
+
+/// Whether a principal is a program with a client key that may read: admitted
+/// beside a [`human_reader`] where the route or socket narrows what it reaches.
+#[must_use]
+pub fn client_reader(ctx: &AuthContext, kind: &KeyKind) -> bool {
+    matches!(kind, KeyKind::Client(_)) && ctx.machine_id.is_none() && ctx.has(Scope::Read)
 }
 
 pub(crate) fn plugin_of_label(label: Option<&str>) -> Option<&str> {
@@ -344,6 +378,38 @@ pub fn worker_route<'a>(method: &http::Method, path: &'a str) -> WorkerRoute<'a>
     }
 }
 
+/// Where a client key may go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientRoute<'a> {
+    Denied,
+    Open,
+    /// Only for a session this very key started.
+    Session(&'a str),
+}
+
+/// The routes of a client key. Everything not named here is denied, routes
+/// added later included.
+#[must_use]
+pub fn client_route<'a>(method: &http::Method, path: &'a str) -> ClientRoute<'a> {
+    let segments: Vec<&str> = path.split('/').skip(1).collect();
+    if path.contains('%') || segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return ClientRoute::Denied;
+    }
+    let ["api", "v1", rest @ ..] = segments.as_slice() else { return ClientRoute::Denied };
+    match (method.as_str(), rest) {
+        ("GET", ["version" | "ws"] | ["lending", "orders"] | ["client", "models"])
+        | (
+            "POST",
+            ["sessions", "spawn"] | ["voice", "transcribe" | "speak"] | ["auth", "logout"],
+        ) => ClientRoute::Open,
+        ("GET", ["sessions", id] | ["sessions", id, "text"])
+        | ("POST", ["sessions", id, "message" | "interrupt" | "archive"]) => {
+            ClientRoute::Session(id)
+        }
+        _ => ClientRoute::Denied,
+    }
+}
+
 /// The plugin whose backend proxy `path` addresses, if it is one.
 #[must_use]
 pub fn plugin_backend_route(path: &str) -> Option<&str> {
@@ -384,7 +450,9 @@ pub async fn session_descends_from(
 ///
 /// Throttles callers that keep presenting bad ones (including to `POST
 /// /auth/login`), and confines a dispatched worker's key to its own session's
-/// daemon routes and a plugin host token to its plugin's backend proxy.
+/// daemon routes, a plugin host token to its plugin's backend proxy, a client
+/// key to [`client_route`] and a machine's key to its side of an isolated
+/// machine's border.
 pub async fn worker_key_gate(
     axum::extract::State(config): axum::extract::State<AuthConfig>,
     request: Request,
@@ -415,6 +483,11 @@ pub async fn worker_key_gate(
     Ok(response)
 }
 
+/// The answer to a client key outside its routes and sessions; the same for a
+/// session of somebody else and one that is not there.
+const CLIENT_REFUSED: &str =
+    "a client key reaches only the sessions it started, on the routes it is made for";
+
 async fn confine(
     config: &AuthConfig,
     caller: &str,
@@ -436,6 +509,29 @@ async fn confine(
         } else {
             Err(StatusCode::FORBIDDEN)
         };
+    }
+    if let KeyKind::Client(grant) = &principal.kind {
+        let allowed = match client_route(request.method(), &path) {
+            ClientRoute::Denied => false,
+            ClientRoute::Open => true,
+            ClientRoute::Session(id) => {
+                client_keys::owns(&config.pool, grant.key_id, id).await.map_err(|e| {
+                    tracing::warn!("client session lookup failed: {e}");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?
+            }
+        };
+        return if allowed {
+            Ok(next.run(request).await)
+        } else {
+            Ok(crate::error::AppError::forbidden(CLIENT_REFUSED).into_response())
+        };
+    }
+    if principal.kind == KeyKind::Machine
+        && let Err(refused) =
+            crate::isolation::admit(&config.pool, &principal.ctx, request.method(), &path).await
+    {
+        return Ok(refused.into_response());
     }
     let Some(bound) = principal.bound else {
         return Ok(next.run(request).await);
@@ -476,9 +572,14 @@ impl AdminTokens {
     }
 }
 
+/// `code` of the 401 for an admin token that left `CCTUI_ADMIN_TOKENS`.
+pub const DROPPED_ADMIN_CODE: &str = "admin_token_dropped";
+
 #[derive(Clone)]
 pub struct AuthConfig {
     admin: Arc<RwLock<Arc<AdminTokens>>>,
+    /// Hashes of admin tokens this database knows from an earlier `CCTUI_ADMIN_TOKENS`.
+    dropped_admins: Arc<RwLock<HashSet<String>>>,
     pub pool: PgPool,
     cache: Arc<Mutex<HashMap<String, CacheEntry>>>,
     /// Bumped by every purge so a lookup that raced it doesn't re-cache the
@@ -504,6 +605,7 @@ impl AuthConfig {
         drop(caches);
         Self {
             admin: Arc::new(RwLock::new(Arc::new(AdminTokens::new(admin_tokens)))),
+            dropped_admins: Arc::default(),
             pool,
             cache: Arc::new(Mutex::new(HashMap::new())),
             epoch: Arc::new(AtomicU64::new(0)),
@@ -559,6 +661,62 @@ impl AuthConfig {
         if !retired.is_empty() {
             self.retire_env_admin(&retired).await;
         }
+        self.tell_dropped_admins().await;
+    }
+
+    /// Say at the start which admin tokens stopped working, as their owner would
+    /// otherwise learn it from a script that fails. Best-effort.
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub async fn tell_dropped_admins(&self) {
+        let known: Vec<(String, Option<i64>)> = match sqlx::query_as(
+            "SELECT key_hash, (extract(epoch FROM now() - last_used_at) / 86400)::bigint \
+             FROM auth_keys WHERE user_id = $1 AND kind = $2 AND key_hash <> ALL($3)",
+        )
+        .bind(Uuid::nil())
+        .bind(crate::key_authority::ENV_ADMIN_KIND)
+        .bind(&self.admin().hashes)
+        .fetch_all(&self.pool)
+        .await
+        {
+            Ok(known) => known,
+            Err(e) => {
+                tracing::warn!("reading the admin tokens of earlier configurations failed: {e}");
+                return;
+            }
+        };
+        let used: Vec<i64> =
+            known.iter().filter_map(|(_, days)| *days).filter(|d| *d < 90).collect();
+        if let Some(last_used_days_ago) = used.iter().min() {
+            tracing::warn!(
+                count = used.len(),
+                last_used_days_ago,
+                "{} admin token(s) used in the last 90 days are not in CCTUI_ADMIN_TOKENS any \
+                 more and are refused. If a script still uses one, add it there again or give \
+                 the script a key of its own",
+                used.len()
+            );
+        }
+        *self.dropped_admins.write().unwrap_or_else(PoisonError::into_inner) =
+            known.into_iter().map(|(hash, _)| hash).collect();
+    }
+
+    /// The answer to a refused `token`: with the reason when it is an admin token
+    /// of an earlier configuration.
+    #[must_use]
+    pub fn refusal(&self, token: &str) -> Response {
+        let dropped = self
+            .dropped_admins
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&sha256_hex(token));
+        if !dropped {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let body = serde_json::json!({
+            "error": "this admin token is not in CCTUI_ADMIN_TOKENS any more",
+            "code": DROPPED_ADMIN_CODE,
+        });
+        (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response()
     }
 
     #[tracing::instrument(target = "otel", skip_all, fields(count = hashes.len()))]
@@ -1070,8 +1228,21 @@ impl AuthConfig {
         if let Ok(pause) = SLOW_GRANTS.try_with(|pause| *pause) {
             tokio::time::sleep(pause).await;
         }
-        let kind = KeyKind::classify(&kind, label.as_deref(), machine_id.is_some(), dispatcher);
-        let mut scopes = credential_ceiling(&kind, self.effective_scopes(key_id, user_id).await?);
+        let held = if kind == CLIENT_KIND {
+            client_key_scopes(crate::store::acls::user_ceiling(&self.pool, user_id).await?)
+        } else {
+            self.effective_scopes(key_id, user_id).await?
+        };
+        let kind =
+            match KeyKind::classify(&kind, label.as_deref(), machine_id.is_some(), dispatcher) {
+                Some(kind) => kind,
+                None => match client_keys::grant(&self.pool, key_id).await? {
+                    // A machine id would make it pass for that machine's key.
+                    Some(grant) if machine_id.is_none() => KeyKind::Client(grant),
+                    _ => return Ok(None),
+                },
+            };
+        let mut scopes = credential_ceiling(&kind, held);
         if let Some(issuer) = issuer_key_id {
             let issuer = crate::store::acls::key_grant(&self.pool, issuer).await?;
             scopes.retain(|scope| issuer.contains(scope));
@@ -1184,6 +1355,17 @@ impl AuthConfig {
     }
 }
 
+/// What a client key may do of its owner's `ceiling`.
+///
+/// It comes with the kind and is never read from `key_acls`, where such a key
+/// has no rows: a server that does not know the kind yet, as in a rollback,
+/// takes it for a person's key without any scope.
+#[must_use]
+pub fn client_key_scopes(mut ceiling: BTreeSet<Scope>) -> BTreeSet<Scope> {
+    ceiling.retain(|s| matches!(s, Scope::Read | Scope::Spawn));
+    ceiling
+}
+
 /// The scopes a credential of `kind` may hold.
 ///
 /// `admin` and `enroll` are for people only: a machine, dispatcher, worker or
@@ -1194,6 +1376,7 @@ pub fn credential_ceiling(kind: &KeyKind, mut scopes: BTreeSet<Scope>) -> BTreeS
     match kind {
         KeyKind::Human => scopes,
         KeyKind::Plugin(_) => worker_key_scopes(&scopes),
+        KeyKind::Client(_) => client_key_scopes(scopes),
         KeyKind::Machine | KeyKind::Dispatcher | KeyKind::Worker => {
             scopes.remove(&Scope::Admin);
             scopes.remove(&Scope::Enroll);
@@ -1228,7 +1411,9 @@ pub async fn granted_scopes(
     .fetch_optional(pool)
     .await?;
     let Some(Granted { kind, label, machine, dispatcher, issuer }) = row else { return Ok(None) };
-    let kind = KeyKind::classify(&kind, label.as_deref(), machine, dispatcher);
+    let Some(kind) = KeyKind::classify(&kind, label.as_deref(), machine, dispatcher) else {
+        return Ok(Some(BTreeSet::new()));
+    };
     let mut scopes = credential_ceiling(&kind, crate::store::acls::key_grant(pool, key_id).await?);
     if let Some(issuer) = issuer {
         let issuer = crate::store::acls::key_grant(pool, issuer).await?;
@@ -1333,7 +1518,7 @@ pub async fn is_human_credential(pool: &PgPool, ctx: &AuthContext) -> Result<boo
     let non_human: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM auth_keys WHERE id = $1 \
            AND (dispatcher_id IS NOT NULL OR machine_id IS NOT NULL \
-                OR kind IN ('dispatcher', 'machine', 'ephemeral', 'plugin')))",
+                OR kind IN ('dispatcher', 'machine', 'ephemeral', 'plugin', 'client')))",
     )
     .bind(ctx.key_id)
     .fetch_one(pool)
@@ -1358,8 +1543,8 @@ pub async fn auth_middleware(request: Request, next: Next) -> Result<Response, S
     let principal = match request.extensions_mut().remove::<Resolved>() {
         Some(Resolved(principal)) => principal,
         None => auth_config.validate_principal(&token).await,
-    }
-    .ok_or(StatusCode::UNAUTHORIZED)?;
+    };
+    let Some(principal) = principal else { return Ok(auth_config.refusal(&token)) };
 
     request.extensions_mut().insert(principal.ctx);
     request.extensions_mut().insert(principal.kind);
@@ -1962,6 +2147,18 @@ mod tests {
             let restarted = AuthConfig::new(tokens.clone(), pool.clone());
             restarted.seed_admin().await;
             assert!(restarted.validate(&old).await.is_none(), "{} configured", tokens.len());
+            let why = async |token: &str| {
+                let answer = restarted.refusal(token);
+                assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+                let body = axum::body::to_bytes(answer.into_body(), 1024).await.unwrap();
+                String::from_utf8_lossy(&body).contains(DROPPED_ADMIN_CODE)
+            };
+            restarted.tell_dropped_admins().await;
+            assert!(why(&old).await, "its owner is told why");
+            assert!(!why("never-a-token").await, "and nobody else learns anything");
+            for token in &tokens {
+                assert!(!why(token).await);
+            }
             for token in &tokens {
                 assert!(restarted.validate(token).await.is_some_and(|c| c.is_admin()));
             }
@@ -2189,6 +2386,7 @@ mod tests {
             .route("/api/v1/sessions/{id}/messages", axum::routing::get(bound))
             .route("/api/v1/sessions", axum::routing::get(bound))
             .route("/api/v1/daemon/sessions/{id}/limits", axum::routing::get(bound))
+            .route("/api/v1/daemon/sessions/{id}/blobs/{hash}", axum::routing::get(bound))
             .route("/api/v1/plugins/{id}/backend/{*path}", axum::routing::get(bound))
             .route("/api/v1/ws", axum::routing::get(bound))
             .route("/metrics", axum::routing::get(bound))
@@ -2463,22 +2661,33 @@ mod tests {
 
     #[test]
     fn a_key_kind_is_classified_from_its_row() {
-        assert_eq!(KeyKind::classify("ephemeral", None, true, false), KeyKind::Worker);
-        assert_eq!(KeyKind::classify("dispatcher", None, false, false), KeyKind::Dispatcher);
-        assert_eq!(KeyKind::classify("user", None, false, true), KeyKind::Dispatcher);
-        assert_eq!(KeyKind::classify("machine", None, false, false), KeyKind::Machine);
-        assert_eq!(KeyKind::classify("user", None, true, false), KeyKind::Machine);
+        let kind_of = |kind, label, machine, dispatcher| {
+            KeyKind::classify(kind, label, machine, dispatcher).expect("a kind")
+        };
+        assert_eq!(kind_of("ephemeral", None, true, false), KeyKind::Worker);
+        assert_eq!(kind_of("dispatcher", None, false, false), KeyKind::Dispatcher);
+        assert_eq!(kind_of("user", None, false, true), KeyKind::Dispatcher);
+        assert_eq!(kind_of("machine", None, false, false), KeyKind::Machine);
+        assert_eq!(kind_of("user", None, true, false), KeyKind::Machine);
         assert_eq!(
-            KeyKind::classify("plugin", Some("plugin:ghreview"), false, false),
+            kind_of("plugin", Some("plugin:ghreview"), false, false),
             KeyKind::Plugin("ghreview".to_owned())
         );
         assert_eq!(
-            KeyKind::classify("plugin", Some("renamed"), false, false),
+            kind_of("plugin", Some("renamed"), false, false),
             KeyKind::Plugin(String::new()),
             "a plugin key whose label names no plugin reaches no backend"
         );
         for human in ["user", "admin", "passkey", "session"] {
-            assert_eq!(KeyKind::classify(human, None, false, false), KeyKind::Human, "{human}");
+            assert_eq!(kind_of(human, None, false, false), KeyKind::Human, "{human}");
+        }
+        for (machine, dispatcher) in [(false, false), (true, false), (false, true)] {
+            let label = Some("plugin:ghreview");
+            assert_eq!(
+                KeyKind::classify("client", label, machine, dispatcher),
+                None,
+                "a client key is nothing without its binding"
+            );
         }
     }
 
@@ -2651,7 +2860,7 @@ mod tests {
         pool.close().await;
         let config = AuthConfig::new(Vec::new(), pool);
         config.seed_principal(&sha256_hex("worker-key"), worker_principal("s-own"));
-        config.seed_cache(&sha256_hex("user-key"), full_ctx());
+        config.seed_principal(&sha256_hex("user-key"), human(full_ctx()));
         let app = gated_app(config);
         let worker = ("Authorization", "Bearer worker-key");
 
@@ -2746,6 +2955,10 @@ mod tests {
         assert_eq!(gated_status(&app, "GET", &limits(&own), worker).await, 200);
         assert_eq!(gated_status(&app, "GET", &limits(&grandchild), worker).await, 200);
         assert_eq!(gated_status(&app, "GET", &limits(&format!("other-{uid}")), worker).await, 403);
+        // Workers share machines, so the machine alone must not open a file.
+        let file = |id: &str| format!("/api/v1/daemon/sessions/{id}/blobs/{}", "a".repeat(64));
+        assert_eq!(gated_status(&app, "GET", &file(&own), worker).await, 200);
+        assert_eq!(gated_status(&app, "GET", &file(&format!("other-{uid}")), worker).await, 403);
         assert_eq!(gated_status(&app, "POST", "/api/v1/sessions/dispatch", worker).await, 403);
         assert_eq!(gated_status(&app, "POST", "/api/v1/sessions/spawn", worker).await, 403);
     }

@@ -108,6 +108,7 @@ fn question(session: &str) -> ServerEvent {
         question: "Which colour?".into(),
         questions: None,
         preamble: None,
+        prompt_id: None,
     }
 }
 
@@ -144,6 +145,7 @@ async fn every_kind_is_listed_for_its_owner_only() {
             question: "Which colour?".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         },
     )
     .await;
@@ -153,6 +155,7 @@ async fn every_kind_is_listed_for_its_owner_only() {
             session_id: mine.clone(),
             plan: "# Move the store".into(),
             preamble: None,
+            prompt_id: None,
         },
     )
     .await;
@@ -226,6 +229,7 @@ async fn a_question_outlives_the_archive_of_its_session() {
             detail: None,
             kind: UserActionKind::Action,
             blocking: false,
+            ..Default::default()
         };
         questions::add(&state, &s, &ask).await.unwrap();
     }
@@ -246,7 +250,14 @@ async fn a_question_outlives_the_archive_of_its_session() {
 
     let done = questions::UiTick { status: UserActionStatus::Done, note: None };
     let id: Uuid = left[0].ref_id.parse().unwrap();
-    let ticked = questions::ui_tick(State(state.clone()), Path((s.clone(), id)), Json(done)).await;
+    let ticked = questions::ui_tick(
+        State(state.clone()),
+        Extension(ctx(me)),
+        Some(axum::Extension(cctui_server_kernel::auth::KeyKind::Human)),
+        Path((s.clone(), id)),
+        Json(done),
+    )
+    .await;
     assert!(ticked.unwrap().0.applied);
     assert_eq!(waiting(&state, me).await.len(), 1, "answered from the list");
 
@@ -295,7 +306,8 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
         let s = session(&pool, me).await;
         for (title, blocking) in [("a", true), ("b", true), ("c", true), ("d", false)] {
             let kind = UserActionKind::Action;
-            let ask = AddUserActionRequest { title: title.into(), detail: None, kind, blocking };
+            let ask =
+                AddUserActionRequest { title: title.into(), kind, blocking, ..Default::default() };
             questions::add(&state, &s, &ask).await.unwrap();
         }
         if archived {
@@ -310,7 +322,15 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
             let id: Uuid = item.ref_id.parse().unwrap();
             let tick = questions::UiTick { status, note: None };
             let path = Path((s.clone(), id));
-            let _ = questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
+            let _ = questions::ui_tick(
+                State(state.clone()),
+                Extension(ctx(me)),
+                Some(axum::Extension(cctui_server_kernel::auth::KeyKind::Human)),
+                path,
+                Json(tick),
+            )
+            .await
+            .unwrap();
         }
         if archived {
             // The two answered ones are still listed.
@@ -325,7 +345,15 @@ async fn settling_a_question_of_an_archived_session_starts_nothing() {
                 let id: Uuid = item.ref_id.parse().unwrap();
                 let tick = questions::UiTick { status: UserActionStatus::Dropped, note: None };
                 let path = Path((s.clone(), id));
-                let _ = questions::ui_tick(State(state.clone()), path, Json(tick)).await.unwrap();
+                let _ = questions::ui_tick(
+                    State(state.clone()),
+                    Extension(ctx(me)),
+                    Some(axum::Extension(cctui_server_kernel::auth::KeyKind::Human)),
+                    path,
+                    Json(tick),
+                )
+                .await
+                .unwrap();
             }
             assert_eq!(clear(true).await, (1, 0), "the late answer to c has a notice of its own");
         }
@@ -483,6 +511,60 @@ async fn a_prompt_comes_back_with_a_daemon_that_was_away() {
 }
 
 #[tokio::test]
+async fn a_machine_that_is_back_without_the_session_takes_its_hooks_cards_along() {
+    let _alone = SWEEPS.lock().await;
+    let Some(pool) = test_pool("a_machine_that_is_back_without_the_session").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let s = session(&pool, me).await;
+    set(
+        &pool,
+        &s,
+        "adapter_id = 'claude-code', status = 'ended', end_reason = 'machine_offline', \
+                    ended_at = now() - interval '1 hour'",
+    )
+    .await;
+    raise(&state, permission(&s, "s-4711")).await;
+    let seen = |ago: &'static str| {
+        let sql = "UPDATE machines SET last_seen_at = now() - $2::text::interval \
+                   WHERE id = (SELECT machine_uuid FROM sessions WHERE id = $1)";
+        sqlx::query(sql).bind(&s).bind(ago).execute(&pool)
+    };
+    seen("1 hour").await.unwrap();
+    sweep(&state).await;
+    assert_eq!(held(&state, &s).await, ["s-4711"], "the machine is still away");
+    seen("50 minutes").await.unwrap();
+    sweep(&state).await;
+    assert!(held(&state, &s).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_card_whose_hook_ended_unseen_is_closed_when_the_daemon_names_the_open_ones() {
+    use cctui_proto::adapter::AdapterEvent;
+    use cctui_server_sessions::routes::daemon::bumps::Bumps;
+    use cctui_server_sessions::routes::daemon::events;
+    use cctui_server_sessions::routes::daemon::ingest::Stored;
+    let Some(pool) = test_pool("a_card_whose_hook_ended_unseen_is_closed").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let me = user(&pool).await;
+    let (s, other) = (session(&pool, me).await, session(&pool, me).await);
+    for id in ["s-1", "s-2", "ab#perm1"] {
+        raise(&state, permission(&s, id)).await;
+    }
+    raise(&state, permission(&other, "o-1")).await;
+    let event =
+        AdapterEvent::HookAsks { local_id: s.clone(), request_ids: vec!["s-2".into(), "x".into()] };
+    let bumps = Bumps::default();
+    let machine = Uuid::new_v4();
+    events::handle_event(&state, &bumps, machine, me, "claude-code", event, Stored::Pending)
+        .await
+        .unwrap();
+    assert_eq!(held(&state, &s).await, ["ab#perm1", "s-2"]);
+    assert_eq!(held(&state, &other).await, ["o-1"]);
+    assert_eq!(waiting(&state, me).await.len(), 3);
+}
+
+#[tokio::test]
 async fn a_question_the_agent_went_past_is_closed() {
     let _alone = SWEEPS.lock().await;
     let Some(pool) = test_pool("a_question_the_agent_went_past_is_closed").await else { return };
@@ -584,12 +666,12 @@ async fn a_hook_permission_closes_once_the_hook_has_given_up() {
         raise(&state, permission(&claude, hook)).await;
     }
     raise(&state, permission(&codex, "call-1")).await;
-    age(&pool, &claude, "4 minutes").await;
-    age(&pool, &codex, "9 hours").await;
+    age(&pool, &claude, "23 hours").await;
+    age(&pool, &codex, "30 hours").await;
     sweep(&state).await;
     assert_eq!(held(&state, &claude).await, hooks, "both hooks still wait for an answer");
 
-    age(&pool, &claude, "7 minutes").await;
+    age(&pool, &claude, "26 hours").await;
     sweep(&state).await;
     assert!(held(&state, &claude).await.is_empty());
     assert_eq!(held(&state, &codex).await, ["call-1"]);
@@ -779,4 +861,53 @@ async fn a_prompt_answered_elsewhere_takes_its_notice_along() {
     raise(&state, permission(&s, "r1")).await;
     settle(&state, answered(&s, "r1")).await;
     assert_eq!(notice(&pool, &s).await.1, "resolved");
+}
+
+/// Started on another person's machine: its owner is asked, and the admin who started it; not
+/// another admin, not a starter who is no admin, and the starter hears of no other session there.
+#[tokio::test]
+async fn an_admin_is_asked_about_a_session_they_started_on_another_machine() {
+    let Some(pool) = test_pool("waiting-launched-elsewhere").await else { return };
+    let state = AppState::for_test(pool.clone());
+    let (owner, starter, other) = (user(&pool).await, user(&pool).await, user(&pool).await);
+    let (launched, foreign) = (session(&pool, owner).await, session(&pool, owner).await);
+    sqlx::query("UPDATE sessions SET spawned_by = $2 WHERE id = $1")
+        .bind(&launched)
+        .bind(starter)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for id in [&launched, &foreign] {
+        raise(&state, permission(id, &format!("{id}-1"))).await;
+        sqlx::query("INSERT INTO session_user_actions (session_id, title) VALUES ($1, 'Pick one')")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let seen = async |user: Uuid, admin: bool| {
+        let mut ctx = ctx(user);
+        if admin {
+            ctx.scopes.insert(Scope::Admin);
+        }
+        let Json(list) = cctui_server_sessions::waiting::list(State(state.clone()), Extension(ctx))
+            .await
+            .unwrap();
+        let mut ids: Vec<_> = list.items.into_iter().filter_map(|i| i.session_id).collect();
+        ids.sort();
+        ids
+    };
+    let twice = |id: &String| vec![id.clone(), id.clone()];
+    assert_eq!(seen(starter, true).await, twice(&launched));
+    assert!(seen(starter, false).await.is_empty());
+    assert!(seen(other, true).await.is_empty());
+    let mut both = [twice(&launched), twice(&foreign)].concat();
+    both.sort();
+    assert_eq!(seen(owner, false).await, both);
+
+    let mut admin = ctx(starter);
+    admin.scopes.insert(Scope::Admin);
+    let may_answer = cctui_server_sessions::ws::ws_drives_session::<AppState>;
+    assert!(may_answer(&state, &admin, &launched).await, "who is asked can answer");
+    assert!(!may_answer(&state, &ctx(starter), &launched).await);
 }

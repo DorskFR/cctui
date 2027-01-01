@@ -1,5 +1,6 @@
 import { routeToSpeaker } from './devices';
-import { ENVELOPE_HOP_S, envelope } from './envelope';
+import type { Spot } from './echoGuard';
+import { type Envelope, envelope, levelAround } from './envelope';
 
 /** Plays synthesized sentences in arrival order. Each `speak_start` opens a
  *  line that collects binary chunks until its `speak_end`, then joins the
@@ -11,8 +12,11 @@ export interface AudioLike {
 	currentTime?: number;
 	onended: ((ev: Event) => void) | null;
 	onerror: ((ev: Event | string) => void) | null;
+	onpause?: ((ev: Event) => void) | null;
+	readonly ended?: boolean;
 	play(): Promise<void>;
 	pause(): void;
+	preload?: string;
 	load?(): void;
 	removeAttribute?(name: string): void;
 }
@@ -22,6 +26,7 @@ export interface AudioLike {
 export function releaseAudio(a: AudioLike) {
 	a.onended = null;
 	a.onerror = null;
+	a.onpause = null;
 	a.pause();
 	if (a.removeAttribute) {
 		a.removeAttribute('src');
@@ -40,11 +45,24 @@ export interface PlayerOptions {
 	createAudio?: () => AudioLike;
 	createUrl?: (blob: Blob) => string;
 	revokeUrl?: (url: string) => void;
-	envelope?: (blob: Blob) => Promise<number[] | null>;
+	envelope?: (blob: Blob) => Promise<Envelope | null>;
 }
 
-/** How coarsely a browser may report the play position. */
-const POSITION_SLACK_S = 0.25;
+/** A position that stays the same for longer says little about what sounds. */
+const POSITION_STUCK_MS = 150;
+
+/** A line paused by the system for a moment, as while a timer rings, goes on by
+ *  itself. After a pause button, or begun during a phone call, it never does: then
+ *  it is tried again this often. Sooner, it would talk over the timer. */
+export const RESUME_MS = 10_000;
+
+/** The next line, loaded while the one before still plays: on a busy computer loading
+ *  it only then leaves a hole between two sentences. */
+interface Ready {
+	blob: Blob;
+	audio: AudioLike;
+	url: string;
+}
 
 interface Pending {
 	lineId: string;
@@ -56,12 +74,15 @@ export class SpeechPlayer {
 	private queue: Blob[] = [];
 	private readonly ids = new WeakMap<Blob, string>();
 	private readonly lineListeners = new Set<(lineId: string) => void>();
-	private readonly envelopes = new WeakMap<Blob, number[] | null>();
+	private readonly envelopes = new WeakMap<Blob, Envelope | null>();
+	private position = { at: -1, since: 0 };
 	private currentLine: Blob | null = null;
 	private current: AudioLike | null = null;
 	private currentUrl: string | null = null;
+	private ready: Ready | null = null;
 	private unlocked = false;
 	private held = false;
+	private again: ReturnType<typeof setTimeout> | undefined;
 	private readonly idleListeners = new Set<(idle: boolean) => void>();
 	private readonly opts: PlayerOptions;
 
@@ -77,11 +98,21 @@ export class SpeechPlayer {
 	 *  read counts as loud throughout. */
 	get level(): number {
 		if (!this.current || !this.currentLine) return 0;
-		const levels = this.envelopes.get(this.currentLine);
+		const sound = this.envelopes.get(this.currentLine);
 		const at = this.current.currentTime;
-		if (!levels || at === undefined) return 1;
-		const from = Math.max(0, Math.floor((at - POSITION_SLACK_S) / ENVELOPE_HOP_S));
-		return Math.max(0, ...levels.slice(from, Math.ceil((at + ENVELOPE_HOP_S) / ENVELOPE_HOP_S) + 1));
+		return sound && at !== undefined ? levelAround(sound, at) : 1;
+	}
+
+	/** Where in the sounding line the player is; null if nothing plays, or the
+	 *  browser cannot tell what sounds at this moment. */
+	get spot(): Spot | null {
+		const sound = this.currentLine && this.envelopes.get(this.currentLine);
+		const at = this.current?.currentTime;
+		if (!sound || at === undefined) return null;
+		const now = Date.now();
+		if (at !== this.position.at) this.position = { at, since: now };
+		if (now - this.position.since > POSITION_STUCK_MS) return null;
+		return { sound, at, rate: this.current?.playbackRate ?? 1 };
 	}
 
 	onIdleChange(fn: (idle: boolean) => void): () => void {
@@ -127,6 +158,7 @@ export class SpeechPlayer {
 		this.ids.set(blob, lineId);
 		this.queue.push(blob);
 		if (!this.current && !this.held) this.next();
+		else this.prepare();
 	}
 
 	/** Held lines queue up without starting; what already plays goes on. */
@@ -144,6 +176,7 @@ export class SpeechPlayer {
 		this.currentLine = null;
 		if (cur) releaseAudio(cur);
 		this.releaseUrl();
+		this.dropReady();
 		this.idle(true);
 	}
 
@@ -152,6 +185,10 @@ export class SpeechPlayer {
 		const dropped = (blob: Blob | null) => !!blob && ids.has(this.ids.get(blob) ?? '');
 		if (this.open && ids.has(this.open.lineId)) this.open = null;
 		this.queue = this.queue.filter((blob) => !dropped(blob));
+		if (this.ready && !this.queue.includes(this.ready.blob)) {
+			this.dropReady();
+			this.prepare();
+		}
 		if (!this.current || !dropped(this.currentLine)) return;
 		releaseAudio(this.current);
 		this.next();
@@ -167,19 +204,55 @@ export class SpeechPlayer {
 			return;
 		}
 		this.idle(false);
-		const a = this.opts.createAudio?.() ?? new Audio();
+		this.releaseUrl();
+		const { audio: a, url } = this.ready?.blob === blob ? this.ready : this.load(blob);
+		this.ready = null;
 		routeToSpeaker(a, this.opts.speaker?.());
 		this.current = a;
+		this.currentUrl = url;
 		this.currentLine = blob;
 		const id = this.ids.get(blob);
 		if (id) for (const fn of this.lineListeners) fn(id);
-		this.releaseUrl();
-		this.currentUrl = this.opts.createUrl?.(blob) ?? URL.createObjectURL(blob);
-		a.src = this.currentUrl;
 		a.playbackRate = this.opts.speed?.() ?? 1;
 		a.onended = () => this.finished(a);
 		a.onerror = () => this.finished(a);
-		void a.play().catch(() => this.finished(a));
+		a.onpause = () => this.goOn(a);
+		void a.play().catch((e) => this.refused(a, e));
+		this.prepare();
+	}
+
+	private refused(a: AudioLike, e: unknown) {
+		if ((e as Error | null)?.name === 'AbortError') this.goOn(a);
+		else this.finished(a);
+	}
+
+	/** Not for a pause of ours, nor the one that comes with the end. */
+	private goOn(a: AudioLike) {
+		if (this.current !== a || a.ended) return;
+		clearTimeout(this.again);
+		this.again = setTimeout(() => {
+			if (this.current === a) void a.play().catch((e) => this.refused(a, e));
+		}, RESUME_MS);
+	}
+
+	private load(blob: Blob): Ready {
+		const audio = this.opts.createAudio?.() ?? new Audio();
+		const url = this.opts.createUrl?.(blob) ?? URL.createObjectURL(blob);
+		audio.preload = 'auto';
+		audio.src = url;
+		return { blob, audio, url };
+	}
+
+	private prepare() {
+		const blob = this.queue[0];
+		if (this.current && blob && !this.ready) this.ready = this.load(blob);
+	}
+
+	private dropReady() {
+		if (!this.ready) return;
+		releaseAudio(this.ready.audio);
+		(this.opts.revokeUrl ?? URL.revokeObjectURL)(this.ready.url);
+		this.ready = null;
 	}
 
 	/** `onerror` and a rejected `play()` can both report the same element;

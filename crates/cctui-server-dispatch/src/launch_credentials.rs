@@ -81,8 +81,8 @@ pub async fn spawn_capability_for(
 
 /// The default grant for a session launched without one. It carries no mode
 /// ceiling: spawn-child then caps children at the session's live
-/// `permission_mode`. A policy-bound owner's session may spawn no children; a
-/// failed policy lookup withholds the tool.
+/// `permission_mode`. A policy-bound owner's session and one a client key
+/// started may spawn no children; a failed lookup of either withholds the tool.
 ///
 /// Persisted only if still absent: a grant another replica recorded in the
 /// meantime wins over this default. A persist failure still serves the default.
@@ -91,6 +91,15 @@ async fn grant_default(
     state: &impl LaunchCredentialsContext,
     session_id: &str,
 ) -> Option<cctui_proto::api::SpawnCapability> {
+    let pool = state.launch_state().pool();
+    match cctui_server_kernel::store::client_keys::starter(pool, session_id).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return Some(cctui_proto::api::SpawnCapability::none()),
+        Err(e) => {
+            tracing::error!(%session_id, error = %e, "client key lookup failed: no CctuiAgent");
+            return None;
+        }
+    }
     let mut cap = state.default_spawn_capability().await;
     match dispatch_policies::session_is_policy_bound(state.launch_state().pool(), session_id).await
     {

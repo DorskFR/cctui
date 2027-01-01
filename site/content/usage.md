@@ -28,7 +28,7 @@ For subscriptions, cctui asks the provider. The reading counts everything done w
 
 A reading is kept for three minutes. When a read fails, cctui waits 3 to 30 minutes before it asks again, or up to an hour if the provider asks for that. The bars can be behind for that time.
 
-A compatible endpoint has no windows unless you pick a **Usage probe** in its provider settings and the endpoint supports it. An account without a reading shows "No usage data".
+A compatible endpoint has no windows unless you choose a source under **Read the limits from** in its provider settings and the endpoint supports it. An account without a reading shows "No usage data".
 
 ## Cost in dollars
 
@@ -49,7 +49,7 @@ Open **Usage** in the navigation. From top to bottom it shows:
 - Tokens for the last hour, today, 24 hours, 7 days and 30 days.
 - **Unused quota, last 7 days**: what was left in each window when it reset.
 - **Usage analytics** for 24 hours, 7 days or 30 days: tokens and cost over time, output per model, activity by hour.
-- **Lost to cache busts**: tokens sent again at the higher price because the prompt cache had expired.
+- **Read again at full price**: tokens sent again at the higher price because the prompt cache had expired.
 
 ![The Usage page with counts, token windows and analytics](shot:usage-page)
 
@@ -62,19 +62,19 @@ A soft limit is a limit set in cctui, below the provider's. Open **Accounts**, o
 | Setting                              | Effect                                                                                                                   |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
 | Cap on the bar                       | The highest share of the window cctui uses                                                                               |
-| **Cap ($)**                          | The highest spend in a dollar window                                                                                     |
-| **Pace (x)**                         | Refuses requests when the window is used faster than evenly. 1.5 means 50% faster. It starts after a tenth of the window |
-| **Bypass (min)**                     | Ignores the cap in the last minutes before the reset                                                                     |
-| **Requests / min**, **Tokens / min** | Shared by all sessions on this account                                                                                   |
+| **Stop at ($)**                          | The highest spend in a dollar window                                                                                     |
+| **At most … times an even pace**                         | Refuses requests when the window is used faster than evenly. 1.5 means 50% faster. It starts after a tenth of the window |
+| **No stop in the last … minutes**                     | Ignores the cap in the last minutes before the reset                                                                     |
+| **Requests per minute**, **Tokens per minute** | Shared by all sessions on this account                                                                                   |
 
 Empty means no limit. A limit on one model's window stops only that model.
 
-When a cap is reached, cctui refuses the next model request with error 429 and the conversation shows **Soft limit reached on** with the account name. You can wait for the reset, raise the cap, or switch the conversation to another account of the same provider. The conversation keeps its history. An account pool can do the switch for you, see [Accounts](/accounts/).
+When a cap is reached, cctui refuses the next model request with error 429 and the conversation shows **Limit reached on** with the account name. You can wait for the reset, raise the cap, or switch the conversation to another account of the same provider. The conversation keeps its history. An account pool can do the switch for you, see [Accounts](/accounts/).
 
 > [!NOTE]
 > Soft limits need a usage reading. If cctui has none for a window, it lets requests through. Use the provider's own limits where a hard stop matters.
 
-An admin can set a default dollar budget for a session together with the agents it starts: **Settings › Instance › Limits › CctuiAgent limits**, field **Tree budget (USD)**. It counts only models that have a price. The models of a subscription have none at first, so their sessions do not reach this budget.
+An admin can set a default dollar budget for a session together with the agents it starts: **Settings › Instance › Limits › Sessions that start others**, field **Budget for all of them (USD)**. It counts only models that have a price. The models of a subscription have none at first, so their sessions do not reach this budget.
 
 ## Send new sessions to another account
 
@@ -90,6 +90,6 @@ The account shows the redirect as a badge. Remove the badge to end it. Running s
 
 Providers keep the context of a conversation in a cache for a limited time. The next message after that costs more, because the whole context is written again.
 
-Open the menu of a conversation and choose **Keep cache warm…**. Turn on **Send keep-alive ticks**, then pick an interval and when to stop. The default is six ticks without a message from you.
+Open the menu of a conversation and choose **Keep the session ready…**. Turn on **Keep the session ready**, then pick an interval and when to stop. The default is six messages without a reply from you.
 
 Each tick is a turn and uses tokens. Ticks pause while the session needs input or is blocked, and when a usage window of its account is over 90%.

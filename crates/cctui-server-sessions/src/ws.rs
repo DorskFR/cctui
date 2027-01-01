@@ -3,6 +3,7 @@ use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
+use cctui_server_kernel::store::client_purge;
 use std::sync::Arc;
 
 use cctui_proto::features::Feature;
@@ -14,6 +15,7 @@ use tracing::Instrument;
 
 use crate::auth::{AuthContext, CredentialCheck, Keepalive, SocketCredential};
 use crate::authz::{Shareable, shareable_owner};
+use crate::client_scope;
 use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::routes::hidden_owners::{self, HiddenSet, SessionPlacement};
@@ -48,7 +50,7 @@ pub async fn ws_owns_session<S: SessionsContext>(
 
 /// The socket counterpart of a `Resource(Session, Write)` route: answering or
 /// messaging a session drives its agent, which `read` alone must not allow.
-async fn ws_drives_session<S: SessionsContext>(
+pub async fn ws_drives_session<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
     session_id: &str,
@@ -59,8 +61,8 @@ async fn ws_drives_session<S: SessionsContext>(
 // --- TUI WebSocket ---
 
 /// A JSON-encoded [`ServerEvent`] queued on one socket's outbound channel.
-type Frame = Arc<str>;
-type FrameTx = mpsc::Sender<Frame>;
+pub(crate) type Frame = Arc<str>;
+pub(crate) type FrameTx = mpsc::Sender<Frame>;
 
 /// Encode and queue a socket-local event. `false` once the socket is gone.
 async fn send_event(tx: &FrameTx, event: &ServerEvent) -> bool {
@@ -91,13 +93,15 @@ pub async fn tui_ws<S: SessionsContext>(
     let token = crate::auth::bearer_or_cookie(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let principal =
         state.auth_config().validate_principal(&token).await.ok_or(StatusCode::UNAUTHORIZED)?;
-    if !crate::auth::human_reader(&principal.ctx, &principal.kind) {
+    let crate::auth::Principal { ctx: auth_ctx, kind, .. } = principal;
+    let client = client_scope::key_of(&kind);
+    if !crate::auth::human_reader(&auth_ctx, &kind) && !crate::auth::client_reader(&auth_ctx, &kind)
+    {
         return Err(StatusCode::FORBIDDEN);
     }
-    let auth_ctx = principal.ctx;
     let credential = SocketCredential::new(state.auth_config().clone(), token, &auth_ctx);
 
-    Ok(ws.on_upgrade(move |socket| handle_tui_ws(socket, state, auth_ctx, credential)))
+    Ok(ws.on_upgrade(move |socket| handle_tui_ws(socket, state, auth_ctx, client, credential)))
 }
 
 pub use cctui_server_kernel::config::origin_permitted;
@@ -105,6 +109,9 @@ pub use cctui_server_kernel::config::origin_permitted;
 /// Mirrors the daemon socket's cadence (`routes/daemon.rs`) and stays well
 /// under the gateway's idle timeout.
 const TUI_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A program's key expires while its socket is open, so it is checked more often.
+pub(crate) const CLIENT_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Besides forwarding events, the outbound pump sends a periodic `Ping`: a
 /// browser that slept leaves a half-open socket that never errors on read, so
@@ -181,14 +188,14 @@ async fn handle_message<S: SessionsContext>(
     session_id: String,
     content: String,
     client_msg_id: Option<String>,
-    ask_picks: Option<Vec<Vec<usize>>>,
+    picked: Option<Picked>,
     turn_id: Option<uuid::Uuid>,
-) {
+) -> bool {
     match crate::followup_op::in_progress(state.pool(), &session_id).await {
         Ok(true) => {
             let reason = crate::followup_op::BUSY.to_owned();
             ack_message(event_tx, session_id, client_msg_id, Some(reason), None).await;
-            return;
+            return false;
         }
         Ok(false) => {}
         Err(e) => tracing::warn!(%e, %session_id, "follow-up check failed"),
@@ -200,7 +207,11 @@ async fn handle_message<S: SessionsContext>(
     // if the dispatch succeeded and released if it did not, because a message
     // the daemon refused has to be dispatchable by the retry.
     let mut claimed = None;
-    let command_id = uuid::Uuid::new_v4();
+    // Every attempt at a turn is one command: a server that was too slow to answer may have
+    // handed the first to the daemon all the same.
+    let command_id = turn_id.map_or_else(uuid::Uuid::new_v4, |turn_id| {
+        crate::turn_dedupe::repeatable_id(&session_id, &turn_id.to_string())
+    });
     if let Some(turn_id) = turn_id {
         let pool = state.pool();
         match crate::turn_dedupe::claim_for(pool, &session_id, turn_id, command_id).await {
@@ -208,26 +219,30 @@ async fn handle_message<S: SessionsContext>(
             Ok(crate::turn_dedupe::Claim::AlreadyDispatched { command_id }) => {
                 tracing::debug!(%session_id, %turn_id, "resend of an already dispatched turn");
                 ack_message(event_tx, session_id, client_msg_id, None, Some(command_id)).await;
-                return;
+                return true;
             }
             Ok(crate::turn_dedupe::Claim::InFlight) => {
                 tracing::debug!(%session_id, %turn_id, "turn is already being dispatched");
                 let reason = "that message is still being delivered".to_owned();
                 ack_message(event_tx, session_id, client_msg_id, Some(reason), None).await;
-                return;
+                return true;
             }
             // Dedupe is a guard against a second copy; losing it must not cost
             // the user the message itself.
             Err(e) => tracing::warn!(%e, %session_id, "claiming the turn failed"),
         }
     }
-    let (content, taken) = if ask_picks.is_none() {
+    let (content, taken) = if picked.as_ref().is_none_or(|p| p.options.is_none()) {
         crate::cold_hold::fold(state, &session_id, content).await
     } else {
         (content, crate::cold_hold::Taken::default())
     };
+    if taken.brings_others() {
+        // The command is the person's own: their words stay theirs when it arrives.
+        crate::lending::others_speak(state.bus(), &session_id, None);
+    }
     let dispatch =
-        dispatch_reply_as(state, &session_id, content, ask_picks, turn_id, command_id).await;
+        dispatch_reply_as(state, &session_id, content, picked, turn_id, command_id).await;
     crate::cold_hold::folded(state, taken, dispatch.is_ok()).await;
     let err_reason = dispatch.as_ref().err().map(|err| {
         use crate::bus::BusError;
@@ -248,7 +263,9 @@ async fn handle_message<S: SessionsContext>(
             let _ = crate::turn_dedupe::release(state.pool(), &session_id, turn_id, token).await;
         }
     }
+    let sent = err_reason.is_none();
     ack_message(event_tx, session_id, client_msg_id, err_reason, Some(command_id)).await;
+    sent
 }
 
 /// A dictated reply goes out behind the marker telling the agent so; a spoken
@@ -269,6 +286,9 @@ fn reply_content(content: String, dictated: bool) -> String {
 ///
 /// A command that wakes the session first withdraws a stop still owed to it. It
 /// is owed again when the command reached no daemon: the session is as it was.
+///
+/// A reply that went out is kept until its result: see [`crate::unanswered`]. One that
+/// did not is its caller's to send again.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn send_tracked<S: SessionsContext>(
     state: &S,
@@ -281,7 +301,15 @@ pub async fn send_tracked<S: SessionsContext>(
         && crate::owed_stops::withdraw(state.pool(), session_id).await;
     let session = Some(session_id.to_owned());
     crate::commands::track_command(state.pending_commands(), command_id, session, None);
+    let reply = matches!(command, Reply { .. }).then(|| crate::commands::SentReply {
+        session_id: session_id.to_owned(),
+        command: command.clone(),
+        sent: std::time::Instant::now(),
+    });
     let sent = crate::bus::dispatch(state, session_id, command).await;
+    if let Some(reply) = reply.filter(|_| sent.is_ok()) {
+        crate::commands::keep_reply(state.pending_commands(), command_id, reply);
+    }
     if owed && matches!(sent, Err(crate::bus::BusError::NoDaemon(_))) {
         crate::owed_stops::note(state.pool(), &[session_id.to_owned()]).await;
     }
@@ -317,6 +345,14 @@ pub fn dispatched(command_id: uuid::Uuid) -> (StatusCode, Json<cctui_proto::api:
     (StatusCode::ACCEPTED, Json(sent))
 }
 
+/// The answer a person gave in a prompt's card.
+pub struct Picked {
+    /// `None`: they typed it.
+    pub options: Option<Vec<Vec<usize>>>,
+    /// `None` from a client that doesn't say, or of a prompt without one.
+    pub prompt_id: Option<String>,
+}
+
 /// Queue `content` toward the session's daemon as a typed reply.
 ///
 /// `command_id` is given: the daemon gives a reply it has had
@@ -326,10 +362,11 @@ pub async fn dispatch_reply_as<S: SessionsContext>(
     state: &S,
     session_id: &str,
     content: String,
-    ask_picks: Option<Vec<Vec<usize>>>,
+    picked: Option<Picked>,
     turn_id: Option<uuid::Uuid>,
     command_id: uuid::Uuid,
 ) -> Result<(), crate::bus::BusError> {
+    let (ask_picks, prompt_id) = picked.map(|p| (p.options, p.prompt_id)).unwrap_or_default();
     let started = std::time::Instant::now();
     let spoken = cctui_proto::injected::is_spoken_prompt(&content);
     // Re-minted gateway env lets a reply-driven cold-resume of a hibernated
@@ -345,6 +382,7 @@ pub async fn dispatch_reply_as<S: SessionsContext>(
             recover_auth: false,
             text: content,
             ask_picks,
+            prompt_id,
             env,
             command_id: Some(command_id),
             turn_id,
@@ -471,10 +509,15 @@ async fn pending_prompts(
             question: a.question,
             questions: a.questions,
             preamble: a.preamble,
+            prompt_id: a.prompt_id,
         });
-    let plans = plans.into_iter().filter(|p| wanted(&p.session_id)).map(|p| {
-        ServerEvent::PlanRequest { session_id: p.session_id, plan: p.plan, preamble: p.preamble }
-    });
+    let plans =
+        plans.into_iter().filter(|p| wanted(&p.session_id)).map(|p| ServerEvent::PlanRequest {
+            session_id: p.session_id,
+            plan: p.plan,
+            preamble: p.preamble,
+            prompt_id: p.prompt_id,
+        });
     perms.chain(asks).chain(plans).collect()
 }
 
@@ -517,11 +560,13 @@ pub async fn sync_then_relay(
     }
 }
 
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+#[allow(clippy::cognitive_complexity, clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_tui_socket<S: SessionsContext>(
     mut stream: impl futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
     state: S,
     ctx: AuthContext,
+    client: Option<(uuid::Uuid, SocketCredential)>,
+    watches: crate::client_text::Watches,
     event_tx: FrameTx,
     replays: ReplayTx,
     text_watches: TextWatches,
@@ -535,6 +580,9 @@ async fn run_tui_socket<S: SessionsContext>(
     // per-socket so a disconnect decrements the shared watcher refcount and the
     // daemon stops streaming to a browser that vanished without unwatching.
     let mut pty_watches: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // A program holds a session open, nobody looks at it. Only `Present` changes
+    // this, and a client key may not send it.
+    let mut away = client.is_some();
 
     while let Some(msg) = stream.next().await {
         let text = match msg {
@@ -547,11 +595,27 @@ async fn run_tui_socket<S: SessionsContext>(
             Ok(c) => c,
             Err(err) => {
                 tracing::warn!(%err, "failed to parse TuiCommand");
+                if client.is_some() {
+                    let error = client_scope::UNKNOWN_COMMAND.to_owned();
+                    send_event(&event_tx, &client_scope::refused(None, error)).await;
+                }
                 continue;
             }
         };
         let span = frame_span(&frame, cctui_telemetry::enabled());
         let cmd = frame.command;
+
+        if let Some((key, credential)) = &client {
+            // A program's key is checked on every command, not only at the next tick.
+            if credential.standing().await == crate::auth::Standing::Lapsed {
+                break;
+            }
+            if let Some(error) = client_scope::refusal(&state, *key, &cmd).await {
+                tracing::debug!(%key, %error, "tui_ws: command of a client key refused");
+                send_event(&event_tx, &client_scope::refused(Some(&cmd), error)).await;
+                continue;
+            }
+        }
 
         if let Some(feature) = command_feature(&cmd)
             && !state.config().features.contains(feature)
@@ -570,15 +634,22 @@ async fn run_tui_socket<S: SessionsContext>(
                     continue;
                 }
                 let fresh = held(&viewing).insert(session_id.clone());
-                if fresh && state.bus().view_watch_inc(&session_id) {
-                    crate::session_viewers::opened(&state, &session_id).await;
+                if fresh {
+                    let first = state.bus().view_watch_inc(&session_id);
+                    if away {
+                        state.bus().view_away(&session_id, true);
+                    }
+                    if first || !away {
+                        crate::session_viewers::changed(&state, std::slice::from_ref(&session_id))
+                            .await;
+                    }
                 }
                 handle_subscribe(session_id, &state, &replays, &event_tx, &mut sub_handles).await;
             }
             TuiCommand::Unsubscribe { session_id } => {
                 let was_viewing = held(&viewing).remove(&session_id);
                 if was_viewing {
-                    stop_viewing(&state, &session_id).await;
+                    stop_viewing(&state, &session_id, away).await;
                 }
                 // Tear down this session's relay task so it stops delivering
                 // events to this socket.
@@ -600,13 +671,21 @@ async fn run_tui_socket<S: SessionsContext>(
                     tracing::debug!(session_id = %session_id, user_id = %ctx.user_id, "tui_ws: watch-text denied (not owner)");
                     continue;
                 }
-                let changed = toggle(&mut held(&text_watches), &session_id, watch);
-                if changed {
-                    count_watch(&state, Streamed::Text, &session_id, watch).await;
-                }
+                watch_text(&state, &text_watches, &watches, &session_id, watch).await;
             }
             message @ TuiCommand::Message { .. } => {
-                on_message(&state, &ctx, &event_tx, message).instrument(span).await;
+                let by_key = client.is_some();
+                on_message(&state, &ctx, &event_tx, message, by_key).instrument(span).await;
+            }
+            TuiCommand::Present { present } => {
+                if away == present {
+                    away = !present;
+                    let viewed: Vec<String> = held(&viewing).iter().cloned().collect();
+                    for session_id in &viewed {
+                        state.bus().view_away(session_id, away);
+                    }
+                    crate::session_viewers::changed(&state, &viewed).await;
+                }
             }
             response @ TuiCommand::PermissionResponse { .. } => {
                 on_permission_response(&state, &ctx, response).instrument(span).await;
@@ -619,15 +698,15 @@ async fn run_tui_socket<S: SessionsContext>(
     }
     let viewed = std::mem::take(&mut *held(&viewing));
     for session_id in viewed {
-        stop_viewing(&state, &session_id).await;
+        stop_viewing(&state, &session_id, away).await;
     }
     // Decrement every terminal this socket still watched so a browser that
     // closed the tab (or dropped) releases the daemon PTY stream.
     for session_id in pty_watches {
         count_watch(&state, Streamed::Terminal, &session_id, false).await;
     }
-    let watched = std::mem::take(&mut *held(&text_watches));
-    for session_id in watched {
+    let open_texts = std::mem::take(&mut *held(&text_watches));
+    for session_id in open_texts {
         count_watch(&state, Streamed::Text, &session_id, false).await;
     }
 }
@@ -637,14 +716,17 @@ async fn on_message<S: SessionsContext>(
     ctx: &AuthContext,
     event_tx: &FrameTx,
     message: TuiCommand,
+    by_key: bool,
 ) {
     let TuiCommand::Message {
         session_id,
         content,
         client_msg_id,
         ask_picks,
+        prompt_id,
         turn_id,
         dictated,
+        typed,
         followup,
     } = message
     else {
@@ -661,6 +743,21 @@ async fn on_message<S: SessionsContext>(
         ack_message(event_tx, session_id, client_msg_id, Some(e.to_string()), None).await;
         return;
     }
+    let sent_by_key = match note_sender(
+        state,
+        &session_id,
+        &message_key(turn_id, client_msg_id.as_deref()),
+        &content,
+        by_key,
+    )
+    .await
+    {
+        Ok(turn) => turn,
+        Err(e) => {
+            ack_message(event_tx, session_id, client_msg_id, Some(e.to_string()), None).await;
+            return;
+        }
+    };
     let content = reply_content(content, dictated);
     let key = turn_id.map(|t| t.to_string()).or_else(|| client_msg_id.clone());
     let msg = crate::auto_followup::cold::Message {
@@ -679,11 +776,52 @@ async fn on_message<S: SessionsContext>(
         }
         Err(e) => {
             let error = Some(e.to_string());
+            if let Some(turn) = sent_by_key {
+                client_purge::unsent(state.pool(), &session_id, turn).await;
+            }
             ack_message(event_tx, session_id, client_msg_id, error, None).await;
             return;
         }
     }
-    handle_message(state, event_tx, session_id, content, client_msg_id, ask_picks, turn_id).await;
+    if !by_key {
+        let key = key.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        crate::lending::heard(state, ctx, &session_id, &content, typed, true, &key).await;
+    }
+    let id = session_id.clone();
+    let answers = ask_picks.is_some() || prompt_id.is_some();
+    let picked = answers.then_some(Picked { options: ask_picks, prompt_id });
+    let sent =
+        handle_message(state, event_tx, session_id, content, client_msg_id, picked, turn_id).await;
+    if let Some(turn) = sent_by_key.filter(|_| !sent) {
+        client_purge::unsent(state.pool(), &id, turn).await;
+    }
+}
+
+/// What a resend of the same message has in common with it.
+fn message_key(turn_id: Option<uuid::Uuid>, client_msg_id: Option<&str>) -> String {
+    turn_id
+        .map(|t| t.to_string())
+        .or_else(|| client_msg_id.map(str::to_owned))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// Notes who says `content`, before it is sent; the record of a client key's.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn note_sender<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    key: &str,
+    content: &str,
+    by_key: bool,
+) -> Result<Option<uuid::Uuid>, AppError> {
+    let turn = by_key.then(|| crate::turn_dedupe::repeatable_id(session_id, key));
+    if let Some(turn) = turn {
+        client_purge::record(state.pool(), session_id, turn, content).await?;
+    } else {
+        client_purge::touched(state.pool(), session_id).await;
+    }
+    crate::client_purge::refuse_while_deleting(state.pool(), session_id).await?;
+    Ok(turn)
 }
 
 pub async fn on_permission_response<S: SessionsContext>(
@@ -705,6 +843,7 @@ pub async fn on_permission_response<S: SessionsContext>(
         behavior = %behavior,
         "TUI permission response received"
     );
+    client_purge::touched(state.pool(), &session_id).await;
     let allow = {
         let b = behavior.to_ascii_lowercase();
         b.starts_with("allow") || b == "accept" || b == "approved"
@@ -746,7 +885,10 @@ fn frame_span(frame: &TracedTuiCommand, traced: bool) -> tracing::Span {
     span
 }
 
-async fn stop_viewing<S: SessionsContext>(state: &S, session_id: &str) {
+async fn stop_viewing<S: SessionsContext>(state: &S, session_id: &str, away: bool) {
+    if away {
+        state.bus().view_away(session_id, false);
+    }
     if state.bus().view_watch_dec(session_id) {
         crate::session_viewers::closed(state, session_id).await;
     }
@@ -754,7 +896,7 @@ async fn stop_viewing<S: SessionsContext>(state: &S, session_id: &str) {
 
 /// Sessions whose streamed assistant text THIS socket receives, shared with
 /// its relay task so only a watching socket is handed the deltas.
-type TextWatches = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+pub(crate) type TextWatches = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
 
 /// Sessions THIS socket has open, shared with its relay task.
 pub type Viewing = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
@@ -775,6 +917,22 @@ enum Streamed {
 /// Adds or removes one socket's watch; `false` when it already stood so.
 fn toggle(watches: &mut std::collections::HashSet<String>, session_id: &str, watch: bool) -> bool {
     if watch { watches.insert(session_id.to_owned()) } else { watches.remove(session_id) }
+}
+
+/// Turns one reader's watch of a session's text on or off, at the daemon and at
+/// the gateway (`watches`).
+pub(crate) async fn watch_text<S: SessionsContext>(
+    state: &S,
+    text_watches: &TextWatches,
+    watches: &crate::client_text::Watches,
+    session_id: &str,
+    watch: bool,
+) {
+    let changed = toggle(&mut held(text_watches), session_id, watch);
+    if changed {
+        let _ = watches.send((session_id.to_owned(), watch)).await;
+        count_watch(state, Streamed::Text, session_id, watch).await;
+    }
 }
 
 /// Counts one socket's watch in or out. Ref-count per session is on the bus;
@@ -914,6 +1072,7 @@ pub fn audience(event: &ServerEvent) -> Audience {
         | ServerEvent::SoftLimitReached { session_id, .. }
         | ServerEvent::SoftLimitCleared { session_id }
         | ServerEvent::UserActions { session_id, .. }
+        | ServerEvent::VoiceCallsChanged { session_id }
         | ServerEvent::SessionOutcome { session_id, .. } => session(session_id),
         ServerEvent::SessionRegistered { session: s } => session(&s.id),
         ServerEvent::SessionSuperseded { from, .. } | ServerEvent::FollowupFailed { from, .. } => {
@@ -938,6 +1097,7 @@ pub fn audience(event: &ServerEvent) -> Audience {
         ServerEvent::RoomMembers { user_id, .. }
         | ServerEvent::CctuiverseChanged { user_id, .. }
         | ServerEvent::HiddenOwnersChanged { user_id }
+        | ServerEvent::LendingChanged { user_id, .. }
         | ServerEvent::NotificationsUnread { user_id, .. } => OwnerOf(Owned::User(*user_id)),
         ServerEvent::Notification { notification } => OwnerOf(Owned::User(notification.user_id)),
         ServerEvent::GithubEvent { .. } => AdminsOnly,
@@ -1251,17 +1411,25 @@ pub async fn relay_server_frames(
     }
 }
 
-async fn handle_tui_ws<S: SessionsContext>(
-    socket: WebSocket,
-    state: S,
-    ctx: AuthContext,
-    credential: SocketCredential,
-) {
-    let (sink, stream) = socket.split();
-    let (keepalive, lapse) = Keepalive::new(TUI_KEEPALIVE, credential);
-    let stream = stream.take_until(Box::pin(lapse.wait()));
-    let (tx, rx) = mpsc::channel::<Frame>(256);
+/// The task that hands one reader the server's events, and what steers it.
+pub(crate) struct Relay {
+    pub watches: crate::client_text::Watches,
+    pub text_watches: TextWatches,
+    pub viewing: Viewing,
+    pub replays: ReplayTx,
+    pub task: tokio::task::JoinHandle<()>,
+}
 
+/// Starts the relay of the events `ctx` may see into `tx`. Every reader's go
+/// through this one chain of filters, whatever carries them to it.
+pub(crate) fn relay<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    key: Option<uuid::Uuid>,
+    credential: SocketCredential,
+    tx: FrameTx,
+) -> Relay {
+    let (frames, watches) = crate::client_text::merged(state.clone(), credential, key.is_none());
     let text_watches = TextWatches::default();
     let viewing = Viewing::default();
     let filter = HiddenScoped {
@@ -1280,12 +1448,31 @@ async fn handle_tui_ws<S: SessionsContext>(
         viewing: viewing.clone(),
         placements: std::collections::HashMap::new(),
     };
-    let (replay_tx, requests) = mpsc::channel(32);
-    let replays = Replays { store: state.permission_store().clone(), requests };
-    tokio::spawn(sync_then_relay(state.bus().subscribe_server(), filter, replays, tx.clone()));
+    let filter = client_scope::ClientScoped::new(filter, key, state.pool());
+    let (replays, requests) = mpsc::channel(32);
+    let store = Replays { store: state.permission_store().clone(), requests };
+    let task = tokio::spawn(sync_then_relay(frames, filter, store, tx));
+    Relay { watches, text_watches, viewing, replays, task }
+}
 
+async fn handle_tui_ws<S: SessionsContext>(
+    socket: WebSocket,
+    state: S,
+    ctx: AuthContext,
+    client: Option<uuid::Uuid>,
+    credential: SocketCredential,
+) {
+    let (sink, stream) = socket.split();
+    let period = if client.is_some() { CLIENT_KEEPALIVE } else { TUI_KEEPALIVE };
+    let (keepalive, lapse) = Keepalive::new(period, credential.clone());
+    let stream = stream.take_until(Box::pin(lapse.wait()));
+    let (tx, rx) = mpsc::channel::<Frame>(256);
+
+    let Relay { watches, text_watches, viewing, replays, .. } =
+        relay(&state, &ctx, client, credential.clone(), tx.clone());
+    let client = client.map(|key| (key, credential));
     spawn_send_task(sink, rx, keepalive);
-    run_tui_socket(stream, state, ctx, tx, replay_tx, text_watches, viewing).await;
+    run_tui_socket(stream, state, ctx, client, watches, tx, replays, text_watches, viewing).await;
 
     tracing::debug!("TUI WebSocket disconnected");
 }
@@ -1652,12 +1839,14 @@ mod tests {
                 questions: None,
                 preamble: None,
                 received_at: chrono::Utc::now(),
+                prompt_id: None,
             });
             held.insert_plan(PendingPlan {
                 session_id: "sess-a".into(),
                 plan: "P".into(),
                 preamble: None,
                 received_at: chrono::Utc::now(),
+                prompt_id: None,
             });
         }
 
@@ -1788,12 +1977,14 @@ mod tests {
             questions: None,
             preamble: None,
             received_at: chrono::Utc::now(),
+            prompt_id: None,
         });
         held.insert_plan(PendingPlan {
             session_id: "sess-bob".into(),
             plan: "P".into(),
             preamble: None,
             received_at: chrono::Utc::now(),
+            prompt_id: None,
         });
     }
 

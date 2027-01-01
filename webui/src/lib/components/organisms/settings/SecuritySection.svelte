@@ -135,9 +135,7 @@
 					grow
 					placeholder={m.settings_passkeys_name_placeholder()}
 					aria-label={m.settings_passkeys_add_label()}
-					onkeydown={(e: KeyboardEvent) => {
-						if (e.key === 'Enter' && !passkeyBusy) enrollPasskey();
-					}}
+					onenter={() => !passkeyBusy && enrollPasskey()}
 				/>
 				<Button variant="primary" disabled={passkeyBusy} onclick={enrollPasskey}>
 					{m.settings_passkeys_add()}

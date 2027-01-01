@@ -2,9 +2,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
 import AskQuestionCard from './AskQuestionCard.svelte';
+import { settle } from './conversation/answerGuard';
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
+settle.ms = 0;
 let comp: ReturnType<typeof mount> | null = null;
 afterEach(() => {
 	if (comp) unmount(comp);
@@ -53,6 +55,26 @@ describe('single-select options', () => {
 		send?.click();
 		await flush();
 		expect(onsubmit).toHaveBeenCalledWith(expect.stringContaining('Blue'), [[1]]);
+	});
+
+	it('takes a pick at once, and the answer only when the card has stood for a moment', async () => {
+		settle.ms = 60;
+		try {
+			const onsubmit = await render([single]);
+			const radios = document.querySelectorAll<HTMLInputElement>('input[type="radio"]');
+			radios[1].click();
+			await flush();
+			expect(radios[1].checked).toBe(true);
+			const send = () =>
+				[...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Send'))?.click();
+			send();
+			expect(onsubmit).not.toHaveBeenCalled();
+			await new Promise((r) => setTimeout(r, 80));
+			send();
+			expect(onsubmit).toHaveBeenCalledOnce();
+		} finally {
+			settle.ms = 0;
+		}
 	});
 
 	it('keeps one option selected at a time', async () => {

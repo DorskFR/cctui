@@ -4,10 +4,12 @@
 	import { now as clockNow } from '#lib/clock.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import ResetSoonChip from './ResetSoonChip.svelte';
-	import { countdown, type GaugeReading } from '#lib/stats/accounts.ts';
+	import { countdown, type GaugeReading, type GaugeWindow } from '#lib/stats/accounts.ts';
 	import { windowShort, type GaugeRow } from '#lib/stats/accounts.svelte.ts';
 
 	let { rows, onnavigate }: { rows: GaugeRow[]; onnavigate?: () => void } = $props();
+
+	const WINDOWS: GaugeWindow[] = ['session', 'weekly_all'];
 
 	const now = $derived(clockNow(30_000));
 	const resetTitle = (r: GaugeReading) => {
@@ -20,24 +22,23 @@
 	<ul class="rows">
 		{#each rows as row (row.entry.providerId)}
 			<li class="usage-row">
+				<AdapterIcon provider={row.entry.provider} size={14} />
 				<span class="who">
-					<span class="account">
-						<AdapterIcon provider={row.entry.provider} size={14} />
-						<Text size="sm" truncate title={row.entry.accountName}>{row.entry.accountName}</Text>
-					</span>
-					<span class="resets"><ResetSoonChip rows={row.usage} {onnavigate} /></span>
+					<Text size="sm" truncate title={row.entry.accountName}>{row.entry.accountName}</Text>
+					<ResetSoonChip rows={row.usage} quiet {onnavigate} />
 				</span>
-				<span class="vals">
-					{#each row.readings as r (r.window)}
-						<span class="reading" title={resetTitle(r)}>
+				{#each WINDOWS as window (window)}
+					{@const r = row.readings.find((x) => x.window === window)}
+					<span class="reading" title={r && resetTitle(r)}>
+						{#if r}
 							<Text size="xs" tone="muted">{windowShort(r.window)}</Text>
 							<span class="meter" aria-hidden="true"><Progress value={r.pct} tone={r.tone} size="sm" /></span>
 							<span class="pct"
 								><Text size="sm" numeric tone={r.tone === 'ok' ? 'default' : r.tone}>{r.pct}%</Text></span
 							>
-						</span>
-					{/each}
-				</span>
+						{/if}
+					</span>
+				{/each}
 			</li>
 		{/each}
 	</ul>
@@ -52,56 +53,33 @@
 		min-width: 16rem;
 		max-width: 100%;
 	}
+	/* One grid for all rows: the readings line up whatever a row holds. */
 	.rows {
 		list-style: none;
 		margin: 0;
 		padding: 0;
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-2);
+		display: grid;
+		grid-template-columns: auto minmax(3rem, 1fr) auto auto;
+		align-items: center;
+		gap: var(--sp-2) var(--sp-3);
 	}
-	/* Top-aligned: a badge wrapped under the name may run wider than its column,
-	   into the empty space below the readings. */
+	@media (max-width: 40rem) {
+		.rows {
+			column-gap: var(--sp-2);
+		}
+	}
 	.usage-row {
 		display: grid;
-		grid-template-columns: minmax(5rem, 1fr) auto;
-		align-items: start;
-		column-gap: var(--sp-3);
-	}
-	.who {
-		display: flex;
-		flex-wrap: wrap;
+		grid-template-columns: subgrid;
+		grid-column: 1 / -1;
 		align-items: center;
-		gap: var(--sp-1) var(--sp-2);
-		min-width: 0;
 	}
-	.account {
-		display: flex;
-		align-items: center;
-		gap: var(--sp-2);
-		min-width: 0;
-		max-width: 100%;
-	}
-	/* The badge caps itself at 100% of its parent: without a parent sized to its
-	   text, the pill stops at the name column and the text runs out of it. */
-	.resets {
-		display: flex;
-		flex: none;
-		width: max-content;
-	}
-	.resets:empty {
-		display: none;
-	}
-	.vals {
-		display: flex;
-		flex-wrap: wrap;
-		justify-content: flex-end;
-		gap: var(--sp-1) var(--sp-4);
-	}
+	.who,
 	.reading {
-		display: inline-flex;
+		display: flex;
 		align-items: center;
 		gap: var(--sp-2);
+		min-width: 0;
 	}
 	.meter {
 		display: block;

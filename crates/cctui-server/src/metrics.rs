@@ -119,8 +119,7 @@ const PROVIDER_TOTALS_SQL: &str = "SELECT p.id, a.name AS account_name, p.provid
             COALESCE(SUM(stu.cache_creation_tokens), 0)::bigint AS cache_creation_tokens \
      FROM account_providers p \
      JOIN accounts a ON a.id = p.account_id AND ($1::uuid IS NULL OR a.user_id = $1) \
-     LEFT JOIN session_tokens st ON st.account_id = p.id \
-     LEFT JOIN session_usage_totals stu ON stu.session_id = st.session_id \
+     LEFT JOIN account_provider_usage_totals stu ON stu.provider_id = p.id \
      GROUP BY p.id, a.name, p.provider, p.family, p.soft_limits_json \
      ORDER BY a.name, p.provider";
 

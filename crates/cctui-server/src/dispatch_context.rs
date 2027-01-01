@@ -86,7 +86,9 @@ impl cctui_server_dispatch::hooks::DispatchSessionArchive for AppState {
 const fn notice_kind(event: DispatchEvent) -> &'static str {
     match event {
         DispatchEvent::Received | DispatchEvent::Forwarded => kind::DISPATCH_INFO,
-        DispatchEvent::Failed | DispatchEvent::CallbackLost => kind::DISPATCH_FAILED,
+        DispatchEvent::Failed | DispatchEvent::CallbackLost | DispatchEvent::CallbackRefused => {
+            kind::DISPATCH_FAILED
+        }
     }
 }
 
@@ -98,11 +100,17 @@ pub fn dispatch_notice(owner: uuid::Uuid, notice: DispatchNotification) -> NewNo
         DispatchEvent::Failed => ("critical", "rotating_light", kind::DISPATCH_FAILED),
         // Beside the notice of the failed run, not in its place.
         DispatchEvent::CallbackLost => ("high", "warning", "dispatch_callback"),
+        DispatchEvent::CallbackRefused => ("high", "warning", "dispatch_callback_refused"),
+    };
+    // The same for every dispatch to one address: one notice that counts them.
+    let about = match notice.event {
+        DispatchEvent::CallbackRefused => &notice.title,
+        _ => &notice.session_id,
     };
     NewNotification {
         severity,
         tags: Some(tags.to_owned()),
-        collapse_key: Some(format!("{collapse}:{}", notice.session_id)),
+        collapse_key: Some(format!("{collapse}:{about}")),
         session_id: notice.registered.then(|| notice.session_id.clone()),
         subject_kind: Some(producers::DISPATCH_SUBJECT.to_owned()),
         subject_id: Some(notice.session_id),

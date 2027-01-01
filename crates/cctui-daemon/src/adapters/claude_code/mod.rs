@@ -12,6 +12,7 @@
 //!   `CCTUI_ADAPTER_CLAUDE_DAEMON=0` or `config.mode = "legacy"`. Kept
 //!   until the legacy path is retired.
 
+mod ask_dialog;
 mod attach;
 mod auto_mode;
 mod backfill;
@@ -32,8 +33,9 @@ mod launch;
 mod mode;
 mod oneshot;
 mod pty_view;
+mod purge;
 mod roster;
-mod session_registry;
+pub(crate) mod session_registry;
 mod socket;
 mod spawn_watchdog;
 pub(crate) mod state;
@@ -83,8 +85,35 @@ pub(crate) type PendingAsks = Arc<Mutex<HashMap<String, Option<serde_json::Value
 /// gone) lets the hook fall through to the keystroke path. The driver's
 /// `PermissionResponse` handler resolves the entry instead of attaching +
 /// injecting keystrokes whenever one is registered for the target request.
-pub(crate) type PendingPermHooks =
-    Arc<Mutex<HashMap<PermHookKey, tokio::sync::oneshot::Sender<bool>>>>;
+pub(crate) type PendingPermHooks = Arc<Mutex<HashMap<PermHookKey, ParkedHook>>>;
+
+#[derive(Debug)]
+pub(crate) struct ParkedHook {
+    decision: tokio::sync::oneshot::Sender<bool>,
+    asked: Asked,
+    /// A `PermissionRequest` hook: its dialog stands on the screen meanwhile and may be answered
+    /// there. A `PreToolUse` hook holds the dialog back.
+    dialog: bool,
+}
+
+impl ParkedHook {
+    fn send(self, allow: bool) -> Result<(), bool> {
+        self.decision.send(allow)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Asked {
+    tool: String,
+    input: serde_json::Value,
+    at: std::time::SystemTime,
+}
+
+impl Asked {
+    fn new(tool: &str, input: &serde_json::Value) -> Self {
+        Self { tool: tool.to_owned(), input: input.clone(), at: std::time::SystemTime::now() }
+    }
+}
 
 /// `(local_id, request_id)` of a parked permission hook.
 pub(crate) type PermHookKey = (String, String);
@@ -223,6 +252,7 @@ async fn run_hook_listener(
     shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     let path = listener.local_addr()?.as_pathname().map(Path::to_path_buf).unwrap_or_default();
+    let _ = std::fs::remove_file(crate::askhook::stopped_mark(&path));
     tracing::info!(socket = %path.display(), "claude-code ask-hook listener ready");
 
     loop {
@@ -245,14 +275,11 @@ async fn run_hook_listener(
 }
 
 /// How long the daemon parks a blocking `PreToolUse` permission hook waiting
-/// for a human's allow/deny before giving up and letting it fall through to the
-/// keystroke path. Bounded well under the hook's own configured
-/// `timeout` ceiling (which we set high — see `ensure_hook_settings`): a hook
-/// that exceeds *its* timeout is treated by Claude Code as a hard deny, so we
-/// must always resolve (with a `defer` decision) before that fires. A
-/// generous-but-finite human window; on expiry the hook returns `defer` and the
-/// existing `tempo:"blocked"`/`needs` keystroke path takes over.
-const PERM_HOOK_WAIT: std::time::Duration = std::time::Duration::from_mins(5);
+/// for a human's allow/deny. On expiry the hook returns `defer`, Claude Code shows
+/// its own dialog and `screen_ask` raises the next card. A hook that Claude Code
+/// ends first (`settings::PERM_HOOK_SECS`, ten minutes in a session started
+/// before 0.37.0-beta.30) gave no verdict either: the same dialog.
+const PERM_HOOK_WAIT: std::time::Duration = std::time::Duration::from_hours(24);
 
 async fn handle_hook_connection(
     stream: tokio::net::UnixStream,
@@ -277,7 +304,11 @@ async fn handle_hook_connection(
         // it returns to Claude Code — no attach + keystroke in the common case.
         if let Some(req) = parse_perm_request(line, &session_map) {
             record_hook(&hook_log, &req.local_id, "perm-request");
-            let decision = wait_for_perm_decision(req, &events, &pending_perm_hooks).await;
+            // The hook writes nothing more, so the next read ends when its process does: Claude ends
+            // it with the turn, or with the subagent, that asked.
+            let gone = async move { while matches!(lines.next_line().await, Ok(Some(_))) {} };
+            let decision =
+                wait_for_perm_decision(req, gone, &events, &pending_perm_hooks, &session_map).await;
             let _ = write_half.write_all(decision.as_bytes()).await;
             let _ = write_half.write_all(b"\n").await;
             let _ = write_half.flush().await;
@@ -321,7 +352,7 @@ async fn handle_hook_connection(
                 // A plan-approval prompt is a single-select form too:
                 // store a synthetic single question whose options are the known
                 // ExitPlanMode continuations so the reply path answers picks
-                // 1-3 natively via `ask_keystrokes`. Option 4 ("Tell Claude what
+                // 1 and 2 via `ask_keystrokes`; 3 closes the dialog. Option 4 ("Tell Claude what
                 // to change") is free-text and takes the dismiss-then-reply
                 // fallback like any free-text ask answer.
                 AdapterEvent::PlanRequest { local_id, .. } => {
@@ -342,12 +373,14 @@ async fn handle_hook_connection(
     Ok(())
 }
 
+/// The row "No, keep planning" of [`plan_form_questions`].
+const PLAN_KEEP_PLANNING: usize = 2;
+
 /// The synthetic single-select `questions` payload for an `ExitPlanMode`
 /// plan-approval prompt. The option set/order mirrors the CLI's PTY
 /// prompt (verified against the claude 2.x plan-mode form); it is hardcoded
 /// because the labels are rendered by the CLI, not carried in `tool_input`.
-/// Stored in `pending_asks` so the reply path can answer picks 1-3 natively via
-/// `ask_keystrokes` (a lone single-select submits straight from its digit).
+/// Stored in `pending_asks` so the reply path can answer the dialog itself.
 fn plan_form_questions() -> serde_json::Value {
     serde_json::json!([{
         "question": "Ready to code?",
@@ -395,7 +428,13 @@ fn hook_line_to_event(line: &str, session_map: &SessionMap) -> Option<AdapterEve
                 .and_then(|p| p.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
-            Some(AdapterEvent::AskQuestion { local_id, question, questions, preamble })
+            Some(AdapterEvent::AskQuestion {
+                local_id,
+                question,
+                questions,
+                preamble,
+                prompt_id: None,
+            })
         }
         Some("resolved") => Some(AdapterEvent::AskResolved { local_id }),
         Some("plan") => {
@@ -408,7 +447,7 @@ fn hook_line_to_event(line: &str, session_map: &SessionMap) -> Option<AdapterEve
                 .and_then(|p| p.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
-            Some(AdapterEvent::PlanRequest { local_id, plan, preamble })
+            Some(AdapterEvent::PlanRequest { local_id, plan, preamble, prompt_id: None })
         }
         Some("plan_resolved") => Some(AdapterEvent::PlanResolved { local_id }),
         other => {
@@ -456,6 +495,7 @@ struct PermRequest {
     /// The tool's input payload, surfaced to clients so they can show what
     /// would run before approving.
     input: serde_json::Value,
+    dialog: bool,
 }
 
 /// Parse a `kind:"perm-request"` hook line into a [`PermRequest`], resolving the
@@ -475,7 +515,8 @@ fn parse_perm_request(line: &str, session_map: &SessionMap) -> Option<PermReques
         .map_or_else(|| format!("hook-perm-{session_id}"), str::to_owned);
     let tool = v.get("tool").and_then(|s| s.as_str()).unwrap_or_default().to_owned();
     let input = v.get("input").cloned().unwrap_or(serde_json::Value::Null);
-    Some(PermRequest { local_id, request_id, tool, input })
+    let dialog = v.get("dialog").and_then(serde_json::Value::as_bool) == Some(true);
+    Some(PermRequest { local_id, request_id, tool, input, dialog })
 }
 
 /// Surface a `PermissionRequest`, register the pending hook decision, then park
@@ -483,16 +524,20 @@ fn parse_perm_request(line: &str, session_map: &SessionMap) -> Option<PermReques
 /// expires. Returns the JSON line the hook writes to stdout as Claude Code's
 /// `PreToolUse` decision: `allow`/`deny` on a human answer, or `defer` on
 /// timeout so the normal prompt renders and the keystroke fallback applies.
+/// `gone` ends the wait early.
 async fn wait_for_perm_decision(
     req: PermRequest,
+    gone: impl Future<Output = ()> + Send,
     events: &tokio::sync::mpsc::Sender<AdapterEvent>,
     pending_perm_hooks: &PendingPermHooks,
+    session_map: &SessionMap,
 ) -> String {
     let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
     let key: PermHookKey = (req.local_id.clone(), req.request_id.clone());
     // Register before emitting so a fast decision can't race past an empty map.
     if let Ok(mut map) = pending_perm_hooks.lock() {
-        map.insert(key.clone(), tx);
+        let asked = Asked::new(&req.tool, &req.input);
+        map.insert(key.clone(), ParkedHook { decision: tx, asked, dialog: req.dialog });
     }
     let _ = events
         .send(AdapterEvent::PermissionRequest {
@@ -504,34 +549,49 @@ async fn wait_for_perm_decision(
         })
         .await;
 
-    let outcome = tokio::time::timeout(PERM_HOOK_WAIT, rx).await;
+    let outcome = tokio::select! {
+        biased;
+        decided = tokio::time::timeout(PERM_HOOK_WAIT, rx) => decided.ok().and_then(Result::ok),
+        () = gone => None,
+    };
     // Always clear our slot: on timeout the sender is dropped here; on a
     // delivered decision the driver already removed it.
+    let mut local_id = req.local_id.clone();
     if let Ok(mut map) = pending_perm_hooks.lock() {
         map.remove(&key);
+        // The driver may have found out whose conversation it is since, and moved the question there.
+        local_id = resolve_local_id(&req.local_id, session_map);
+        map.remove(&(local_id.clone(), req.request_id.clone()));
     }
     // Tell clients the inline prompt is no longer pending regardless of outcome.
     let _ = events
-        .send(AdapterEvent::PermissionResolved {
-            local_id: req.local_id.clone(),
-            request_id: req.request_id.clone(),
-        })
+        .send(AdapterEvent::PermissionResolved { local_id, request_id: req.request_id.clone() })
         .await;
 
+    if req.dialog {
+        tracing::info!(
+            local_id = %req.local_id,
+            request_id = %req.request_id,
+            tool = %req.tool,
+            allow = ?outcome,
+            "resolved PermissionRequest hook",
+        );
+        return dialog_decision(outcome).to_string();
+    }
     let mut decision = json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse" } });
     let output = &mut decision["hookSpecificOutput"];
     match outcome {
-        Ok(Ok(true)) => {
+        Some(true) => {
             output["permissionDecision"] = json!("allow");
             output["permissionDecisionReason"] = json!("Approved from cctui.");
         }
-        Ok(Ok(false)) => {
+        Some(false) => {
             output["permissionDecision"] = json!("deny");
             output["permissionDecisionReason"] = json!("Denied from cctui.");
         }
         // Sender dropped or wait timed out: defer to
         // the normal permission flow so the keystroke fallback can answer.
-        _ => output["permissionDecision"] = json!("defer"),
+        None => output["permissionDecision"] = json!("defer"),
     }
     tracing::info!(
         local_id = %req.local_id,
@@ -541,6 +601,16 @@ async fn wait_for_perm_decision(
         "resolved PreToolUse permission hook",
     );
     decision.to_string()
+}
+
+/// The answer of a `PermissionRequest` hook; `null` leaves the dialog to the person before it.
+fn dialog_decision(allow: Option<bool>) -> serde_json::Value {
+    let decision = match allow {
+        Some(true) => json!({ "behavior": "allow" }),
+        Some(false) => json!({ "behavior": "deny", "message": "Denied from cctui." }),
+        None => return serde_json::Value::Null,
+    };
+    json!({ "hookSpecificOutput": { "hookEventName": "PermissionRequest", "decision": decision } })
 }
 
 pub(crate) fn resolve_legacy_socket_path(config: &serde_json::Value) -> PathBuf {
@@ -583,6 +653,10 @@ impl AdapterFactory for ClaudeCodeFactory {
 mod tests {
     use super::*;
 
+    fn never() -> std::future::Pending<()> {
+        std::future::pending()
+    }
+
     #[test]
     fn flag_via_config_mode() {
         let v = serde_json::json!({"mode": "claude-daemon"});
@@ -601,7 +675,7 @@ mod tests {
         let map: SessionMap = Arc::default();
         let line = r##"{"kind":"plan","session_id":"s1","plan":"# Plan\n- step one","preamble":"Here is my plan."}"##;
         match hook_line_to_event(line, &map) {
-            Some(AdapterEvent::PlanRequest { local_id, plan, preamble }) => {
+            Some(AdapterEvent::PlanRequest { local_id, plan, preamble, .. }) => {
                 assert_eq!(local_id, "s1");
                 assert_eq!(plan, "# Plan\n- step one");
                 assert_eq!(preamble.as_deref(), Some("Here is my plan."));
@@ -753,9 +827,12 @@ mod tests {
             request_id: "r1".into(),
             tool: "Bash".into(),
             input: json!({"command": "ls"}),
+            dialog: false,
         };
         let hooks2 = hooks.clone();
-        let join = tokio::spawn(async move { wait_for_perm_decision(req, &tx, &hooks).await });
+        let join = tokio::spawn(async move {
+            wait_for_perm_decision(req, never(), &tx, &hooks, &Arc::default()).await
+        });
         // The PermissionRequest must be emitted before we answer.
         match rx.recv().await.expect("request event") {
             AdapterEvent::PermissionRequest { local_id, tool, .. } => {
@@ -786,12 +863,16 @@ mod tests {
             request_id: id.into(),
             tool: "Bash".into(),
             input: json!({}),
+            dialog: false,
         };
         let (h1, tx1) = (hooks.clone(), tx.clone());
-        let first = tokio::spawn(async move { wait_for_perm_decision(req("r1"), &tx1, &h1).await });
+        let first = tokio::spawn(async move {
+            wait_for_perm_decision(req("r1"), never(), &tx1, &h1, &Arc::default()).await
+        });
         let (h2, tx2) = (hooks.clone(), tx);
-        let second =
-            tokio::spawn(async move { wait_for_perm_decision(req("r2"), &tx2, &h2).await });
+        let second = tokio::spawn(async move {
+            wait_for_perm_decision(req("r2"), never(), &tx2, &h2, &Arc::default()).await
+        });
         for _ in 0..2 {
             assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionRequest { .. })));
         }
@@ -824,5 +905,114 @@ mod tests {
             }
             other => panic!("expected AskQuestion, got {other:?}"),
         }
+    }
+
+    const PERM_ASK: &str = r#"{"kind":"perm-request","dialog":true,"session_id":"s1","hook_id":"h1","tool":"mcp__zz__other","input":{"say":"two"}}"#;
+    const PERM: &str = r#"{"kind":"perm-request","session_id":"s1","hook_id":"h1","tool":"Bash","input":{"command":"ls"}}"#;
+
+    /// A hook process that sent `line`, its card already up.
+    async fn hook(
+        line: &str,
+    ) -> (
+        tokio::net::UnixStream,
+        PendingPermHooks,
+        tokio::sync::mpsc::Receiver<AdapterEvent>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let bus = HookBus::new(tx);
+        let hooks = bus.pending_perm_hooks.clone();
+        let (mut process, daemon) = tokio::net::UnixStream::pair().unwrap();
+        process.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        let served = tokio::spawn(handle_hook_connection(daemon, bus));
+        assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionRequest { .. })));
+        (process, hooks, rx, served)
+    }
+
+    fn parked(hooks: &PendingPermHooks) -> ParkedHook {
+        hooks.lock().unwrap().remove(&("s1".to_owned(), "h1".to_owned())).expect("parked")
+    }
+
+    async fn printed(process: &mut tokio::net::UnixStream) -> serde_json::Value {
+        use tokio::io::AsyncReadExt as _;
+        let mut said = String::new();
+        process.read_to_string(&mut said).await.unwrap();
+        serde_json::from_str(said.trim()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dialog_hook_is_answered_in_its_own_format() {
+        for (allow, want) in [
+            (true, json!({ "behavior": "allow" })),
+            (false, json!({ "behavior": "deny", "message": "Denied from cctui." })),
+        ] {
+            let (mut process, hooks, mut rx, _served) = hook(PERM_ASK).await;
+            parked(&hooks).send(allow).unwrap();
+            let want = json!({ "hookSpecificOutput": {
+                "hookEventName": "PermissionRequest", "decision": want
+            } });
+            assert_eq!(printed(&mut process).await, want);
+            assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionResolved { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dialog_answered_in_the_terminal_closes_the_card_and_answers_nothing() {
+        let (mut process, hooks, mut rx, _served) = hook(PERM_ASK).await;
+        drop(parked(&hooks));
+        assert_eq!(printed(&mut process).await, serde_json::Value::Null);
+        assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionResolved { .. })));
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_hooks_process_closes_its_card_at_once() {
+        for line in [PERM_ASK, PERM] {
+            let (process, hooks, mut rx, served) = hook(line).await;
+            drop(process);
+            let bound = std::time::Duration::from_secs(2);
+            let closed = tokio::time::timeout(bound, rx.recv()).await.expect("at once");
+            assert!(matches!(closed, Some(AdapterEvent::PermissionResolved { .. })));
+            // Its answer finds nobody.
+            let _ = served.await.unwrap();
+            assert!(hooks.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_asked_before_its_session_was_known_closes_the_sessions_card() {
+        use tokio::io::AsyncWriteExt as _;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let bus = HookBus::new(tx);
+        let map = bus.session_map.clone();
+        let (mut process, daemon) = tokio::net::UnixStream::pair().unwrap();
+        process.write_all(format!("{PERM}\n").as_bytes()).await.unwrap();
+        let _served = tokio::spawn(handle_hook_connection(daemon, bus));
+        assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionRequest { .. })));
+        map.lock().unwrap().insert("s1".into(), "L1".into());
+        drop(process);
+        match rx.recv().await {
+            Some(AdapterEvent::PermissionResolved { local_id, .. }) => assert_eq!(local_id, "L1"),
+            other => panic!("expected PermissionResolved, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dialog_hook_that_nobody_answers_ends_without_an_answer() {
+        let (mut process, hooks, mut rx, _served) = hook(PERM_ASK).await;
+        assert_eq!(printed(&mut process).await, serde_json::Value::Null);
+        assert!(matches!(rx.recv().await, Some(AdapterEvent::PermissionResolved { .. })));
+        assert!(hooks.lock().unwrap().is_empty(), "the net may take over");
+    }
+
+    #[tokio::test]
+    async fn a_pre_tool_use_hook_is_answered_as_ever() {
+        let (mut process, hooks, _rx, _served) = hook(PERM).await;
+        let hook = parked(&hooks);
+        assert!(!hook.dialog);
+        hook.send(true).unwrap();
+        let said = printed(&mut process).await;
+        assert_eq!(said["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(said["hookSpecificOutput"]["permissionDecision"], "allow");
     }
 }

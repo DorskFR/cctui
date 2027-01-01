@@ -5,15 +5,18 @@
 	import type { SessionOutcome } from '@bindings/SessionOutcome';
 	import { outcomeAtTail, outcomeTone } from '#lib/outcome.ts';
 	import OutcomeDetails from './OutcomeDetails.svelte';
+	import SessionEventsPanel from './SessionEventsPanel.svelte';
 	import { now as clockNow } from '#lib/clock.svelte.ts';
 	import type { ConversationStream } from './stream.svelte';
 	import { formatElapsed } from './activity';
 	import { openPromptCount } from './openPrompts';
+	import { UndoClock } from './undoClock.svelte';
 	import type { Line } from './types';
 	import { m } from '#lib/paraglide/messages.js';
 
 	let {
 		stream,
+		sessionId,
 		archived = false,
 		needsInput = false,
 		waitingSince = null,
@@ -23,6 +26,8 @@
 		needsYouOpen = $bindable(false)
 	}: {
 		stream: ConversationStream;
+		/** Whose events the resting line opens; without it the line is plain text. */
+		sessionId?: string;
 		archived?: boolean;
 		needsInput?: boolean;
 		waitingSince?: number | null;
@@ -36,9 +41,9 @@
 	const uid = $props.id();
 	const detailsId = `${uid}-details`;
 	const needsYouId = `${uid}-needs-you`;
+	const eventsId = `${uid}-events`;
 
 	const openCount = $derived(prompts && !archived ? openPromptCount(stream, lines as Line[]) : 0);
-
 
 	// The agent is blocked on the user while an ask/plan/permission is pending —
 	// same gating the inline spinner this replaces used.
@@ -52,7 +57,10 @@
 	const asked = $derived(
 		waiting && openCount === 0 && outcome?.status === 'needs_input' ? outcome : null
 	);
-	const openable = $derived(openCount > 0 || !!asked);
+	/** The last item was answered here: its Undo stays in sight. */
+	const undo = new UndoClock(() => stream.userActions);
+	const undoing = $derived(!!prompts && needsYouOpen && undo.ids.size > 0);
+	const openable = $derived(openCount > 0 || !!asked || undoing);
 	$effect(() => {
 		if (!openable) needsYouOpen = false;
 	});
@@ -70,6 +78,9 @@
 			? outcome
 			: null
 	);
+	const resting = $derived(!active && !shown && !openable && !!sessionId);
+	let eventsFor = $state<string | null>(null);
+	const eventsOpen = $derived(!!sessionId && eventsFor === sessionId && (resting || !!shown));
 	const LABEL: Record<OutcomeStatus, () => string> = {
 		result: m.outcome_status_result,
 		needs_input: m.outcome_status_needs_input,
@@ -90,12 +101,20 @@
 	const now = $derived(
 		active ? clockNow(1_000) : waiting && waitingSince !== null ? clockNow(60_000) : Date.now()
 	);
+	/** Beside the button that says who waits for what. */
+	const idleSince = $derived(
+		waitingSince === null
+			? m.conversation_activity_idle()
+			: m.conversation_activity_idle_age({ age: waitAge(now - waitingSince) })
+	);
 	const idleLabel = $derived(
 		!waiting
 			? m.conversation_activity_idle()
-			: waitingSince === null
-				? m.conversation_activity_waiting()
-				: m.conversation_activity_waiting_age({ age: waitAge(now - waitingSince) })
+			: openable
+				? idleSince
+				: waitingSince === null
+					? m.conversation_activity_waiting()
+					: m.conversation_activity_waiting_age({ age: waitAge(now - waitingSince) })
 	);
 
 	function waitAge(ms: number): string {
@@ -119,37 +138,47 @@
 	{#if needsYouOpen}
 		{m.outcome_hide()}
 	{:else}
-		{m.needs_you_show()}{#if openCount > 0}&nbsp;<Badge tone="warn" size="xs">{openCount}</Badge>{/if}
+		{m.conversation_activity_waiting()}{#if openCount > 0}&nbsp;<Badge tone="warn" size="xs">{openCount}</Badge>{/if}
 	{/if}
 {/snippet}
 
-{#snippet opener(whole: boolean)}
+{#snippet opener()}
 	<Button
-		variant={whole ? 'ghost' : 'link'}
+		variant="link"
 		size="sm"
-		block={whole}
-		style={whole ? 'padding-inline:0;font-size:inherit;font-weight:inherit;color:inherit;text-align:start' : undefined}
 		aria-expanded={needsYouOpen}
 		aria-controls={needsYouId}
 		data-testid="needs-you-toggle"
 		onclick={() => (needsYouOpen = !needsYouOpen)}
 	>
-		{#if whole}
-			<span class="row openable">
-				{@render line()}
-				<span class="opener">{@render openerLabel()}</span>
-			</span>
-		{:else}
-			{@render openerLabel()}
-		{/if}
+		{@render openerLabel()}
+	</Button>
+{/snippet}
+
+{#snippet eventsButton(text: string)}
+	<Button
+		variant="link"
+		size="sm"
+		style="padding:var(--hit-up,0px) var(--hit-side,0px) var(--hit-down,0px) 0;margin:calc(-1 * var(--hit-up,0px)) 0 calc(-1 * var(--hit-down,0px)) 0;min-height:0;gap:var(--sp-1);color:inherit;font-size:inherit;font-weight:inherit;line-height:inherit"
+		aria-expanded={eventsOpen}
+		aria-controls={eventsId}
+		title={m.events_panel_heading()}
+		data-testid="events-toggle"
+		onclick={() => (eventsFor = eventsOpen ? null : (sessionId ?? null))}
+	>
+		{text}<Icon name={eventsOpen ? 'chevron-down' : 'chevron-right'} size={12} style="margin:0" />
 	</Button>
 {/snippet}
 
 {#snippet line()}
 	<span class="dot" class:spin={active} aria-hidden="true"></span>
-	<span class="status" title={active ? status : undefined}>
-		{active ? status : idleLabel}
-	</span>
+	{#if resting}
+		<span class="opener plain">{@render eventsButton(idleLabel)}</span>
+	{:else}
+		<span class="status" title={active ? status : undefined}>
+			{active ? status : idleLabel}
+		</span>
+	{/if}
 	{#if active}
 		<span class="meta">
 			{#if turnElapsed}<span>{turnElapsed}</span>{/if}
@@ -163,8 +192,11 @@
 	{#if shown && detailsOpen}
 		<OutcomeDetails outcome={shown} {lines} id={detailsId} />
 	{/if}
+	{#if eventsOpen && sessionId}
+		<SessionEventsPanel {sessionId} id={eventsId} />
+	{/if}
 	{#if openable && needsYouOpen}
-		{#if openCount > 0}
+		{#if openCount > 0 || undoing}
 			<div class="needs-you" id={needsYouId} data-testid="needs-you-dock">{@render prompts?.()}</div>
 		{:else if asked}
 			<OutcomeDetails outcome={asked} {lines} id={needsYouId} />
@@ -183,7 +215,11 @@
 		{#if shown}
 			<div class="row outcome" data-testid="outcome-status" data-tone={tone}>
 				<Icon name={ICON[shown.status]} tone={tone === 'neutral' ? undefined : tone} />
-				<Text weight="semibold" tone={tone === 'neutral' ? 'default' : tone} nowrap>{LABEL[shown.status]()}</Text>
+				{#if sessionId}
+					<span class="opener plain strong" data-tone={tone}>{@render eventsButton(LABEL[shown.status]())}</span>
+				{:else}
+					<Text weight="semibold" tone={tone === 'neutral' ? 'default' : tone} nowrap>{LABEL[shown.status]()}</Text>
+				{/if}
 				<span class="sep" aria-hidden="true">·</span>
 				<Text truncate grow tone="default" title={shown.headline}>{shown.headline}</Text>
 				<Button
@@ -194,12 +230,13 @@
 					onclick={() => (openId = detailsOpen ? null : (shown?.id ?? null))}
 					>{detailsOpen ? m.outcome_hide() : m.outcome_details()}</Button
 				>
-				{#if openable}{@render opener(false)}{/if}
+				{#if openable}<span class="opener">{@render opener()}</span>{/if}
 			</div>
-		{:else if openable}
-			{@render opener(true)}
 		{:else}
-			<div class="row">{@render line()}</div>
+			<div class="row" class:openable={openable || resting}>
+				{@render line()}
+				{#if openable}<span class="opener">{@render opener()}</span>{/if}
+			</div>
 		{/if}
 		{#if tool && tool.summary}
 			<div class="row sub">
@@ -224,7 +261,8 @@
 		border-top: 1px solid var(--border-subtle, var(--border));
 		font-size: var(--fs-xs);
 		color: var(--text-muted);
-		overflow: hidden;
+		overflow-x: clip;
+		overflow-y: visible;
 	}
 	.activity.idle {
 		color: var(--text-faint);
@@ -247,19 +285,45 @@
 		border-top: 1px solid var(--border-subtle, var(--border));
 		background: var(--bg-elevated);
 	}
-	/* The kit button centres its label; this one is as wide as the line. */
 	.row.openable {
-		width: 100cqi;
-		/* Room for the tails of g and y, which the truncated text would cut. */
-		line-height: var(--lh-normal, 1.5);
 		align-items: center;
 	}
+	/* As high as the row, not only as its letters. */
 	.opener {
 		flex: none;
-		display: inline-flex;
-		align-items: center;
-		color: var(--accent-text, var(--accent));
-		font-weight: var(--fw-semibold, 600);
+		display: flex;
+		align-self: stretch;
+		align-items: stretch;
+		margin-block: calc(-1 * var(--sp-1));
+	}
+	/* Looks like the plain word it replaces; only the arrow is new. */
+	.opener.plain {
+		position: relative;
+		z-index: 1;
+		margin-block: 0;
+	}
+	.opener.strong {
+		font-weight: var(--fw-semibold);
+	}
+	.opener.strong[data-tone='warn'] {
+		color: var(--warn);
+	}
+	.opener.strong[data-tone='danger'] {
+		color: var(--danger);
+	}
+	@media (pointer: coarse) {
+		.opener:not(.plain) {
+			min-height: 44px;
+		}
+		/* The touch area reaches past the bar, up over the transcript's edge and
+		   down into the composer's padding; the bar is drawn as before. */
+		.opener.plain {
+			--hit-up: 20px;
+			--hit-down: 6px;
+		}
+		.opener.plain:not(.strong) {
+			--hit-side: 8px;
+		}
 	}
 	.sep {
 		flex: none;

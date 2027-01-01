@@ -362,6 +362,7 @@ async fn fire<S: SessionsContext>(
             recover_auth,
             command_id: Some(command_id),
             turn_id: None,
+            prompt_id: None,
         },
     )
     .await;

@@ -17,6 +17,7 @@ import {
 	scheduledLaunchPatch,
 	spawnOutcomeFromEnd,
 	streamListPatch,
+	turnIdOf,
 	type AccountUsageEvent,
 	type CommandOutcome,
 	type FollowupFailed,
@@ -32,6 +33,7 @@ import {
 export type CommandResultEvent = { commandId: string; ok: boolean; error: string | null };
 import { CommandWaiters } from './commands';
 import { LivePrompts } from './prompts';
+import { LiveTexts } from './liveText';
 import { SessionStreams, type EchoChange, type StreamCb } from './stream';
 import { SpokenEchoes, type Handed } from './spoken';
 import { LiveSocket, type Status } from './socket.svelte';
@@ -41,6 +43,7 @@ import type { UnsentMessage } from './unsent';
 import { takeFromMessage } from '../drafts';
 import { StreamCatchUp } from './catchup';
 import { endpoints } from '../queries/endpoints';
+import { stuckOn } from '../guardRefusals';
 import { conversationCursor, rewindConversation } from '../queries/sessions';
 import { activeTraceparent } from '../telemetry';
 
@@ -48,6 +51,8 @@ export interface CctuiverseChangedEvent {
 	session_id: string | null;
 	room_id: string | null;
 }
+
+const CALLS_SETTLE_MS = 1500;
 
 const WAITING_FRAMES = new Set<ServerEvent['type']>([
 	'permission_request',
@@ -95,6 +100,7 @@ export class WsClient {
 			this.opened = true;
 			this.prompts.beginSync();
 			if (reconnect) this.markListDirty();
+			if (!this.attended) this.send({ type: 'present', present: false });
 			for (const id of this.subscribed.keys()) {
 				this.prompts.beginReplay(id);
 				if (reconnect) this.catchUp.begin(id, false);
@@ -103,6 +109,7 @@ export class WsClient {
 			// re-arm live-terminal watches so the daemon PTY stream resumes
 			for (const id of this.ptyWatched)
 				this.send({ type: 'watch_terminal', session_id: id, watch: true });
+			this.texts.rewatch();
 			this.delivery.redispatchParked();
 		},
 		onFrame: (raw) => this.onFrame(raw)
@@ -135,6 +142,12 @@ export class WsClient {
 		emitListPatch: (p) => this.listPatchCbs.emit(p),
 		markListDirty: () => this.markListDirty()
 	});
+	private texts = new LiveTexts((id, on) =>
+		this.send({ type: 'watch_text', session_id: id, watch: on })
+	);
+	/** The answers a session is writing. Watched only while a view follows them. */
+	onDrafts = this.texts.on.bind(this.texts);
+	draftOf = this.texts.was.bind(this.texts);
 	private commands = new CommandWaiters();
 	private delivery = new DeliveryTracker(this);
 	private spoken = new SpokenEchoes({
@@ -231,6 +244,10 @@ export class WsClient {
 				if (!this.catchUp.hold(sid, data)) this.ingestStream(sid, data);
 				break;
 			}
+			case 'text_delta': {
+				this.texts.delta(msg.session_id, msg.item_id, msg.delta);
+				break;
+			}
 			case 'pty_chunk': {
 				if (this.ptyCbs.has(msg.session_id)) this.ptyCbs.emit(msg.session_id, decodeBase64(msg.data));
 				break;
@@ -240,7 +257,11 @@ export class WsClient {
 				break;
 			}
 			case 'guard_step_state': {
+				const was = stuckOn(this.guardSteps.get(msg.session_id));
+				const now = stuckOn(msg.state);
 				this.guardSteps.set(msg.session_id, msg.state);
+				// Its row says what it is stuck on.
+				if (was?.call !== now?.call || was?.times !== now?.times) this.markListDirty();
 				break;
 			}
 			case 'message_ack': {
@@ -265,6 +286,7 @@ export class WsClient {
 				this.commands.settleSpawn(ev.session_id, spawnOutcomeFromEnd(ev.reason, ev.detail ?? null));
 				// An ended session no longer runs under its pod's guard; a resume re-reports the step.
 				this.guardSteps.clear(ev.session_id);
+				this.texts.end(ev.session_id);
 				this.sessionEndedCbs.emit(ev);
 				this.markListDirty();
 				break;
@@ -323,6 +345,16 @@ export class WsClient {
 				void this.queryClient?.invalidateQueries({ queryKey: qk.sessionsAll });
 				this.markListDirty();
 				break;
+			case 'lending_changed':
+				void this.queryClient?.invalidateQueries({ queryKey: qk.lending });
+				break;
+			case 'voice_calls_changed': {
+				const ask = () => void this.queryClient?.invalidateQueries({ queryKey: qk.voiceCalls });
+				ask();
+				// The server that answers may hear of it a moment later than ours.
+				setTimeout(ask, CALLS_SETTLE_MS);
+				break;
+			}
 			case 'cctuiverse_changed': {
 				const ev = { session_id: msg.session_id ?? null, room_id: msg.room_id ?? null };
 				this.cctuiverseCbs.emit(ev);
@@ -375,6 +407,8 @@ export class WsClient {
 
 	private ingestStream(sid: string, ev: AgentEvent) {
 		this.streams.appendEvent(sid, ev);
+		this.texts.settle(sid, ev);
+		this.delivery.arrived(sid, [turnIdOf(ev)]);
 		const patch = streamListPatch(sid, ev);
 		if (patch) this.listPatchCbs.emit(patch);
 	}
@@ -446,6 +480,15 @@ export class WsClient {
 	// changes and the 15s poll reconciles the rest.
 	private listPatchCbs = new Listeners<SessionListPatch>();
 	onListPatch = this.listPatchCbs.add;
+
+	/** A new socket counts as attended until it says otherwise. */
+	private attended = true;
+	/** Tells the server whether somebody is at this page. */
+	present(attended: boolean) {
+		if (attended === this.attended) return;
+		this.attended = attended;
+		this.send({ type: 'present', present: attended });
+	}
 
 	subscribe(id: string) {
 		const n = this.subscribed.get(id) ?? 0;
@@ -550,6 +593,7 @@ export class WsClient {
 
 	spokenHistory(id: string, events: readonly AgentEvent[]) {
 		this.spoken.history(id, events);
+		this.delivery.arrived(id, events.map(turnIdOf));
 	}
 
 	/** Start relaying a session's live terminal. Idempotent — the
@@ -634,7 +678,9 @@ export class WsClient {
 		askPicks?: number[][],
 		turnId?: string,
 		dictated?: boolean,
-		followup: SendFollowup = 'auto'
+		followup: SendFollowup = 'auto',
+		promptId?: string,
+		typed?: boolean
 	): boolean {
 		// Another tab may have signed somebody else in, on the cookie all tabs share.
 		if (!owner.holds()) return false;
@@ -645,8 +691,10 @@ export class WsClient {
 			followup,
 			...(clientMsgId ? { client_msg_id: clientMsgId } : {}),
 			...(askPicks ? { ask_picks: askPicks } : {}),
+			...(promptId ? { prompt_id: promptId } : {}),
 			...(turnId ? { turn_id: turnId } : {}),
 			...(dictated ? { dictated } : {}),
+			...(typed ? { typed } : {}),
 			...traced()
 		});
 	}
@@ -659,9 +707,11 @@ export class WsClient {
 		askPicks?: number[][],
 		turnId?: string,
 		dictated?: boolean,
-		followup?: SendFollowup
+		followup?: SendFollowup,
+		promptId?: string,
+		typed?: boolean
 	): boolean {
-		return this.delivery.trackedSend(sid, text, ts, askPicks, turnId, dictated, followup);
+		return this.delivery.trackedSend(sid, text, ts, askPicks, turnId, dictated, followup, promptId, typed);
 	}
 
 	restoreSend(sid: string, ts: number, message: UnsentMessage) {
@@ -674,6 +724,10 @@ export class WsClient {
 
 	cancelSend(sid: string, ts: number) {
 		this.delivery.cancelSend(sid, ts);
+	}
+
+	stopSending(sid: string, reason: string) {
+		this.delivery.stopSending(sid, reason);
 	}
 
 	clearDelivery(sid: string) {

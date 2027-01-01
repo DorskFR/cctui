@@ -7,6 +7,8 @@
 //! hostile page must not be able to plant one unseen. An agent never sets an
 //! item's reach or dispatch opt-in.
 
+use std::collections::HashSet;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -21,8 +23,10 @@ use crate::routes::context::targets::{self, Targets};
 use crate::routes::context::{
     ContextItem, ContextItemSpec, ContextMatch, KINDS, approval_title, attach_memories, cap,
     clean_name, clean_spec, count_for_user, db_err, insert, list_for_user, list_shared_rules,
-    ownership, propose, shown_title, spec_of, update,
+    on_machine, ownership, propose, shown_title, spec_of, update,
 };
+use cctui_server_kernel::isolation::APART;
+use cctui_server_kernel::machines_apart;
 
 pub const SAVES_PER_HOUR: i64 = 20;
 pub const MAX_ITEMS_PER_USER: i64 = 200;
@@ -109,13 +113,22 @@ pub async fn context_tool<S: SessionsContext>(
     Json(req): Json<ContextToolRequest>,
 ) -> Result<Json<ContextToolResponse>, AppError> {
     let owner = calling_owner(&state, &headers, &session_id).await?;
+    let border = Border::of(state.pool(), owner, &session_id).await?;
     let out = match req.action.as_str() {
-        "list" => list(&state, owner, &req).await?,
-        "show" => show(&state, owner, &req).await?,
-        "save" => save(&state, owner, &session_id, &req).await?,
+        "list" => list(&state, owner, &border, &req).await?,
+        "show" => show(&state, owner, &border, &req).await?,
+        "save" => save(&state, owner, &session_id, &border, &req).await?,
         "attach" => {
             if req.names.iter().all(|n| n.trim().is_empty()) {
                 return Err(bad("names is required: the memories to attach"));
+            }
+            let items = list_for_user(state.pool(), owner).await?;
+            let out_of_reach = |name: &String| {
+                let name = name.trim().to_ascii_lowercase();
+                items.iter().any(|i| i.kind == "memory" && i.name == name && !border.shows(i))
+            };
+            if req.names.iter().any(out_of_reach) {
+                return Err(AppError::forbidden(APART));
             }
             let (path, done) = attach_memories(&state, &session_id, owner, &req.names).await?;
             ContextToolResponse {
@@ -130,6 +143,114 @@ pub async fn context_tool<S: SessionsContext>(
     Ok(Json(out))
 }
 
+/// What the agent of a session may know of its person's items while a machine is kept to itself.
+///
+/// What a person wrote, or approved, passes: only an agent's words must not cross.
+#[derive(Default)]
+struct Border {
+    here: Option<String>,
+    /// The session's machine, when that one is kept to itself.
+    home: Option<Uuid>,
+    /// The machines kept to themselves.
+    isolated: HashSet<String>,
+    /// Items whose text is that of an agent on the other side.
+    written_there: HashSet<Uuid>,
+    /// Those with a proposal of one.
+    proposed_there: HashSet<Uuid>,
+}
+
+impl Border {
+    #[tracing::instrument(target = "otel", skip_all, fields(user_id = %owner, session_id = %session_id))]
+    async fn of(pool: &sqlx::PgPool, owner: Uuid, session_id: &str) -> sqlx::Result<Self> {
+        let isolated: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM machines WHERE isolated").fetch_all(pool).await?;
+        if isolated.is_empty() {
+            return Ok(Self::default());
+        }
+        let here: Option<Uuid> =
+            sqlx::query_scalar("SELECT machine_uuid FROM sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(pool)
+                .await?;
+        // A version somebody saved or approved is theirs, whoever proposed it.
+        let across: Vec<(Uuid, bool, bool)> = sqlx::query_as(concat!(
+            "SELECT c.id, \
+                    COALESCE(CASE WHEN r.item_id IS NULL THEN c.updated_by_session \
+                                  WHEN r.by_user IS NULL THEN r.by_session END IS NOT NULL AND ",
+            machines_apart!("$2::uuid", "w.machine_uuid"),
+            ", false), \
+                    COALESCE(c.pending IS NOT NULL AND c.updated_by_session IS NOT NULL AND ",
+            machines_apart!("$2::uuid", "p.machine_uuid"),
+            ", false) \
+               FROM context_items c \
+               LEFT JOIN context_item_revisions r ON r.item_id = c.id AND r.version = c.version \
+               LEFT JOIN sessions w ON w.id = CASE WHEN r.item_id IS NULL \
+                                                   THEN c.updated_by_session ELSE r.by_session END \
+               LEFT JOIN sessions p ON p.id = c.updated_by_session \
+              WHERE c.user_id = $1",
+        ))
+        .bind(owner)
+        .bind(here)
+        .fetch_all(pool)
+        .await?;
+        let of = |which: fn(&(Uuid, bool, bool)) -> bool| {
+            across.iter().filter(|row| which(row)).map(|row| row.0).collect()
+        };
+        Ok(Self {
+            here: here.map(|id| id.to_string()),
+            home: here.filter(|id| isolated.contains(id)),
+            isolated: isolated.iter().map(Uuid::to_string).collect(),
+            written_there: of(|row| row.1),
+            proposed_there: of(|row| row.2),
+        })
+    }
+
+    fn shows(&self, item: &ContextItem) -> bool {
+        let mut named = item.match_.machines.iter().chain(&item.match_.group_machines).peekable();
+        let kept_there = named.peek().is_some() && named.all(|id| self.isolated.contains(id));
+        let reaches =
+            on_machine(&item.match_, self.here.as_deref()) || self.home.is_none() && !kept_there;
+        reaches && !self.written_there.contains(&item.id)
+    }
+
+    /// The item a save under that name is about.
+    fn existing<'a>(
+        &self,
+        items: &'a [ContextItem],
+        kind: &str,
+        name: &str,
+    ) -> Result<Option<&'a ContextItem>, AppError> {
+        let existing = items.iter().find(|i| i.kind == kind && i.name == name);
+        let there = |i: &ContextItem| !self.shows(i) || self.proposed_there.contains(&i.id);
+        if existing.is_some_and(there) { Err(AppError::forbidden(APART)) } else { Ok(existing) }
+    }
+
+    /// The items of `items` it shows, without what an agent on the other side proposes for them.
+    fn shown(&self, items: Vec<ContextItem>) -> Vec<ContextItem> {
+        let without = |mut item: ContextItem| {
+            if self.proposed_there.contains(&item.id) {
+                item.pending = None;
+            }
+            item
+        };
+        items.into_iter().filter(|item| self.shows(item)).map(without).collect()
+    }
+}
+
+/// What an isolated machine saves reaches that machine alone.
+fn only_at(home: Uuid, m: &ContextMatch) -> ContextMatch {
+    ContextMatch {
+        machines: vec![home.to_string()],
+        paths: m.paths.clone(),
+        labels: m.labels.clone(),
+        adapters: m.adapters.clone(),
+        ..ContextMatch::default()
+    }
+}
+
+const REACHES_OTHERS: &str = "this session's machine is kept to itself, and that item reaches \
+     other machines too: it can't be changed from here. Save under another name, for this machine.";
+
 fn known_kind(kind: &str) -> Result<(), AppError> {
     if KINDS.contains(&kind) { Ok(()) } else { Err(bad("kind must be memory, prompt or rule")) }
 }
@@ -138,13 +259,14 @@ fn known_kind(kind: &str) -> Result<(), AppError> {
 async fn list<S: SessionsContext>(
     state: &S,
     owner: Uuid,
+    border: &Border,
     req: &ContextToolRequest,
 ) -> Result<ContextToolResponse, AppError> {
     let kind = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty());
     if let Some(kind) = kind {
         known_kind(kind)?;
     }
-    let items = list_for_user(state.pool(), owner).await?;
+    let items = border.shown(list_for_user(state.pool(), owner).await?);
     let targets = Targets::load(state.pool(), owner).await?;
     Ok(ContextToolResponse {
         items: items
@@ -160,18 +282,19 @@ async fn list<S: SessionsContext>(
 async fn show<S: SessionsContext>(
     state: &S,
     owner: Uuid,
+    border: &Border,
     req: &ContextToolRequest,
 ) -> Result<ContextToolResponse, AppError> {
     let kind = req.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()).unwrap_or("memory");
     known_kind(kind)?;
     let name = clean_name(req.name.as_deref().unwrap_or_default())?;
-    let items = list_for_user(state.pool(), owner).await?;
+    let items = border.shown(list_for_user(state.pool(), owner).await?);
     let shared =
         if kind == "rule" { list_shared_rules(state.pool(), owner).await? } else { Vec::new() };
     let item = items
         .iter()
         .chain(&shared)
-        .find(|i| i.kind == kind && i.name == name)
+        .find(|i| i.kind == kind && i.name == name && border.shows(i))
         .ok_or_else(|| AppError::not_found(format!("no {kind} named `{name}`")))?;
     let targets = Targets::load(state.pool(), owner).await?;
     Ok(ContextToolResponse {
@@ -233,6 +356,7 @@ async fn save<S: SessionsContext>(
     state: &S,
     owner: Uuid,
     session_id: &str,
+    border: &Border,
     req: &ContextToolRequest,
 ) -> Result<ContextToolResponse, AppError> {
     let kind = req.kind.as_deref().map(str::trim).unwrap_or_default();
@@ -257,7 +381,7 @@ async fn save<S: SessionsContext>(
         ownership::launch_scope(state.pool(), session_id).await.is_some_and(|s| s.dispatched);
     let needs_approval = kind == "rule" || dispatched;
     let items = list_for_user(state.pool(), owner).await?;
-    let existing = items.iter().find(|i| i.kind == kind && i.name == name);
+    let existing = border.existing(&items, kind, &name)?;
     let targets = Targets::load(state.pool(), owner).await?;
     let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
 
@@ -275,6 +399,9 @@ async fn save<S: SessionsContext>(
             }
             let mut match_ = req.match_.clone().unwrap_or_default();
             hold_agent_reach(&ContextMatch::default(), &mut match_)?;
+            if let Some(home) = border.home {
+                match_ = only_at(home, &match_);
+            }
             let spec = clean_spec(ContextItemSpec {
                 kind: kind.to_owned(),
                 name: name.clone(),
@@ -301,6 +428,12 @@ async fn save<S: SessionsContext>(
         }
         (mode, Some(existing)) => {
             let mut next = edited_spec(existing, mode, req, &date, needs_approval);
+            if let Some(home) = border.home {
+                if existing.match_ != only_at(home, &existing.match_) {
+                    return Err(AppError::forbidden(REACHES_OTHERS));
+                }
+                next.match_ = only_at(home, &next.match_);
+            }
             hold_agent_reach(&existing.match_, &mut next.match_)?;
             let next = clean_spec(next)?;
             targets::refuse_foreign_machines(state.pool(), owner, &next.match_).await?;
@@ -357,7 +490,7 @@ async fn file_approval_card<S: SessionsContext>(state: &S, session_id: &str, ite
             kind = item.kind
         )),
         kind: UserActionKind::Decision,
-        blocking: false,
+        ..Default::default()
     };
     match state.user_actions_add(session_id, &req).await {
         Ok(result) => {

@@ -70,6 +70,43 @@ async fn event_rows(pool: &PgPool, lane: Uuid) -> Vec<(String, i32, Option<Uuid>
     .unwrap()
 }
 
+/// The page shows a tapped answer as sent, so it goes in as a typed message does.
+#[tokio::test]
+async fn a_tapped_answer_waits_for_no_turn_but_for_an_open_prompt() {
+    let Some(pool) = pool("inbox_answer_in_a_turn").await else { return };
+    let (lane, sid) = lane_with_events(&pool, "answer-in-a-turn", &["a webhook"]).await;
+    exec(
+        &pool,
+        "UPDATE sessions SET tempo = 'active', agent_state = 'working' WHERE id = $1",
+        &sid,
+    )
+    .await;
+    assert!(!claimable(&pool, lane).await, "a webhook waits for the turn");
+    sqlx::query(
+        "INSERT INTO inbox_events (lane_id, user_id, source, body, payload, batch_id) \
+         SELECT id, user_id, 'human', 'yes', \
+                '{\"kind\": \"scheduled_message\", \"origin\": \"user_action\"}'::jsonb, \
+                gen_random_uuid() \
+         FROM inbox_lanes WHERE id = $1",
+    )
+    .bind(lane)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    exec(&pool, OPENS_A_PROMPT, &sid).await;
+    assert!(!claimable(&pool, lane).await, "typed into a prompt, it would answer that one");
+    exec(&pool, CLOSES_IT, &sid).await;
+    exec(&pool, "UPDATE sessions SET soft_limit_reason = 'usage' WHERE id = $1", &sid).await;
+    assert!(!claimable(&pool, lane).await, "the account takes nothing now");
+    exec(&pool, "UPDATE sessions SET soft_limit_reason = NULL WHERE id = $1", &sid).await;
+
+    assert!(claimable(&pool, lane).await, "the answer goes into the running turn");
+    let taken = claim_batch(&pool, lane).await.unwrap();
+    let bodies: Vec<&str> = taken.iter().map(|e| e.body.as_str()).collect();
+    assert_eq!(bodies, ["yes"], "and takes nothing along that has to wait");
+}
+
 #[tokio::test]
 async fn two_concurrent_lane_claims_have_one_winner() {
     let Some(pool) = pool("inbox_claim_race").await else { return };
@@ -117,6 +154,9 @@ const SAYS: &str = "INSERT INTO stream_events (session_id, event_type, turn_id, 
      VALUES ($1, 'message', gen_random_uuid(), '{\"role\": \"assistant\", \"text\": \"Shall I go on?\"}')";
 const CALLS_A_TOOL: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
      VALUES ($1, 'tool_use', '{}'::jsonb)";
+const FINISHES_A_TURN: &str = "INSERT INTO stream_events (session_id, event_type, turn_id, payload) \
+     VALUES ($1, 'message', gen_random_uuid(), \
+             '{\"role\":\"turn_annotation\",\"annotation\":\"turn_duration\"}')";
 const OPENS_A_PROMPT: &str = "INSERT INTO open_prompts (session_id, kind, request_id, event) \
      VALUES ($1, 'question', '', '{}'::jsonb)";
 const CLOSES_IT: &str = "DELETE FROM open_prompts WHERE session_id = $1";
@@ -175,6 +215,105 @@ async fn a_question_holds_a_webhook_but_not_the_users_message_or_the_agents_wake
         .await;
     assert!(claimable(&pool, lane).await, "the question was answered");
     assert_eq!(claim_batch(&pool, lane).await.unwrap()[0].body, "ticket moved");
+}
+
+#[tokio::test]
+async fn a_wake_waits_if_a_turn_starts_after_the_lane_was_claimed() {
+    let Some(pool) = pool("inbox_turn_after_lane_claim").await else { return };
+    let (lane, sid) = lane_with_events(&pool, "turn-after-lane-claim", &[]).await;
+    queue_the_users_message_and_a_wake(&pool, lane, &sid).await;
+    exec(&pool, "UPDATE sessions SET tempo = 'idle', agent_state = 'working' WHERE id = $1", &sid)
+        .await;
+    exec(&pool, FINISHES_A_TURN, &sid).await;
+    let lanes = claim_lanes(&pool, 1, only(lane)).await.unwrap();
+    assert_eq!(lanes.len(), 1, "the previous turn is over");
+
+    exec(&pool, "UPDATE sessions SET tempo = 'active' WHERE id = $1", &sid).await;
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty(), "a new turn is running");
+    exec(&pool, "UPDATE sessions SET status = 'inactive' WHERE id = $1", &sid).await;
+    release_lane(&pool, lane, lanes[0].claim_token).await.unwrap();
+    assert!(!claimable(&pool, lane).await, "an inactive session can still be mid-turn");
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
+
+    exec(&pool, "UPDATE sessions SET status = 'active', tempo = 'idle' WHERE id = $1", &sid).await;
+    exec(&pool, CALLS_A_TOOL, &sid).await;
+    assert!(!claimable(&pool, lane).await, "idle between tools is not a turn end");
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
+    exec(&pool, FINISHES_A_TURN, &sid).await;
+    exec(&pool, OPENS_A_PROMPT, &sid).await;
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty(), "a prompt is open");
+    exec(&pool, CLOSES_IT, &sid).await;
+    assert!(event_rows(&pool, lane).await.iter().all(|(s, a, _)| s == "pending" && *a == 0));
+    assert_eq!(claim_batch(&pool, lane).await.unwrap()[0].source, "human");
+    assert_eq!(claim_batch(&pool, lane).await.unwrap()[0].source, "timer");
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
+}
+
+/// A turn that is interrupted, fails or dies has no `turn_duration`. Nothing may wait for it.
+#[tokio::test]
+async fn a_turn_without_an_end_holds_nothing_for_ever() {
+    const INTERRUPTS: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
+         VALUES ($1, 'message', \
+             '{\"role\": \"system_marker\", \"text\": \"[Request interrupted by user for tool use]\"}')";
+    const FAILS: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
+         VALUES ($1, 'message', '{\"role\": \"assistant\", \"text\": \"API Error: 500\"}')";
+    const LATER: &str = "UPDATE stream_events SET created_at = now() - interval '3 minutes' \
+         WHERE session_id = $1";
+    const MUCH_LATER: &str = "WITH old AS (UPDATE stream_events \
+             SET created_at = now() - interval '11 minutes' WHERE session_id = $1) \
+         UPDATE sessions SET last_heartbeat = now() - interval '11 minutes' WHERE id = $1";
+    const CALLS_ANOTHER: &str = "INSERT INTO stream_events (session_id, event_type, payload) \
+         VALUES ($1, 'tool_use', '{\"tool\": \"Bash\"}')";
+    const IDLE: &str = "UPDATE sessions SET tempo = 'idle', agent_state = 'working' WHERE id = $1";
+    const ACTIVE: &str =
+        "UPDATE sessions SET tempo = 'active', agent_state = 'working' WHERE id = $1";
+    const AWAY: &str = "UPDATE sessions SET status = 'inactive', tempo = 'idle', \
+         agent_state = 'working' WHERE id = $1";
+    const AWAY_ACTIVE: &str = "UPDATE sessions SET status = 'inactive', tempo = 'active', \
+         agent_state = 'working' WHERE id = $1";
+    let Some(pool) = pool("inbox_turn_without_end").await else { return };
+    let cases = [
+        ("interrupted", IDLE, INTERRUPTS, None),
+        ("interrupted-first-turn", ACTIVE, INTERRUPTS, Some(LATER)),
+        ("failed", IDLE, FAILS, Some(LATER)),
+        ("died-idle", AWAY, CALLS_ANOTHER, Some(LATER)),
+        ("killed", ACTIVE, CALLS_ANOTHER, Some(MUCH_LATER)),
+        ("died-active", AWAY_ACTIVE, CALLS_ANOTHER, Some(MUCH_LATER)),
+    ];
+    for (name, state, last, later) in cases {
+        let (lane, sid) = lane_with_events(&pool, name, &[]).await;
+        queue_the_users_message_and_a_wake(&pool, lane, &sid).await;
+        exec(&pool, state, &sid).await;
+        exec(&pool, CALLS_A_TOOL, &sid).await;
+        assert!(!claimable(&pool, lane).await, "{name}: the turn runs");
+        exec(&pool, last, &sid).await;
+        if let Some(later) = later {
+            assert!(!claimable(&pool, lane).await, "{name}: it may still run");
+            exec(&pool, later, &sid).await;
+        }
+        assert!(claimable(&pool, lane).await, "{name}: the turn is over");
+        assert!(!claim_batch(&pool, lane).await.unwrap().is_empty(), "{name}");
+    }
+}
+
+/// A question sends no events while it waits, so its session goes inactive and looks cut off.
+#[tokio::test]
+async fn an_open_prompt_holds_everything_however_long_it_waits() {
+    const QUIET: &str = "WITH old AS (UPDATE stream_events \
+             SET created_at = now() - interval '3 hours' WHERE session_id = $1) \
+         UPDATE sessions SET status = 'inactive', tempo = 'blocked', agent_state = 'blocked', \
+             last_heartbeat = now() - interval '3 hours' WHERE id = $1";
+    let Some(pool) = pool("inbox_quiet_prompt").await else { return };
+    let (lane, sid) = lane_with_events(&pool, "quiet-prompt", &["a webhook"]).await;
+    queue_the_users_message_and_a_wake(&pool, lane, &sid).await;
+    exec(&pool, CALLS_A_TOOL, &sid).await;
+    exec(&pool, OPENS_A_PROMPT, &sid).await;
+    exec(&pool, QUIET, &sid).await;
+    assert!(!claimable(&pool, lane).await, "it would dismiss the question");
+    assert!(claim_batch(&pool, lane).await.unwrap().is_empty());
+
+    exec(&pool, CLOSES_IT, &sid).await;
+    assert!(claimable(&pool, lane).await, "answered: nothing is lost");
 }
 
 #[tokio::test]

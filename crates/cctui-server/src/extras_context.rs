@@ -55,6 +55,9 @@ impl BlobsHooks for AppState {
 }
 
 impl SessionsHooks for AppState {
+    fn plugin_changed(&self, id: &str) {
+        cctui_server_sessions::lending::plugin_changed(self, id);
+    }
     async fn renderable_rows(
         &self,
         pool: &PgPool,

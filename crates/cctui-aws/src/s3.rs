@@ -9,6 +9,8 @@ use crate::sigv4::{self, Request, Scope, UNSIGNED_PAYLOAD};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TIMEOUT: Duration = Duration::from_mins(1);
+/// A streamed object may be large and its other end slow.
+const STREAM_TIMEOUT: Duration = Duration::from_hours(1);
 const MAX_KEY_BYTES: usize = 1024;
 
 pub struct S3Client {
@@ -97,6 +99,176 @@ impl S3Client {
         }
     }
 
+    /// Opens an upload in parts. It stays, with every part it was given, until it
+    /// is completed or aborted.
+    pub async fn create_multipart(&self, key: &str) -> anyhow::Result<String> {
+        let body = self.multipart(Method::POST, key, "uploads=", String::new()).await?;
+        xml_element(&body, "UploadId")
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("s3 POST {key}: no upload id"))
+    }
+
+    /// Stores one part, of `size` bytes, as it arrives, never holding it.
+    /// Yields its tag.
+    pub async fn upload_part<S, E>(
+        &self,
+        key: &str,
+        upload: &str,
+        part: u32,
+        size: u64,
+        body: S,
+    ) -> anyhow::Result<String>
+    where
+        S: futures_util::Stream<Item = Result<Vec<u8>, E>> + Send + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>> + 'static,
+    {
+        let query = format!("partNumber={part}&uploadId={}", sigv4::uri_encode(upload, false));
+        let path = self.object_path(key)?;
+        let resp = self
+            .signed(Method::PUT, &path, &query, UNSIGNED_PAYLOAD, None)
+            .header(reqwest::header::CONTENT_LENGTH, size)
+            .timeout(STREAM_TIMEOUT)
+            .body(reqwest::Body::wrap_stream(body))
+            .send()
+            .await
+            .map_err(|e| transport("PUT", key, e))?;
+        if !resp.status().is_success() {
+            return Err(failure(resp, "PUT", key).await);
+        }
+        resp.headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|tag| tag.to_str().ok())
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("s3 PUT {key}: part without a tag"))
+    }
+
+    /// Makes one object of the parts, which have to be in order.
+    pub async fn complete_multipart(
+        &self,
+        key: &str,
+        upload: &str,
+        parts: &[(u32, String)],
+    ) -> anyhow::Result<()> {
+        use fmt::Write as _;
+        let mut body = String::from("<CompleteMultipartUpload>");
+        for (number, tag) in parts {
+            let tag = tag.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+            let _ =
+                write!(body, "<Part><PartNumber>{number}</PartNumber><ETag>{tag}</ETag></Part>");
+        }
+        body.push_str("</CompleteMultipartUpload>");
+        let query = format!("uploadId={}", sigv4::uri_encode(upload, false));
+        self.multipart(Method::POST, key, &query, body).await.map(drop)
+    }
+
+    /// Removes an unfinished upload and its parts. One that is gone already
+    /// counts as aborted.
+    pub async fn abort_multipart(&self, key: &str, upload: &str) -> anyhow::Result<()> {
+        let query = format!("uploadId={}", sigv4::uri_encode(upload, false));
+        let path = self.object_path(key)?;
+        let resp = self
+            .signed(Method::DELETE, &path, &query, UNSIGNED_PAYLOAD, None)
+            .send()
+            .await
+            .map_err(|e| transport("DELETE", key, e))?;
+        if resp.status().is_success() || resp.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(failure(resp, "DELETE", key).await)
+    }
+
+    /// Up to 1000 unfinished uploads under `prefix`.
+    pub async fn list_multipart(&self, prefix: &str) -> anyhow::Result<Vec<UnfinishedUpload>> {
+        let query = format!("prefix={}&uploads=", sigv4::uri_encode(prefix, false));
+        let path = sigv4::s3_canonical_uri(&format!("/{}", self.bucket));
+        let resp = self.request(Method::GET, &path, &query, None, "LIST", prefix).await?;
+        if !resp.status().is_success() {
+            return Err(failure(resp, "LIST", prefix).await);
+        }
+        let body = resp.text().await.map_err(|e| transport("LIST", prefix, e))?;
+        parse_unfinished(&body)
+            .ok_or_else(|| anyhow::anyhow!("s3 LIST {prefix}: unreadable list of uploads"))
+    }
+
+    fn object_path(&self, key: &str) -> anyhow::Result<String> {
+        check_key(key)?;
+        Ok(sigv4::s3_canonical_uri(&format!("/{}/{key}", self.bucket)))
+    }
+
+    /// Sends a request about an upload as a whole; the answer may be a failure
+    /// in spite of its 200.
+    async fn multipart(
+        &self,
+        method: Method,
+        key: &str,
+        query: &str,
+        body: String,
+    ) -> anyhow::Result<String> {
+        let path = self.object_path(key)?;
+        let op = method.as_str().to_owned();
+        let resp = self
+            .signed(method, &path, query, &sha256_hex(body.as_bytes()), None)
+            .header(reqwest::header::CONTENT_LENGTH, body.len())
+            .timeout(STREAM_TIMEOUT)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| transport(&op, key, e))?;
+        if !resp.status().is_success() {
+            return Err(failure(resp, &op, key).await);
+        }
+        let body = resp.text().await.map_err(|e| transport(&op, key, e))?;
+        anyhow::ensure!(
+            !body.contains("<Error>"),
+            "s3 {op} {key}: {}",
+            xml_code(&body).unwrap_or("failed")
+        );
+        Ok(body)
+    }
+
+    /// Copies an object inside the bucket; the bytes never leave the store.
+    pub async fn copy_object(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        check_key(from)?;
+        check_key(to)?;
+        let source = sigv4::s3_canonical_uri(&format!("/{}/{from}", self.bucket));
+        let path = sigv4::s3_canonical_uri(&format!("/{}/{to}", self.bucket));
+        let resp = self
+            .signed(Method::PUT, &path, "", UNSIGNED_PAYLOAD, Some(&source))
+            .header(reqwest::header::CONTENT_LENGTH, 0)
+            .timeout(STREAM_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| transport("COPY", to, e))?;
+        if !resp.status().is_success() {
+            return Err(failure(resp, "COPY", to).await);
+        }
+        // S3 may answer 200 and report the failure in the body.
+        let body = resp.text().await.map_err(|e| transport("COPY", to, e))?;
+        anyhow::ensure!(
+            !body.contains("<Error>"),
+            "s3 COPY {to}: {}",
+            xml_code(&body).unwrap_or("failed")
+        );
+        Ok(())
+    }
+
+    /// An object to be read piece by piece.
+    pub async fn open_object(&self, key: &str) -> anyhow::Result<Option<ObjectBody>> {
+        check_key(key)?;
+        let path = sigv4::s3_canonical_uri(&format!("/{}/{key}", self.bucket));
+        let resp = self
+            .signed(Method::GET, &path, "", UNSIGNED_PAYLOAD, None)
+            .timeout(STREAM_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| transport("GET", key, e))?;
+        match resp.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => Ok(Some(ObjectBody { resp, key: key.to_owned() })),
+            _ => Err(failure(resp, "GET", key).await),
+        }
+    }
+
     pub async fn head_object(&self, key: &str) -> anyhow::Result<Option<u64>> {
         let resp = self.send(Method::HEAD, key, None).await?;
         match resp.status() {
@@ -173,7 +345,23 @@ impl S3Client {
         key: &str,
     ) -> anyhow::Result<reqwest::Response> {
         let payload_hash = body.map_or(UNSIGNED_PAYLOAD, |(_, hash)| hash);
-        let headers = [("x-amz-content-sha256", payload_hash)];
+        let mut builder = self.signed(method, path, query, payload_hash, None);
+        if let Some((bytes, _)) = body {
+            builder = builder.body(bytes.to_vec());
+        }
+        builder.send().await.map_err(|e| transport(op, key, e))
+    }
+
+    fn signed(
+        &self,
+        method: Method,
+        path: &str,
+        query: &str,
+        payload_hash: &str,
+        copy_source: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut headers = vec![("x-amz-content-sha256", payload_hash)];
+        headers.extend(copy_source.map(|source| ("x-amz-copy-source", source)));
         let req = Request {
             method: method.as_str(),
             host: &self.host,
@@ -190,15 +378,28 @@ impl S3Client {
         } else {
             format!("{}{path}?{query}", self.origin)
         };
-        let mut builder =
-            self.http.request(method, url).header("x-amz-content-sha256", payload_hash);
+        let mut builder = self.http.request(method, url);
+        for (k, v) in headers {
+            builder = builder.header(k, v);
+        }
         for (k, v) in signed {
             builder = builder.header(k, v);
         }
-        if let Some((bytes, _)) = body {
-            builder = builder.body(bytes.to_vec());
-        }
-        builder.send().await.map_err(|e| transport(op, key, e))
+        builder
+    }
+}
+
+/// The body of an object, handed out in the pieces it arrives in.
+#[derive(Debug)]
+pub struct ObjectBody {
+    resp: reqwest::Response,
+    key: String,
+}
+
+impl ObjectBody {
+    pub async fn chunk(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+        let chunk = self.resp.chunk().await.map_err(|e| transport("GET", &self.key, e))?;
+        Ok(chunk.map(|c| c.to_vec()))
     }
 }
 
@@ -206,6 +407,35 @@ impl S3Client {
 pub struct ListedObject {
     pub key: String,
     pub last_modified: SystemTime,
+}
+
+/// An upload in parts that was neither completed nor aborted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedUpload {
+    pub key: String,
+    pub id: String,
+    pub initiated: SystemTime,
+}
+
+fn parse_unfinished(xml: &str) -> Option<Vec<UnfinishedUpload>> {
+    if !xml.contains("<ListMultipartUploadsResult") {
+        return None;
+    }
+    let mut uploads = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Upload>") {
+        let tail = &rest[start + "<Upload>".len()..];
+        let end = tail.find("</Upload>")?;
+        let entry = &tail[..end];
+        let initiated = chrono::DateTime::parse_from_rfc3339(xml_element(entry, "Initiated")?);
+        uploads.push(UnfinishedUpload {
+            key: xml_unescape(xml_element(entry, "Key")?)?,
+            id: xml_unescape(xml_element(entry, "UploadId")?)?,
+            initiated: initiated.ok()?.into(),
+        });
+        rest = &tail[end..];
+    }
+    Some(uploads)
 }
 
 fn parse_listing(xml: &str) -> Option<Vec<ListedObject>> {

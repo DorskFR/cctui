@@ -67,6 +67,8 @@ async function personOf(res: Response): Promise<string | null> {
  */
 class Auth {
 	cfAccessOnly = $state(false);
+	/** The last token tried was an admin token that left `CCTUI_ADMIN_TOKENS`. */
+	adminTokenDropped = $state(false);
 	cfAccessError = $state<AccessError | null>(null);
 	/** Whether the cookie session is currently valid. */
 	isAuthed = $state<boolean>(false);
@@ -152,6 +154,8 @@ class Auth {
 			await this.#signedIn();
 			await refreshCapabilities();
 		}
+		this.adminTokenDropped =
+			res.status === 401 && (await res.json().catch(() => null))?.code === 'admin_token_dropped';
 		this.isAuthed = res.ok;
 		return res.ok;
 	}

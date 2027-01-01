@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 use anyhow::{Context, Result};
 use landlock::{
     ABI, Access, AccessFs, BitFlags, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
-    path_beneath_rules,
+    Scope, path_beneath_rules,
 };
 
 /// Target Landlock ABI: V5 is the first with `LANDLOCK_ACCESS_FS_IOCTL_DEV`.
@@ -34,6 +34,13 @@ impl Outcome {
             Self::Partial { abi } => format!("V{abi} (partially-enforced)"),
             Self::Unavailable => "unavailable".to_string(),
         }
+    }
+
+    /// Whether signals stay inside. Only a kernel with every part of the rule set does that: the
+    /// signal scope (Linux 6.12) is the newest of them.
+    #[must_use]
+    pub const fn keeps_signals_inside(self) -> bool {
+        matches!(self, Self::Fully { .. })
     }
 
     #[must_use]
@@ -93,6 +100,9 @@ pub fn apply_with(
     let mut ruleset = Ruleset::default()
         .handle_access(AccessFs::from_all(TARGET_ABI))
         .context("landlock: handle_access")?
+        // A nonroot worker shares its uid with the workflow guard outside, and could kill it.
+        .scope(Scope::Signal)
+        .context("landlock: scope")?
         .create()
         .context("landlock: create ruleset")?;
     for grant in plan(ro, rw, exec_rw, guard_exec) {

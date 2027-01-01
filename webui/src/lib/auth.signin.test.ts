@@ -60,6 +60,15 @@ describe('token sign-in', () => {
 		expect(auth.isAuthed).toBe(false);
 	});
 
+	it('knows an admin token that left the configuration from a wrong one', async () => {
+		const dropped = () => Response.json({ code: 'admin_token_dropped' }, { status: 401 });
+		for (const [answer, known] of [[dropped, true], [refused, false]] as const) {
+			apiFetch.mockResolvedValueOnce(answer());
+			expect(await auth.login('old')).toBe(false);
+			expect(auth.adminTokenDropped).toBe(known);
+		}
+	});
+
 	it('reads them again after signing out and back in', async () => {
 		apiFetch.mockImplementation(async () => ok());
 		await auth.login('first');

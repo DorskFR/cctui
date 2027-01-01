@@ -44,11 +44,25 @@ fn ended_turn_in(tail: &str) -> Option<String> {
     duration.flatten()
 }
 
+/// Whether the last main-chain answer is Claude Code's note of an API error,
+/// such as a usage limit: the turn is over, its work is not.
+fn failed_in(tail: &str) -> bool {
+    tail.lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|v| {
+            v.get("type").and_then(Value::as_str) == Some("assistant")
+                && v.get("isSidechain").and_then(Value::as_bool) != Some(true)
+        })
+        .is_some_and(|v| v.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true))
+}
+
 /// The transcript as last read, so an unchanged file is not read again.
 pub(super) struct TranscriptRead {
     modified: SystemTime,
     len: u64,
     turn: Option<String>,
+    failed: bool,
 }
 
 fn ended_turn(path: &Path, now: SystemTime, last: &mut Option<TranscriptRead>) -> Option<String> {
@@ -64,8 +78,10 @@ fn ended_turn(path: &Path, now: SystemTime, last: &mut Option<TranscriptRead>) -
         return read.turn.clone();
     }
     let (bytes, _) = super::super::transcript::read_tail(path, TAIL_BYTES).ok()?;
-    let turn = ended_turn_in(&String::from_utf8_lossy(&bytes));
-    *last = Some(TranscriptRead { modified, len: meta.len(), turn: turn.clone() });
+    let tail = String::from_utf8_lossy(&bytes);
+    let turn = ended_turn_in(&tail);
+    let failed = failed_in(&tail);
+    *last = Some(TranscriptRead { modified, len: meta.len(), turn: turn.clone(), failed });
     turn
 }
 
@@ -100,6 +116,31 @@ impl Driver {
             crate::adapters::turn_end::emit(&self.events, local_id).await;
         }
         reads_busy(job)
+    }
+
+    /// Whether `job` has nothing left to do although the roster says `working`:
+    /// after a short turn that word can stay for good. The worker's own entry
+    /// tells it from one that waits for somebody or for a background task, the
+    /// transcript from one an API error stopped.
+    pub(super) fn rests(&mut self, job: &LiveSnapshot, local_id: &str) -> bool {
+        if job.tempo.as_deref() != Some("idle")
+            || !matches!(job.state.as_deref(), Some("working" | "running"))
+            || self.lanes.is_busy(local_id)
+        {
+            return false;
+        }
+        let quiet = i64::try_from(QUIET.as_millis()).unwrap_or(i64::MAX);
+        let settled = self
+            .registered
+            .get(&job.short)
+            .and_then(|r| r.idle_since)
+            .is_some_and(|since| chrono::Utc::now().timestamp_millis() - since >= quiet);
+        let Some(location) = self.transcript_locations.get(&job.short).filter(|_| settled) else {
+            return false;
+        };
+        let last = self.transcript_reads.entry(local_id.to_owned()).or_default();
+        ended_turn(&location.path, SystemTime::now(), last).is_some()
+            && last.as_ref().is_some_and(|read| !read.failed)
     }
 }
 
@@ -283,5 +324,54 @@ mod tests {
             [(Some("active".to_owned()), Some("adopted".to_owned()))],
             "a turn in flight is working"
         );
+    }
+
+    #[tokio::test]
+    async fn an_idle_worker_the_roster_leaves_at_working_is_done_once_nothing_is_awaited() {
+        use super::super::test_support::{driver, snap};
+        const LIMIT: &str = r#"{"type":"assistant","uuid":"a3","isSidechain":false,"isApiErrorMessage":true,"apiErrorStatus":429,"message":{"stop_reason":"stop_sequence"}}"#;
+        let (mut d, mut rx) = driver();
+        let dir = d.cfg.projects_root.parent().unwrap().join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = i32::try_from(std::process::id()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let quiet = i64::try_from(QUIET.as_millis()).unwrap() * 2;
+        let (settled, fresh) = (now - quiet, now + quiet);
+        let over: &[&str] = &[USER, END, DURATION];
+        for (what, status, since, lines, state) in [
+            ("a finished turn", "idle", settled, over, "done"),
+            ("a background command", "shell", settled, over, "working"),
+            ("a permission, a plan, a retry", "busy", settled, over, "working"),
+            ("a question", "waiting", settled, over, "working"),
+            ("idle only just now", "idle", fresh, over, "working"),
+            ("a usage limit", "idle", settled, &[USER, LIMIT], "working"),
+            ("a usage limit late in a turn", "idle", settled, &[USER, LIMIT, DURATION], "working"),
+            ("a message not begun yet", "idle", settled, &[USER, END, USER], "working"),
+            ("a tool without its result", "idle", settled, &[USER, TOOL], "working"),
+        ] {
+            let session = uuid::Uuid::new_v4().to_string();
+            let short = &session[..8];
+            let path =
+                super::super::transcript::transcript_path(&d.cfg.projects_root, "/tmp", &session);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, tail(lines)).unwrap();
+            let quiet = SystemTime::now() - QUIET * 2;
+            std::fs::File::options().append(true).open(&path).unwrap().set_modified(quiet).unwrap();
+            let entry = serde_json::json!({
+                "pid": me, "jobId": short, "sessionId": session,
+                "status": status, "statusUpdatedAt": since,
+            });
+            std::fs::write(dir.join("1.json"), entry.to_string()).unwrap();
+            let mut job = snap(short, "working", None);
+            job.tempo = Some("idle".to_owned());
+            job.pid = Some(me);
+            job.session_id = Some(session.clone());
+            d.apply_snapshot(vec![job]).await;
+            assert_eq!(
+                statuses(&mut rx).pop(),
+                Some((Some("idle".to_owned()), Some(state.to_owned()))),
+                "{what}"
+            );
+        }
     }
 }

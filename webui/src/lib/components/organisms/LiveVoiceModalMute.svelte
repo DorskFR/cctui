@@ -1,11 +1,12 @@
 <script lang="ts">
 	// A modal or drawer makes everything outside it inert, the bubble and the voice
-	// bar included, so the microphone's switch moves into the header of the top one.
+	// bar included, so the microphone's switch and what stops the reading move into
+	// the header of the top one.
 	import { IconButton } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { LiveVoice } from '#lib/voice/liveVoice.svelte.ts';
 
-	let { voice }: { voice: LiveVoice } = $props();
+	let { voice, reading, onstop }: { voice: LiveVoice; reading: boolean; onstop: () => void } = $props();
 
 	const SHEETS = ['Modal', 'Drawer'].map((kind) => `dialog[data-tsu="${kind}"][open]`).join();
 	const HEADS = '.sheet-head, .panel-head, .nc-head';
@@ -34,7 +35,20 @@
 	};
 </script>
 
-{#if head}
+{#if head && reading}
+	{#key head}
+		<span class="mute" data-journey="voice-modal-stop" {@attach into(head)}>
+			<IconButton
+				icon="stop"
+				variant="ghost"
+				label={m.voice_live_interrupt()}
+				title={m.voice_live_interrupt()}
+				onclick={onstop}
+			/>
+		</span>
+	{/key}
+{/if}
+{#if head && voice.active}
 	{#key head}
 		<span class="mute" data-journey="voice-modal-mute" {@attach into(head)}>
 			<IconButton

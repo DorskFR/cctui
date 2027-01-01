@@ -15,6 +15,8 @@ use std::path::PathBuf;
 use cctui_proto::api::SpawnCapability;
 use serde_json::{Value, json};
 
+use crate::lent_tool::LentTool;
+
 /// MCP server name registered in the harness config. Matches the key
 /// `claude_code`'s `--mcp-config` uses so the tool is namespaced identically
 /// across harnesses.
@@ -27,6 +29,7 @@ pub struct AgentMcp {
     session_key: String,
     sock: PathBuf,
     tools: Option<String>,
+    lent: Vec<LentTool>,
 }
 
 impl AgentMcp {
@@ -67,13 +70,20 @@ impl AgentMcp {
 
     #[must_use]
     pub const fn new(exe: String, session_key: String, sock: PathBuf) -> Self {
-        Self { exe, session_key, sock, tools: None }
+        Self { exe, session_key, sock, tools: None, lent: Vec::new() }
     }
 
     /// Restrict the relay to the `--tools` list; `None` offers every tool.
     #[must_use]
     pub fn with_tools(mut self, tools: Option<String>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// The tools of apps the person can lend to the session.
+    #[must_use]
+    pub fn with_lent(mut self, lent: Vec<LentTool>) -> Self {
+        self.lent = lent;
         self
     }
 
@@ -92,10 +102,19 @@ impl AgentMcp {
     #[must_use]
     pub fn codex_config_overrides(&self) -> Vec<(String, String)> {
         let args = self.argv().iter().map(|a| toml_string(a)).collect::<Vec<_>>().join(", ");
-        vec![
+        let mut out = vec![
             (format!("mcp_servers.{SERVER_NAME}.command"), toml_string(&self.exe)),
             (format!("mcp_servers.{SERVER_NAME}.args"), format!("[{args}]")),
-        ]
+            // Codex cuts a tool call after 300 s unless told otherwise.
+            (
+                format!("mcp_servers.{SERVER_NAME}.tool_timeout_sec"),
+                crate::mcp::HARNESS_TOOL_TIMEOUT_SECS.to_string(),
+            ),
+        ];
+        for tool in &self.lent {
+            out.extend(tool.codex_overrides(&self.session_key, &self.sock, toml_string));
+        }
+        out
     }
 
     /// The `mcp` block merged into the session's `opencode.json`.
@@ -103,13 +122,12 @@ impl AgentMcp {
     pub fn opencode_config(&self) -> Value {
         let mut command = vec![self.exe.clone()];
         command.extend(self.argv());
-        json!({
-            SERVER_NAME: {
-                "type": "local",
-                "command": command,
-                "enabled": true,
-            }
-        })
+        let relay = json!({ "type": "local", "command": command, "enabled": true });
+        let mut servers = serde_json::Map::from_iter([(SERVER_NAME.to_owned(), relay)]);
+        for tool in &self.lent {
+            tool.add_to_opencode(&mut servers, &self.session_key, &self.sock);
+        }
+        Value::Object(servers)
     }
 
     /// The stdio entry of an ACP `session/new` / `load` / `resume`
@@ -122,6 +140,14 @@ impl AgentMcp {
             "args": self.argv(),
             "env": [],
         })
+    }
+
+    /// Every stdio entry of an ACP `mcpServers` list.
+    #[must_use]
+    pub fn acp_servers(&self) -> Vec<Value> {
+        std::iter::once(self.acp_server())
+            .chain(self.lent.iter().map(|t| t.acp_server(&self.session_key, &self.sock)))
+            .collect()
     }
 }
 
@@ -217,6 +243,41 @@ mod tests {
     }
 
     #[test]
+    fn a_lent_tool_is_a_server_of_its_own_beside_the_relay() {
+        let mcp = fixture().with_lent(vec![crate::lent_tool::LentTool::sample()]);
+        let env = serde_json::json!({
+            "CCTUI_SESSION_ID": "spawn-key-1",
+            "CCTUI_AGENT_SOCK": "/run/cctui-agent.sock",
+        });
+        let codex: std::collections::BTreeMap<_, _> =
+            mcp.codex_config_overrides().into_iter().collect();
+        let of = |key: &str| codex[&format!("mcp_servers.lent-demo.{key}")].as_str();
+        assert_eq!(of("command"), "\"/home/u/.local/bin/demo\"");
+        assert_eq!(of("args"), "[\"tools\", \"lent\"]");
+        assert_eq!(of("tool_timeout_sec"), "130");
+        assert_eq!(of("env.CCTUI_SESSION_ID"), "\"spawn-key-1\"");
+        assert_eq!(of("env.CCTUI_AGENT_SOCK"), "\"/run/cctui-agent.sock\"");
+        assert!(codex.contains_key("mcp_servers.cctui.command"));
+
+        let opencode = mcp.opencode_config();
+        assert_eq!(
+            opencode["lent-demo"]["command"],
+            serde_json::json!(["/home/u/.local/bin/demo", "tools", "lent"])
+        );
+        assert_eq!(opencode["lent-demo"]["environment"], env);
+        assert_eq!(opencode["cctui"], fixture().opencode_config()["cctui"]);
+
+        let acp = mcp.acp_servers();
+        assert_eq!((acp.len(), &acp[0]), (2, &fixture().acp_server()));
+        assert_eq!(acp[1]["name"], "lent-demo");
+        assert_eq!(
+            acp[1]["env"][0],
+            serde_json::json!({ "name": "CCTUI_SESSION_ID", "value": "spawn-key-1" })
+        );
+        assert_eq!(fixture().acp_servers().len(), 1);
+    }
+
+    #[test]
     fn codex_overrides_register_the_relay_as_an_mcp_server() {
         let overrides = fixture().codex_config_overrides();
         let by_key = |k: &str| {
@@ -234,6 +295,15 @@ mod tests {
             args,
             "[\"mcp-agent\", \"--session\", \"spawn-key-1\", \"--sock\", \"/run/cctui-agent.sock\"]"
         );
+    }
+
+    #[test]
+    fn codex_waits_longer_than_the_longest_agent_call() {
+        let key = format!("mcp_servers.{SERVER_NAME}.tool_timeout_sec");
+        let overrides = fixture().codex_config_overrides();
+        let (_, value) = overrides.iter().find(|(k, _)| *k == key).expect("tool timeout override");
+        let secs: u64 = value.parse().expect("a bare TOML integer");
+        assert!(secs > crate::mcp::resolve_timeout(Some(u64::MAX)).as_secs(), "{secs}");
     }
 
     #[test]
@@ -312,6 +382,57 @@ mod tests {
                 "{tool} is not advertised by the shared relay"
             );
         }
+    }
+
+    /// What each harness is told to run, read back as the relay reads it.
+    fn relay_of(harness: &str, mcp: &AgentMcp) -> Vec<String> {
+        let words = |v: &serde_json::Value| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect()
+        };
+        match harness {
+            "claude-code" => {
+                let tools = mcp.tools.as_deref();
+                let config = crate::mcp::mcp_config(&mcp.exe, mcp.session_key(), &mcp.sock, tools);
+                words(&config["mcpServers"][SERVER_NAME]["args"])
+            }
+            "codex" => {
+                let key = format!("mcp_servers.{SERVER_NAME}.args");
+                let overrides = mcp.codex_config_overrides();
+                let args = &overrides.iter().find(|(k, _)| *k == key).unwrap().1;
+                words(&serde_json::from_str(args).unwrap())
+            }
+            _ => words(&mcp.opencode_config()[SERVER_NAME]["command"]),
+        }
+    }
+
+    fn schedule_is_offered_to(harness: &str) {
+        use cctui_proto::features::{Feature, FeatureSet};
+        let offered = |features| {
+            let mcp = fixture().with_tools(crate::mcp::tools_arg(features));
+            let argv = relay_of(harness, &mcp);
+            let tools = argv.iter().position(|arg| arg == "--tools").map(|at| argv[at + 1].clone());
+            crate::mcp::Offered::parse(tools.as_deref()).contains("CctuiSchedule")
+        };
+        assert!(offered(FeatureSet::all()), "{harness}");
+        assert!(offered(FeatureSet::all().without(Feature::Rooms)), "{harness}");
+        assert!(!offered(FeatureSet::all().without(Feature::Automation)), "{harness}");
+        assert_eq!(crate::mcp::tool_kind("CctuiSchedule"), Some("schedule"));
+        assert!(crate::mcp::tool_schemas().iter().any(|tool| tool["name"] == "CctuiSchedule"));
+    }
+
+    #[test]
+    fn claude_code_is_offered_the_schedule_tool() {
+        schedule_is_offered_to("claude-code");
+    }
+
+    #[test]
+    fn codex_is_offered_the_schedule_tool() {
+        schedule_is_offered_to("codex");
+    }
+
+    #[test]
+    fn opencode_is_offered_the_schedule_tool() {
+        schedule_is_offered_to("opencode");
     }
 
     #[test]

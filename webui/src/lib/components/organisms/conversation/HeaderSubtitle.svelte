@@ -5,6 +5,8 @@
 	import GuardStepChip from '#lib/components/molecules/GuardStepChip.svelte';
 	import { headerTitleOf } from '#lib/sessionName.ts';
 	import { startedById } from '#lib/followup.ts';
+	import { refusedCount, stuckText } from '#lib/guardRefusals.ts';
+	import GuardRefusals from './GuardRefusals.svelte';
 	import SessionOrigin from './SessionOrigin.svelte';
 	import { statusBadgeTone } from '#lib/format.ts';
 	import { sessionEnd, sessionEndTitle } from '#lib/sessionEnd.ts';
@@ -32,6 +34,7 @@
 	const end = $derived(sessionEnd(session));
 	const branch = $derived(branchOf(session));
 	const startedBy = $derived(startedById(session));
+	const stuck = $derived(session.guard_stuck && !collapsed ? stuckText(session.guard_stuck) : null);
 	const showDir = $derived(headerTitleOf(session) !== session.working_dir);
 	const machine = $derived(session.machine_name || session.machine_id.slice(0, 8));
 	const subLine = $derived(
@@ -53,8 +56,14 @@
 	const sessionActions = useSessionActions();
 	let guardStep = $state<GuardStepState | null>(null);
 	let guardBusy = $state(false);
+	let listing = $state(false);
+	const over = $derived(!!session.ended_at);
+	const mayMove = $derived(!archived && !over);
+	const refused = $derived(refusedCount(guardStep?.calls));
 	$effect(() => {
 		const id = session.id;
+		// Once it is over the read answers with what its transcript keeps.
+		void over;
 		guardStep = ws.guardStep(id);
 		const off = ws.onGuardStep(id, (ev) => (guardStep = ev.state));
 		ws.seedGuardStep(id, sessionActions.guardStep(id)).catch(() => {});
@@ -79,6 +88,7 @@
 <div class="tsub" class:collapsed data-journey="head-meta">
 	{#if showStatusBadge}<Badge tone={statusBadgeTone(session.status)}>{session.status}</Badge>{/if}
 	{#if end}<Badge tone={end.tone} title={sessionEndTitle(end)} style={end.muted ? 'opacity:0.6' : undefined}>{end.label}</Badge>{/if}
+	{#if stuck}<span class="stuck" title={stuck} data-journey="guard-stuck">{stuck}</span>{/if}
 	{#if collapsed}
 		<span class="subtext" title={[subLine, session.working_dir].join('\n')}
 			><Text variant="code" size="xs" tone="muted" truncate>{subLine}</Text></span
@@ -106,8 +116,14 @@
 		{/if}
 	{/if}
 	{#if startedBy}<SessionOrigin by={startedBy} />{/if}
-	{#if guardStep && !session.ended_at}
-		<GuardStepChip step={guardStep} disabled={guardBusy} ontransition={archived ? undefined : requestGuardTransition} />
+	{#if guardStep && (!over || refused > 0)}
+		<GuardStepChip
+			step={guardStep}
+			disabled={guardBusy}
+			compact={collapsed}
+			ontransition={mayMove ? requestGuardTransition : undefined}
+			onrefusals={() => (listing = true)}
+		/>
 	{/if}
 	{#if guardOff(session)}
 		<Badge tone="warn" shrink={false} title={m.tool_guard_badge_title()} data-testid="tool-guard-off"
@@ -115,6 +131,16 @@
 		>
 	{/if}
 </div>
+
+{#if listing && guardStep && (collapsed || refused > 0)}
+	<GuardRefusals
+		state={guardStep}
+		withStep={collapsed}
+		busy={guardBusy}
+		ontransition={mayMove ? requestGuardTransition : undefined}
+		onclose={() => (listing = false)}
+	/>
+{/if}
 
 <style>
 	/* One line, never wrapping: the cwd abbreviates, then the branch gives way. */
@@ -128,6 +154,8 @@
 		white-space: nowrap;
 	}
 	.tsub.collapsed {
+		/* The hit box of the guard's chip is taller than the line. */
+		overflow: clip visible;
 		gap: var(--sp-1);
 	}
 	.subtext,
@@ -137,6 +165,17 @@
 		display: inline-flex;
 		min-width: 0;
 		overflow: hidden;
+	}
+	/* It takes the folder's room. */
+	.tsub:has(.stuck) .cwd {
+		display: none;
+	}
+	.stuck {
+		flex: 0 1 auto;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		color: var(--warn);
 	}
 	.subtext {
 		flex: 0 1 auto;

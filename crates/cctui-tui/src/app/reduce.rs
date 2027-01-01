@@ -495,6 +495,7 @@ fn register_session(app: &mut App, session: cctui_proto::models::Session) {
         model: None,
         effort: None,
         permission_mode: None,
+        mode_to_give: None,
         auto_approve: false,
         match_snippet: None,
         match_seq: None,
@@ -530,6 +531,7 @@ fn register_session(app: &mut App, session: cctui_proto::models::Session) {
         auto_followup_override: None,
         voice_override: None,
         answers_children: false,
+        guard_stuck: None,
     });
     app.update_aggregates();
 }

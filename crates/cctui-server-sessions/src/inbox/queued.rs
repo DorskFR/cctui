@@ -1,3 +1,6 @@
+use axum::Json;
+use axum::http::StatusCode;
+use cctui_proto::api::ApiError;
 use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -8,6 +11,9 @@ use super::deliver::Outcome;
 use super::store::{self, NewEvent};
 use crate::auth::AuthContext;
 use crate::context::SessionsContext;
+use crate::error::AppError;
+use crate::routes::spawn::{QueueTarget, SpawnFailure};
+use cctui_server_kernel::dispatch_types::NEVER_CONFIRMED;
 
 pub const EXPIRY_HOURS: i64 = 24;
 pub const EXPIRED: &str = "the machine's daemon did not come back within 24 hours";
@@ -65,6 +71,105 @@ pub async fn acting_as(pool: &PgPool, user: Uuid) -> sqlx::Result<Option<AuthCon
     }))
 }
 
+/// Key of the `SpawnResponse` a queued start went out under.
+const SENT: &str = "sent";
+
+/// How a start that went out before stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The daemon answered for it: it has the start, or its refusal is a failed session already.
+    Arrived,
+    /// The daemon can be sent it again.
+    Repeat,
+}
+
+/// Keeps what a start that nobody confirmed went out under. The launch deadline
+/// leaves it alone from here on: the queue has its own.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn note_sent(
+    pool: &PgPool,
+    session_id: &str,
+    sent: &cctui_proto::api::SpawnResponse,
+) -> sqlx::Result<()> {
+    let sent_as = serde_json::to_value(sent).map_err(|e| sqlx::Error::Encode(e.into()))?;
+    sqlx::query(
+        "UPDATE sessions SET metadata = metadata || jsonb_build_object($2::text, $3::jsonb) \
+         WHERE id = $1 AND status = 'queued'",
+    )
+    .bind(session_id)
+    .bind(SENT)
+    .bind(sent_as)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE machine_launches SET state = 'prepared' \
+         WHERE command_id = $1 AND state = 'delivered'",
+    )
+    .bind(sent.command_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+#[derive(sqlx::FromRow)]
+struct Sent {
+    launch: sqlx::types::Json<cctui_proto::api::SpawnResponse>,
+    state: Option<String>,
+    machine: Uuid,
+    owner: Uuid,
+    /// The machine has been back long enough to have said something.
+    silent: bool,
+}
+
+/// What the queued `session_id` went out under, if it did, and what to do with it now. A failure
+/// with `queue` set waits on.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn sent_before<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+) -> Result<Option<(cctui_proto::api::SpawnResponse, Standing)>, SpawnFailure> {
+    let row: Option<Sent> = sqlx::query_as(
+        "SELECT s.metadata->$2::text AS launch, ml.state, m.id AS machine, \
+                m.user_id AS owner, \
+                GREATEST(ml.updated_at, \
+                         (SELECT max(e.occurred_at) FROM events e \
+                          WHERE e.machine_id = m.id AND e.kind = $3)) \
+                  < now() - $4::bigint * interval '1 second' AS silent \
+         FROM sessions s JOIN machines m ON m.id = s.machine_uuid \
+         JOIN machine_launches ml \
+           ON ml.command_id = (s.metadata->$2::text->>'command_id')::uuid \
+         WHERE s.id = $1",
+    )
+    .bind(session_id)
+    .bind(SENT)
+    .bind(cctui_server_kernel::events::kind::MACHINE_DAEMON_CONNECTED)
+    .bind(super::preset::REGISTER_WAIT_SECS)
+    .fetch_optional(state.pool())
+    .await
+    .map_err(AppError::from)?;
+    let Some(row) = row else { return Ok(None) };
+    let sent = row.launch.0;
+    if !matches!(row.state.as_deref(), Some("prepared" | "delivered")) {
+        return Ok(Some((sent, Standing::Arrived)));
+    }
+    let answers = state
+        .bus()
+        .daemon_answers(row.machine, None, cctui_server_kernel::bus::PATIENT_ANSWER_TIMEOUT)
+        .await;
+    let why =
+        |text: &str| (StatusCode::SERVICE_UNAVAILABLE, Json(ApiError { error: text.to_owned() }));
+    match answers {
+        Ok(line) if line.knows_repeats => Ok(Some((sent, Standing::Repeat))),
+        // An older daemon would start a second session: it is only given time to answer.
+        Ok(_) if row.silent => Err(why(NEVER_CONFIRMED).into()),
+        _ => Err(SpawnFailure {
+            response: why("waits for the machine to confirm the start"),
+            queue: Some(QueueTarget { machine_uuid: row.machine, owner: row.owner }),
+            sent: None,
+        }),
+    }
+}
+
 /// Launch as whoever queued the spawn.
 pub async fn launch<S: SessionsContext>(
     state: &S,
@@ -84,7 +189,7 @@ pub async fn launch<S: SessionsContext>(
                 .map_or_else(|| launched.command_id.to_string(), |id| id.to_string()),
             delivered_as: "spawn",
         },
-        Err(failure) if failure.queue.is_some() => Outcome::Retry(failure.message().to_owned()),
+        Err(failure) if failure.queue.is_some() => Outcome::Wait(failure.message().to_owned()),
         Err(failure) => Outcome::Dead(failure.message().to_owned()),
     }
 }

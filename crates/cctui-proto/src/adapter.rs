@@ -546,6 +546,10 @@ pub enum AdapterEvent {
         /// Posture observed in the transcript.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<PermissionMode>,
+        /// The mode the person chose on a card of cctui since the launch, never one the agent
+        /// set itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chosen_mode: Option<PermissionMode>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         children: Vec<SessionChild>,
     },
@@ -596,6 +600,13 @@ pub enum AdapterEvent {
         local_id: String,
         request_id: String,
     },
+    /// The permission requests of this machine that hooks still wait on, said once after a connect
+    /// and after the start of a session. A hook's card of the session that is not among them has
+    /// nobody left to answer.
+    HookAsks {
+        local_id: String,
+        request_ids: Vec<String>,
+    },
     /// Pending `AskUserQuestion`, delivered by the `PreToolUse` hook because the
     /// transcript only shows it after the answer. Answer with [`AdapterCommand::Reply`].
     AskQuestion {
@@ -607,6 +618,10 @@ pub enum AdapterEvent {
         /// Assistant text preceding the tool call in the same turn.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preamble: Option<String>,
+        /// Names this one question: an answer that picks an option carries it back.
+        /// Given by the daemon, see [`AdapterCommand::Reply`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     AskResolved {
         local_id: String,
@@ -621,6 +636,9 @@ pub enum AdapterEvent {
         /// the model called the tool with no preceding text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preamble: Option<String>,
+        /// As that of a question.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     PlanResolved {
         local_id: String,
@@ -712,6 +730,12 @@ pub enum AdapterEvent {
         local_id: String,
         todos: Vec<crate::api::TodoEntry>,
     },
+    /// What came of [`AdapterCommand::Purge`]. Sent only in answer to it.
+    Purged {
+        local_id: String,
+        command_id: Uuid,
+        outcome: PurgeOutcome,
+    },
 }
 
 fn codex_adapter_id() -> String {
@@ -722,6 +746,10 @@ fn codex_adapter_id() -> String {
 /// folder-trust dialog, with `input` `{"cwd": …}`. Allowing accepts the
 /// dialog; denying stops the session.
 pub const WORKSPACE_TRUST_TOOL: &str = "WorkspaceTrust";
+
+/// Why a daemon refuses the picks of a prompt that is no longer open. The webui compares
+/// this text: `ANSWERED_ALREADY` in `webui/src/lib/ws/delivery.ts`.
+pub const ANSWERED_ALREADY: &str = "this question was answered already";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RateLimitWindow {
@@ -801,6 +829,10 @@ pub enum AdapterCommand {
         /// 0-based option picks per question for a pending `AskUserQuestion`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask_picks: Option<Vec<Vec<usize>>>,
+        /// The prompt `ask_picks` are for. The daemon refuses them with
+        /// [`ANSWERED_ALREADY`] when another one is open by now, or none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
         /// Fresh gateway env, used only if the reply cold-resumes the worker.
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         env: std::collections::BTreeMap<String, String>,
@@ -876,6 +908,81 @@ pub enum AdapterCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<Uuid>,
     },
+    /// Delete everything `local_id` left on the machine, for good: its worker,
+    /// its job, its transcript, those of its subagents and its uploads.
+    ///
+    /// Answered by [`AdapterEvent::Purged`], never by a `CommandResult`, and a
+    /// repeat gets the same answer. Send only to a daemon that reports
+    /// `session_purge`.
+    Purge {
+        local_id: String,
+        command_id: Uuid,
+        /// Where the session was started; names the folder of its transcript.
+        working_dir: String,
+        /// Its files must have been left alone for this long.
+        quiet_secs: u64,
+        /// How much of its transcript the server has. More of a conversation
+        /// than that and the session is kept.
+        seen_bytes: u64,
+        /// Not to be begun later: the session may have gone on.
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
+}
+
+/// The answer to [`AdapterCommand::Purge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum PurgeOutcome {
+    /// Nothing of the session is left on the machine.
+    Done { files: u64, bytes: u64 },
+    /// Nothing was deleted, or not everything: the server keeps the session.
+    Kept { why: PurgeKept },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PurgeKept {
+    /// The harness has no such deletion.
+    NotSupported,
+    /// The command came too late to be begun.
+    Late,
+    /// The id or the folder is none that a path may be built from.
+    BadId,
+    /// No transcript where the session was started.
+    NotFound,
+    /// The harness goes on with the conversation under another id.
+    OtherId,
+    /// Its files were touched too recently.
+    Busy,
+    /// The transcript holds more than the server has.
+    Unread,
+    /// One of its paths is a link.
+    Link,
+    /// The job belongs to somebody else.
+    ForeignJob,
+    /// Its worker, its job or a file could not be removed.
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PurgeKept {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotSupported => "not_supported",
+            Self::Late => "late",
+            Self::BadId => "bad_id",
+            Self::NotFound => "not_found",
+            Self::OtherId => "other_id",
+            Self::Busy => "busy",
+            Self::Unread => "unread",
+            Self::Link => "link",
+            Self::ForeignJob => "foreign_job",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 impl AdapterCommand {
@@ -895,7 +1002,8 @@ impl AdapterCommand {
             | Self::Diagnose { local_id, .. }
             | Self::WatchPty { local_id, .. }
             | Self::WatchText { local_id, .. }
-            | Self::GuardTransition { local_id, .. } => Some(local_id),
+            | Self::GuardTransition { local_id, .. }
+            | Self::Purge { local_id, .. } => Some(local_id),
             Self::Fork { parent_local_id, .. } => Some(parent_local_id),
             Self::Spawn { spec, .. } => spec.parent_local_id.as_deref(),
             Self::ResumeMarks { .. } | Self::AckMarks { .. } => None,
@@ -938,6 +1046,7 @@ impl AdapterCommand {
             Self::WatchPty { .. } => "watch_pty",
             Self::WatchText { .. } => "watch_text",
             Self::GuardTransition { .. } => "guard_transition",
+            Self::Purge { .. } => "purge",
         }
     }
 }
@@ -1036,6 +1145,17 @@ impl PermissionMode {
     #[must_use]
     pub const fn stricter(a: Self, b: Self) -> Self {
         if b.rank() < a.rank() { b } else { a }
+    }
+
+    /// The mode a session gives on: the stricter of the one `chosen` for it and the one it
+    /// `reported` last, the chosen name on a tie. An agent can change only the reported one.
+    #[must_use]
+    pub fn to_give(chosen: Option<&str>, reported: Option<&str>) -> Option<Self> {
+        let of = |label: Option<&str>| label.and_then(Self::from_session_label);
+        match (of(chosen), of(reported)) {
+            (Some(chosen), Some(reported)) => Some(Self::stricter(chosen, reported)),
+            (chosen, reported) => chosen.or(reported),
+        }
     }
 
     /// Accepts serde names and claude `--permission-mode` values; `plan` is `ask`.
@@ -1161,10 +1281,26 @@ pub struct BootstrapUploads {
 }
 
 /// `name` is a bare filename; `content_b64` is standard base64.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct BootstrapFile {
     pub name: String,
+    #[serde(default)]
     pub content_b64: String,
+    /// Where to fetch the content instead. Only for a daemon that reports
+    /// `blob_fetch`: an older one would write an empty file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<BlobRef>,
+}
+
+/// A stored file the daemon fetches with its machine key from
+/// `/api/v1/daemon/sessions/{session}/blobs/{hash}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    /// The session the file is stored under, which a launch may not know yet
+    /// as its own.
+    pub session: String,
+    pub hash: String,
+    pub size: u64,
 }
 
 impl std::fmt::Debug for BootstrapFile {
@@ -1172,6 +1308,7 @@ impl std::fmt::Debug for BootstrapFile {
         f.debug_struct("BootstrapFile")
             .field("name", &self.name)
             .field("content_b64", &format_args!("<{} b64 bytes>", self.content_b64.len()))
+            .field("blob", &self.blob)
             .finish()
     }
 }
@@ -1613,6 +1750,7 @@ mod tests {
             env: std::collections::BTreeMap::default(),
             command_id: None,
             turn_id: Some(id),
+            prompt_id: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         let back: AdapterCommand = serde_json::from_str(&json).unwrap();
@@ -1671,6 +1809,7 @@ mod tests {
             model: Some("opus[1m]".into()),
             effort: Some("low".into()),
             permission_mode: None,
+            chosen_mode: None,
             children: vec![SessionChild {
                 id: "1972".into(),
                 href: "https://github.com/o/r/pull/1972".into(),
@@ -1696,6 +1835,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            chosen_mode: None,
             children: vec![],
         };
         let json = serde_json::to_string(&evt).unwrap();
@@ -1744,6 +1884,7 @@ mod tests {
                 env: std::collections::BTreeMap::default(),
                 command_id: None,
                 turn_id: None,
+                prompt_id: None,
             },
             AdapterCommand::Kill { local_id: "s1".into(), signal: Some(15) },
             AdapterCommand::Kill { local_id: "s1".into(), signal: None },

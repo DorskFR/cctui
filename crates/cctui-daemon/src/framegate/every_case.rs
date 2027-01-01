@@ -83,7 +83,7 @@ fn frames() -> [Row; 22] {
 }
 
 /// The same for the commands to an adapter.
-fn commands() -> [Row; 21] {
+fn commands() -> [Row; 22] {
     use Answer::{CommandResult, Nothing};
     use Feature::{ChildSessions, MachineSpawn, Terminal};
     const SPEC: &str = r#"{"command_id":"ID","spec":{"adapter_id":"a","working_dir":"/w"}}"#;
@@ -113,6 +113,12 @@ fn commands() -> [Row; 21] {
         ("watch_text", r#"{"local_id":"s","watch":true}"#, &[], Nothing),
         ("guard_transition", r#"{"local_id":"s","step":"1"}"#, &[], Nothing),
         ("guard_transition", r#"{"local_id":"s","step":"1","command_id":"ID"}"#, &[], Nothing),
+        (
+            "purge",
+            r#"{"local_id":"s","command_id":"ID","working_dir":"/w","quiet_secs":1,"seen_bytes":1,"expires_at":"2026-01-01T00:00:00Z"}"#,
+            &[],
+            Nothing,
+        ),
         ("resume_marks", r#"{"marks":[]}"#, &[], Nothing),
         ("ack_marks", r#"{"marks":[]}"#, &[], Nothing),
     ]

@@ -1,4 +1,5 @@
 import type { IconName, NotificationAction, NotificationData } from '@dorsk/tsumikit';
+import type { UserActionAnswered } from '@bindings/UserActionAnswered';
 import type { UserActionStatus } from '@bindings/UserActionStatus';
 import type { WaitingItem } from '@bindings/WaitingItem';
 import type { WaitingKind } from '@bindings/WaitingKind';
@@ -21,6 +22,7 @@ export interface WaitingApi {
 	/** False when the answer could not be sent. */
 	permission(session: string, request: string, allow: boolean, option?: string): boolean;
 	tick(session: string, action: string, status: UserActionStatus): Promise<unknown>;
+	pick(session: string, action: string, option: number): Promise<Pick<UserActionAnswered, 'applied' | 'sent'>>;
 	approve(notification: string, action: string): Promise<unknown>;
 }
 
@@ -81,6 +83,15 @@ const allows = (kind: string) => kind.startsWith('allow');
 /** The plain yes and the no are the two buttons; standing choices follow. */
 const rank = (kind: string) => (kind === 'allow_once' ? 0 : kind === 'reject_once' ? 1 : 2);
 
+/** Two choices are the row's buttons when the whole question fits it. A longer
+ *  one, more choices or several at once are answered on the card, where all of it
+ *  can be read. */
+function picksOf(i: WaitingItem): NotificationAction[] {
+	const options = i.options ?? [];
+	if (options.length > 2 || options.some((o) => o.kind !== 'pick') || !fits(i)) return [];
+	return options.map((o) => ({ id: `pick:${o.option_id}`, label: o.name }));
+}
+
 /** Answers given in the list itself. A text that was cut, or an answer that
  *  needs more than a click, is decided where it can be read whole. */
 export function waitingActions(i: WaitingItem): NotificationAction[] {
@@ -100,6 +111,7 @@ export function waitingActions(i: WaitingItem): NotificationAction[] {
 				{ id: 'deny', label: m.permission_deny() }
 			];
 		case 'user_action':
+			if (i.options?.length) return picksOf(i);
 			return [
 				{ id: 'done', label: m.waiting_done(), variant: 'primary' },
 				{ id: 'dropped', label: m.waiting_drop() }
@@ -167,6 +179,8 @@ export class WaitingStore {
 	#sent = new Map<string, number>();
 	/** An answer did not reach the agent, and its item is back. */
 	onundelivered: (() => void) | null = null;
+	/** An item was answered before, elsewhere, or its session is over and gets no message. */
+	onunsent: ((id: string, why: 'elsewhere' | 'over') => void) | null = null;
 
 	constructor(api: WaitingApi) {
 		this.#api = api;
@@ -251,7 +265,11 @@ export class WaitingStore {
 			return this.#api.permission(i.session_id, i.ref_id, allow, option?.option_id);
 		}
 		if (i.kind === 'user_action' && i.session_id) {
-			await this.#api.tick(i.session_id, i.ref_id, action as UserActionStatus);
+			const picked = i.options?.find((o) => `pick:${o.option_id}` === action);
+			if (picked) {
+				const { applied, sent } = await this.#api.pick(i.session_id, i.ref_id, Number(picked.option_id));
+				if (!applied || !sent) this.onunsent?.(waitingId(i), applied ? 'over' : 'elsewhere');
+			} else await this.#api.tick(i.session_id, i.ref_id, action as UserActionStatus);
 			return true;
 		}
 		if (i.kind === 'approval' || i.kind === 'held_message') {
@@ -295,6 +313,7 @@ export const waiting = new WaitingStore({
 		return true;
 	},
 	tick: (session, action, status) => endpoints.tickUserAction(session, action, status),
+	pick: (session, action, option) => endpoints.answerUserAction(session, action, { picks: [option] }),
 	approve: (id, action) => endpoints.actNotification(id, { action, note: null, channel: 'web' })
 });
 

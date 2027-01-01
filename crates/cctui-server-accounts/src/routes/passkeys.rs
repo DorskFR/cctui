@@ -97,7 +97,7 @@ fn passkey_error(error: kagi::Error) -> AppError {
         }
         E::NotFound => (StatusCode::NOT_FOUND, "no such passkey".to_owned()),
         E::Config(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
-        other @ (E::Store(_) | E::Internal(_) | E::Webauthn(_)) => {
+        other @ (E::Challenge | E::Store(_) | E::Internal(_) | E::Webauthn(_)) => {
             tracing::error!("passkeys failed: {other}");
             (StatusCode::INTERNAL_SERVER_ERROR, "passkeys failed".to_owned())
         }
@@ -303,14 +303,18 @@ pub async fn register_finish<S: AccountsHost>(
         )?;
     // Absent `credProps` means the browser did not say; the key probably works.
     let discoverable = registered.discoverable.unwrap_or(true);
-    let created_at: DateTime<Utc> = sqlx::query_scalar(
-        "UPDATE webauthn_credentials SET discoverable = $2 WHERE id = $1 RETURNING created_at",
+    let (created_at, waits): (DateTime<Utc>, bool) = sqlx::query_as(
+        "UPDATE webauthn_credentials SET discoverable = $2 WHERE id = $1 \
+         RETURNING created_at, counts_from > now()",
     )
     .bind(registered.passkey)
     .bind(discoverable)
     .fetch_one(pool)
     .await?;
-    tracing::info!(user_id = %ctx.user_id, passkey_id = %registered.passkey, "passkey enrolled");
+    tracing::info!(user_id = %ctx.user_id, passkey_id = %registered.passkey, waits, "passkey enrolled");
+    if waits {
+        state.passkey_added_with_a_key(ctx.user_id, &label);
+    }
     Ok(Json(PasskeyRow {
         id: registered.passkey,
         label,

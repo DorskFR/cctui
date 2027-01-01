@@ -91,6 +91,7 @@ fn upload(name: &str, bytes: &[u8]) -> cctui_server_sessions::uploads::RawUpload
         name: name.to_owned(),
         bytes: axum::body::Bytes::copy_from_slice(bytes),
         content_type: None,
+        stored: None,
     }
 }
 
@@ -443,4 +444,121 @@ async fn elig_account(
     .await
     .unwrap();
     id
+}
+
+/// A request may name only what its own user uploaded, however well it knows
+/// the hash. A program's key names nothing.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn a_request_names_only_uploads_of_its_own_user() {
+    use axum::extract::FromRequest;
+    use cctui_server_sessions::routes::daemon::heartbeat::record_blob_fetch;
+    use cctui_server_sessions::uploads::{Namer, UploadCaps, parse_upload_multipart};
+
+    let Some(url) = cctui_server_kernel::test_support::db_url("names_only_its_own_uploads") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let (owner, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    for uid in [owner, other] {
+        sqlx::query("INSERT INTO users (id, name, key_hash) VALUES ($1, $2, $2)")
+            .bind(uid)
+            .bind(format!("names-{uid}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let hash = cctui_server_kernel::auth::sha256_hex(&owner.to_string());
+    let size = 100 * 1024 * 1024_i64;
+    sqlx::query(
+        "INSERT INTO daemon_blobs (hash, byte_len, bytes, file_stored) VALUES ($1, $2, '', true)",
+    )
+    .bind(&hash)
+    .bind(size)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO blob_uploaders (hash, user_id) VALUES ($1, $2)")
+        .bind(&hash)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let ask = |user: Option<uuid::Uuid>, caps: UploadCaps| {
+        let (pool, hash) = (pool.clone(), hash.clone());
+        async move {
+            let body = format!(
+                "--b\r\nContent-Disposition: form-data; name=\"uploaded\"\r\n\r\n\
+                 {{\"name\":\"../film.mp4\",\"hash\":\"{hash}\"}}\r\n--b--\r\n"
+            );
+            let request = axum::http::Request::post("/")
+                .header("content-type", "multipart/form-data; boundary=b")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let multipart = axum::extract::Multipart::from_request(request, &()).await.unwrap();
+            parse_upload_multipart(multipart, caps, Namer { pool: &pool, user })
+                .await
+                .map_err(|(status, _)| status)
+        }
+    };
+    let caps =
+        UploadCaps { max_files: 1, max_file_bytes: size as u64, max_total_bytes: size as u64 };
+    let parsed = ask(Some(owner), caps).await.unwrap_or_else(|status| panic!("{status}"));
+    let missing = StatusCode::UNPROCESSABLE_ENTITY;
+    assert_eq!(ask(Some(other), caps).await.err(), Some(missing), "another user");
+    assert_eq!(ask(None, caps).await.err(), Some(missing), "a program's key");
+    let small = UploadCaps { max_file_bytes: 1024, ..caps };
+    assert_eq!(ask(Some(owner), small).await.err(), Some(StatusCode::PAYLOAD_TOO_LARGE));
+
+    assert_eq!(parsed.raw[0].name, "film.mp4", "a name, never a path");
+    assert_eq!(parsed.raw[0].size(), size as u64);
+    assert!(parsed.raw[0].bytes.is_empty(), "the content is not read for this");
+    let sid = uuid::Uuid::new_v4().to_string();
+    let rows =
+        cctui_server_sessions::routes::attachments::record_uploads::<crate::state::AppState>(
+            &pool,
+            &sid,
+            &parsed.raw,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!((rows[0].hash.as_str(), rows[0].size), (hash.as_str(), size));
+
+    let machine = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO machines (id, user_id, name, key_hash) VALUES ($1, $2, 'm', $3)")
+        .bind(machine)
+        .bind(owner)
+        .bind(format!("names-{machine}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let wire = |files| {
+        cctui_server_sessions::upload_wire::for_machine::<crate::state::AppState>(
+            &pool, machine, files, &rows,
+        )
+    };
+    let unknown = wire(parsed.files.clone()).await.unwrap();
+    assert!(unknown.is_none(), "its daemon has not said yet what it can do");
+    assert!(record_blob_fetch(&pool, machine, Some(false)).await);
+    let refused = wire(parsed.files.clone()).await.unwrap_err();
+    assert!(refused.message().contains("too old"), "{}", refused.message());
+    assert!(record_blob_fetch(&pool, machine, Some(true)).await);
+    let sent = wire(parsed.files).await.unwrap().unwrap();
+    let blob = sent[0].blob.as_ref().expect("named, not carried");
+    assert_eq!((blob.session.as_str(), blob.hash.as_str()), (sid.as_str(), hash.as_str()));
+
+    for sql in [
+        "DELETE FROM session_attachments WHERE hash = $1",
+        "DELETE FROM daemon_blobs WHERE hash = $1",
+    ] {
+        sqlx::query(sql).bind(&hash).execute(&pool).await.unwrap();
+    }
+    sqlx::query("DELETE FROM machines WHERE id = $1").bind(machine).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM users WHERE id = ANY($1)")
+        .bind([owner, other])
+        .execute(&pool)
+        .await
+        .unwrap();
 }

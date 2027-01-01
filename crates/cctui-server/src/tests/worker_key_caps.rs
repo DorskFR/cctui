@@ -192,6 +192,14 @@ impl Dispatching {
     }
 
     async fn dispatch(&self) -> (axum::http::StatusCode, serde_json::Value) {
+        self.dispatch_with(&self.token, serde_json::json!({"prompt": "go"})).await
+    }
+
+    async fn dispatch_with(
+        &self,
+        token: &str,
+        payload: serde_json::Value,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
         use tower::ServiceExt;
         let (api, _, _) = crate::build_api_routes().into_parts();
         let app = api
@@ -201,12 +209,12 @@ impl Dispatching {
         let body = serde_json::json!({
             "dispatcher": "worker-key-caps",
             "timeout": 600,
-            "payload": {"prompt": "go"},
+            "payload": payload,
         });
         let request = axum::http::Request::builder()
             .method(axum::http::Method::POST)
             .uri("/sessions/dispatch")
-            .header(axum::http::header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
@@ -253,6 +261,39 @@ async fn a_worker_key_takes_the_callers_live_expiry_not_the_one_it_authenticated
         second <= shortened + chrono::Duration::seconds(1),
         "the worker key ({second}) outlives the caller's current expiry ({shortened})"
     );
+}
+
+#[tokio::test]
+async fn a_machines_key_dispatches_only_in_ask_mode() {
+    let Some(d) = Dispatching::new("machines_key_dispatches_in_ask").await else { return };
+    let (user, machine): (Uuid, Uuid) = sqlx::query_as(
+        "INSERT INTO machines (id, user_id, name, key_hash) \
+         SELECT gen_random_uuid(), user_id, 'm', id::text FROM auth_keys WHERE id = $1 \
+         RETURNING user_id, id",
+    )
+    .bind(d.key_id)
+    .fetch_one(&d.pool)
+    .await
+    .unwrap();
+    let token = cctui_server_kernel::auth::machine_token(&mint_secret());
+    let hash = sha256_hex(&token);
+    let mut key = new_key(user, &hash);
+    key.kind = "machine";
+    key.machine_id = Some(machine);
+    let grant = Grant::fixture([Scope::Read, Scope::Dispatch], None);
+    register_key(&d.pool, key, grant).await.unwrap();
+    for payload in [
+        serde_json::json!({"prompt": "go"}),
+        serde_json::json!({"prompt": "go", "permission_mode": "yolo"}),
+    ] {
+        let (code, said) = d.dispatch_with(&token, payload).await;
+        assert_eq!(code, axum::http::StatusCode::FORBIDDEN, "{said}");
+    }
+    assert!(d.worker_keys().await.is_empty());
+    let ask = serde_json::json!({"prompt": "go", "permission_mode": "ask"});
+    let (code, said) = d.dispatch_with(&token, ask).await;
+    assert_eq!(code, axum::http::StatusCode::ACCEPTED, "{said}");
+    assert_eq!(d.dispatch().await.0, axum::http::StatusCode::ACCEPTED, "a person's as before");
 }
 
 #[tokio::test]
@@ -684,6 +725,7 @@ async fn a_spawn_only_key_cannot_run_a_dispatcher_preset() {
     let ran = cctui_server_sessions::routes::presets::run(
         State(p.state.clone()),
         Extension(p.ctx(&[Scope::Spawn])),
+        None,
         Path(id),
         axum::http::HeaderMap::new(),
     )
@@ -868,4 +910,101 @@ async fn a_dispatcher_registers_only_its_own_worker_keys() {
     let registered =
         cctui_server_dispatch::dispatch_identity::register(State(state), headers, Json(req)).await;
     assert!(registered.is_err(), "a user key is not this dispatcher's worker key");
+}
+
+/// An agent can read the key of its machine: whatever starts a session with it, or decides how
+/// one will start, stays in ask mode.
+#[tokio::test]
+async fn no_route_starts_a_freer_session_with_a_machines_key() {
+    use axum::extract::{Path, State};
+    use axum::{Extension, Json};
+    use cctui_proto::adapter::PermissionMode;
+    use cctui_proto::api::followup::{FollowupReason, FollowupRequest};
+    use cctui_server_kernel::auth::KeyKind;
+    use cctui_server_kernel::store::chosen_mode;
+    use cctui_server_sessions::routes::{sessions, spawn};
+
+    let Some(p) = PresetOwner::new("machine_key_starts_ask_only").await else { return };
+    let pool = p.state.pool.clone();
+    let scopes = [Scope::Read, Scope::Spawn];
+    let (state, ctx) = (|| State(p.state.clone()), || Extension(p.ctx(&scopes)));
+    let as_machine = || Some(Extension(KeyKind::Machine));
+    let refused = |e: Option<cctui_server_kernel::error::AppError>| {
+        e.is_some_and(|e| format!("{e:?}").contains("a machine's key starts sessions in ask"))
+    };
+    let row = async |status: &str, mode: &str| -> String {
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO sessions (id, machine_id, machine_uuid, user_id, working_dir, status, \
+                 adapter_id, permission_mode, metadata) \
+             VALUES ($1, $2, $3, $4, '/w', $5, 'claude-code', $6, \
+                 jsonb_build_object('draft', jsonb_build_object('permission_mode', $6::text)))",
+        )
+        .bind(&id)
+        .bind(p.owner.machine.to_string())
+        .bind(p.owner.machine)
+        .bind(p.owner.user)
+        .bind(status)
+        .bind(mode)
+        .execute(&pool)
+        .await
+        .unwrap();
+        id
+    };
+    for (mode, free) in [("ask", false), ("auto", true), ("yolo", true), ("whip", true)] {
+        let session = row("active", mode).await;
+        let draft = row("draft", mode).await;
+        let request: cctui_proto::api::SpawnRequest = serde_json::from_value(serde_json::json!({
+            "machine_id": p.owner.machine, "working_dir": "/w", "permission_mode": mode,
+        }))
+        .unwrap();
+        let followup = FollowupRequest {
+            instruction: "go on".into(),
+            reason: FollowupReason::Manual,
+            archive_source: false,
+            idempotency_key: Uuid::new_v4().to_string(),
+        };
+        let at = cctui_proto::api::ScheduleLaunchRequest {
+            launch_at: (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339(),
+        };
+        let headers = axum::http::HeaderMap::new;
+        let id = || Path(draft.clone());
+        let source = Path(session.clone());
+        let create = cctui_server_sessions::followup_op::create;
+        let results = [
+            ("follow-up", create(state(), ctx(), as_machine(), source, Json(followup)).await.err()),
+            (
+                "edit draft",
+                sessions::update_draft(state(), ctx(), as_machine(), id(), Json(request))
+                    .await
+                    .err(),
+            ),
+            (
+                "schedule draft",
+                spawn::schedule_draft_launch(state(), ctx(), as_machine(), id(), Json(at))
+                    .await
+                    .err(),
+            ),
+            (
+                "launch draft",
+                spawn::launch_draft(
+                    state(),
+                    ctx(),
+                    as_machine(),
+                    id(),
+                    headers(),
+                    Json(cctui_proto::api::LaunchRequest::default()),
+                )
+                .await
+                .err(),
+            ),
+        ];
+        for (route, error) in results {
+            assert_eq!(refused(error), free, "{route} in {mode}");
+        }
+    }
+    // A session chosen as ask gives on ask, however it runs now.
+    let slipped = row("active", "yolo").await;
+    chosen_mode::keep(&pool, &slipped, PermissionMode::Ask).await.unwrap();
+    assert_eq!(chosen_mode::given(&pool, &slipped).await.unwrap(), Some(PermissionMode::Ask));
 }

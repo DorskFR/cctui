@@ -18,6 +18,7 @@ use cctui_server_kernel::error::AppError;
 use cctui_server_kernel::key_authority::{
     self, Grant, Locked, LockedCaller, ManagedKey, Provisioner, may_issue,
 };
+use cctui_server_kernel::store::client_keys;
 
 pub use cctui_proto::api::admin::{
     ApiKeyRow, CreateUserRequest, CreateUserResponse, KeyRevokeOutcome, MachineRow, MintKeyRequest,
@@ -39,7 +40,7 @@ async fn human_admin(pool: &sqlx::PgPool, ctx: &AuthContext) -> Result<(), AppEr
     require_human(pool, ctx).await
 }
 
-async fn require_human(pool: &sqlx::PgPool, ctx: &AuthContext) -> Result<(), AppError> {
+pub(super) async fn require_human(pool: &sqlx::PgPool, ctx: &AuthContext) -> Result<(), AppError> {
     if cctui_server_kernel::auth::is_human_credential(pool, ctx).await? {
         Ok(())
     } else {
@@ -216,7 +217,7 @@ pub async fn list_user_machines<S: IdentityContext>(
     human_admin(state.pool(), &ctx).await?;
     let mut rows: Vec<MachineRow> = sqlx::query_as(
         "SELECT id, user_id, name, display_name, first_seen_at, last_seen_at, revoked_at, kind, \
-                hue, key_preview \
+                hue, key_preview, COALESCE(isolated, false) AS isolated \
          FROM machines WHERE user_id = $1 AND deleted_at IS NULL ORDER BY first_seen_at",
     )
     .bind(user_id)
@@ -348,6 +349,8 @@ async fn retire_machine<S: IdentityContext>(
     crate::identity::me::retire_hash(&mut tx, &machine.key_hash).await?;
     tx.commit().await?;
     purge_machine(state.auth_config(), &machine, issued_workers);
+    // Client keys bound to it end with it.
+    state.auth_config().purge_all();
     tracing::info!(machine_id = %id, session_tokens = tokens, "machine revoked");
     cctui_server_kernel::events::record(
         state.pool(),
@@ -376,16 +379,20 @@ pub async fn rename_machine<S: IdentityContext>(
     {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "hue must be in 0..360"));
     }
-    let outcome = sqlx::query("UPDATE machines SET display_name = $1, hue = $2 WHERE id = $3")
-        .bind(&trimmed)
-        .bind(req.hue)
-        .bind(id)
-        .execute(state.pool())
-        .await?;
+    let outcome = sqlx::query(
+        "UPDATE machines SET display_name = $1, hue = $2, isolated = COALESCE($4, isolated) \
+          WHERE id = $3",
+    )
+    .bind(&trimmed)
+    .bind(req.hue)
+    .bind(id)
+    .bind(req.isolated)
+    .execute(state.pool())
+    .await?;
     if outcome.rows_affected() == 0 {
         return Err(AppError::new(StatusCode::NOT_FOUND, "machine not found"));
     }
-    tracing::info!(machine_id = %id, display_name = ?trimmed, "machine renamed");
+    tracing::info!(machine_id = %id, display_name = ?trimmed, isolated = ?req.isolated, "machine changed");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -834,7 +841,7 @@ async fn machine_scopes(
 // ===========================================================================
 
 /// Allow if the caller is admin, or is acting on its own account.
-fn self_or_admin(ctx: &AuthContext, target: Uuid) -> Result<(), AppError> {
+pub(super) fn self_or_admin(ctx: &AuthContext, target: Uuid) -> Result<(), AppError> {
     if ctx.is_admin() || ctx.user_id == target {
         Ok(())
     } else {
@@ -867,7 +874,7 @@ async fn admin_caller(
 }
 
 /// [`live_caller`], refused unless it is a person's credential.
-async fn person_caller(
+pub(super) async fn person_caller(
     tx: &mut sqlx::PgConnection,
     ctx: &AuthContext,
     headers: &HeaderMap,
@@ -1080,7 +1087,9 @@ pub async fn list_user_keys<S: IdentityContext>(
     .bind(user_id)
     .fetch_all(state.pool())
     .await?;
+    let mut clients = client_keys::infos(state.pool(), user_id).await?;
     for row in &mut rows {
+        row.client = clients.remove(&row.id);
         let scopes: Vec<(String,)> = sqlx::query_as("SELECT scope FROM key_acls WHERE key_id = $1")
             .bind(row.id)
             .fetch_all(state.pool())
@@ -1094,7 +1103,8 @@ pub async fn list_user_keys<S: IdentityContext>(
 /// Mint a scoped key for the user (self or admin).
 ///
 /// `POST /users/{id}/keys`: a scope beyond the caller or the owner's ceiling
-/// is dropped; the key expires only when asked to.
+/// is dropped; the key expires only when asked to. With `client`, see
+/// [`super::client_key`].
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -1108,6 +1118,9 @@ pub async fn mint_user_key<S: IdentityContext>(
     Json(req): Json<MintKeyRequest>,
 ) -> Result<Json<MintKeyResponse>, AppError> {
     self_or_admin(&ctx, user_id)?;
+    if let Some(client) = &req.client {
+        return super::client_key::mint(&state, &ctx, user_id, &headers, &req, client).await;
+    }
     let requested = parse_scopes(&req.scopes)?;
     let mut tx = state.pool().begin().await?;
     let caller = person_caller(&mut tx, &ctx, &headers, user_id).await?;
@@ -1160,6 +1173,13 @@ pub async fn set_key_acls<S: IdentityContext>(
     let mut tx = state.pool().begin().await?;
     let caller =
         may_manage(&mut tx, &ctx, &headers, key_authority::may_edit, user_id, key_id).await?;
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM auth_keys WHERE id = $1")
+        .bind(key_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if kind.as_deref() == Some(client_keys::CLIENT_KIND) {
+        return Err(AppError::conflict("a client key's rights come with its kind"));
+    }
     let ceiling = cctui_server_kernel::store::acls::user_ceiling(&mut *tx, user_id).await?;
     let grant = Grant::delegated(&caller, user_id, &ceiling, requested, None);
     let granted = grant.scopes();

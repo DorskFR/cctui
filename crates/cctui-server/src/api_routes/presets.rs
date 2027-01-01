@@ -2,6 +2,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
 use cctui_server_kernel::routing::{erase, get, post, put};
 
+use super::SCHEDULE_WRITE;
 use crate::authz::Routes;
 use cctui_server_kernel::authz::Authn;
 use cctui_server_kernel::authz::Authz::{Authenticated, Write};
@@ -19,7 +20,7 @@ pub(super) fn register(r: Routes) -> Routes {
         "/presets",
         post(cctui_server_sessions::routes::presets::create::<crate::state::AppState>),
         Authn::Bearer,
-        Write,
+        SCHEDULE_WRITE,
     )
     .add(
         &[Method::GET],
@@ -35,7 +36,7 @@ pub(super) fn register(r: Routes) -> Routes {
             erase(cctui_server_sessions::routes::presets::delete::<crate::state::AppState>),
         ),
         Authn::Bearer,
-        Write,
+        SCHEDULE_WRITE,
     )
     .add(
         &[Method::PUT],
@@ -43,7 +44,7 @@ pub(super) fn register(r: Routes) -> Routes {
         put(cctui_server_sessions::routes::presets::put_attachments::<crate::state::AppState>)
             .layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
         Authn::Bearer,
-        Write,
+        SCHEDULE_WRITE,
     )
     .add(
         &[Method::POST],

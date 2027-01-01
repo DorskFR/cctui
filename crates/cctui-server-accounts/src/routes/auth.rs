@@ -102,7 +102,7 @@ pub async fn login<S: KernelContext>(
     Json(req): Json<LoginRequest>,
 ) -> Response {
     let Some(principal) = state.auth_config().validate_principal(&req.token).await else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return state.auth_config().refusal(&req.token);
     };
     if !principal.kind.is_human() {
         return StatusCode::FORBIDDEN.into_response();

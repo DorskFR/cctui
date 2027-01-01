@@ -50,6 +50,7 @@ impl Host {
                 effort: None,
             },
             route_session: None,
+            answer_within: cctui_server_kernel::bus::ANSWER_TIMEOUT,
         }
     }
 
@@ -221,4 +222,75 @@ async fn an_unbound_session_routed_spawn_falls_back_to_the_machine() {
     let request = host.start(spawn);
     assert!(spawned_on(&mut rx).await);
     request.abort();
+}
+
+/// A connection whose daemon answers the first `answers` pings and is then silent.
+fn answering(host: &Arc<Host>, machine: Uuid, answers: usize) -> mpsc::Receiver<DaemonFrameDown> {
+    let (tx, rx) = mpsc::channel(4);
+    let conn = Uuid::new_v4();
+    let (pings_tx, mut pings) = mpsc::channel(4);
+    host.bus.register_daemon_pings(conn, pings_tx);
+    host.bus.register_exclusive_daemon(machine, conn, tx);
+    let bus = host.bus.clone();
+    tokio::spawn(async move {
+        let mut answered = 0;
+        while let Some(ping) = pings.recv().await {
+            if answered < answers {
+                assert!(bus.resolve_pong(ping));
+                answered += 1;
+            }
+        }
+    });
+    rx
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_sent_into_a_connection_that_does_not_answer() {
+    let host = Host::new();
+    let machine = Uuid::new_v4();
+    let mut rx = answering(&host, machine, 0);
+    let result = host.start(Host::spawn(machine)).await.unwrap();
+    assert!(matches!(result, Err(LaunchError::NoAnswer)), "{result:?}");
+    assert!(rx.try_recv().is_err(), "nothing went out");
+    assert!(host.pending.is_empty() && host.waiters.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_counts_as_launched_only_with_its_receipt() {
+    let host = Host::new();
+    let machine = Uuid::new_v4();
+    let mut rx = answering(&host, machine, 2);
+    host.start(Host::spawn(machine)).await.unwrap().expect("answered before and after");
+    assert!(rx.try_recv().is_ok());
+
+    let mut rx = answering(&host, machine, 1);
+    let result = host.start(Host::spawn(machine)).await.unwrap();
+    assert!(matches!(result, Err(LaunchError::Unconfirmed)), "{result:?}");
+    assert!(rx.try_recv().is_ok(), "it may have arrived");
+}
+
+/// The start went into the old connection, which a newer one replaced while it was being sent.
+#[tokio::test(start_paused = true)]
+async fn the_answer_of_a_newer_connection_is_no_receipt() {
+    let host = Host::new();
+    let machine = Uuid::new_v4();
+    let mut old = answering(&host, machine, 9);
+    let filler = || DaemonFrameDown::Features { off: Vec::new() };
+    for _ in 0..4 {
+        host.bus.command_daemon(machine, filler()).await.unwrap();
+    }
+    let spawn = Host::spawn(machine);
+    let command_id = spawn.command_id;
+    let request = host.start(spawn);
+    while !host.waiters.contains_key(&command_id) {
+        tokio::task::yield_now().await;
+    }
+    for _ in 0..9 {
+        tokio::task::yield_now().await;
+    }
+    let mut new = answering(&host, machine, 9);
+    while !matches!(old.recv().await, Some(DaemonFrameDown::Command { .. })) {}
+    let result = request.await.unwrap();
+    assert!(matches!(result, Err(LaunchError::Unconfirmed)), "{result:?}");
+    assert!(new.try_recv().is_err(), "the start went to the old one");
 }

@@ -93,7 +93,7 @@ it('describes one entry', () => {
 							const e = entry({ usable, unusable_reason, requires_limit, title, id, expires_at });
 							const why = text(unusable_reason && 'Not available: paused', requires_limit === true && AT_LIMIT);
 							same(e, resetReason(e), usable ? '' : why || NONE);
-							same(e, resetTitle(e), title || (id === 'g' ? 'Reset limit' : 'At-limit reset'));
+							same(e, resetTitle(e), title || (id === 'g' ? 'Reset limit' : 'Reset once the limit is reached'));
 							same(e, resetExpiry(e), expires_at ? (id === 'g' ? day(expires_at) : back(expires_at)) : '');
 						}
 	settle();

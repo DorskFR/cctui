@@ -38,7 +38,7 @@
 					{#snippet helpSlot()}
 						{plugin.description}
 						<Text size="xs" tone="faint" data-journey="plugin-version">{plugin.version}</Text>
-						{#if !plugin.web}
+						{#if !plugin.web && !plugin.lend}
 							<Badge size="xs">{m.settings_plugins_skills_only()}</Badge>
 						{/if}
 					{/snippet}

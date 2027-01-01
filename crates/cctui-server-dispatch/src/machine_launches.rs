@@ -5,17 +5,30 @@ use uuid::Uuid;
 
 pub use cctui_server_kernel::dispatch_types::Launch;
 
+/// `false` when the daemon already said that it has this start.
 #[tracing::instrument(target = "otel", skip_all, fields(command_id = %command, user_id = %actor))]
 pub async fn prepare(
     pool: &PgPool,
     command: Uuid,
     actor: Uuid,
     row: &FailedSpawnRow,
-) -> Result<(), sqlx::Error> {
-    cctui_telemetry::db::traced("INSERT INTO machine_launches (command_id,session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", |sql| sqlx::query(sql)
+) -> Result<bool, sqlx::Error> {
+    let prepared = cctui_telemetry::db::traced("INSERT INTO machine_launches (command_id,session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (command_id) DO UPDATE SET state='prepared',updated_at=now() WHERE machine_launches.state IN ('prepared','delivered') AND machine_launches.session_id=EXCLUDED.session_id AND machine_launches.machine_id=EXCLUDED.machine_id", |sql| sqlx::query(sql)
         .bind(command).bind(&row.session_id).bind(row.machine_id).bind(row.user_id).bind(actor)
         .bind(&row.adapter_id).bind(&row.working_dir).bind(&row.name).bind(&row.model).bind(&row.effort).execute(pool)).await?;
-    Ok(())
+    if prepared.rows_affected() > 0 {
+        return Ok(true);
+    }
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM machine_launches WHERE command_id=$1")
+            .bind(command)
+            .fetch_one(pool)
+            .await?;
+    if matches!(state.as_str(), "accepted" | "registered") {
+        Ok(false)
+    } else {
+        Err(sqlx::Error::Protocol(format!("start {command} was already tried: {state}")))
+    }
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(command_id = %command))]
@@ -85,10 +98,11 @@ pub async fn find(
 }
 
 /// What a launch says when its daemon took the frame and then went silent.
-pub const NEVER_ANSWERED: &str = "daemon never answered";
+pub use cctui_server_kernel::dispatch_types::NEVER_CONFIRMED as NEVER_ANSWERED;
 
 /// Fails the launches still unanswered `after_secs` past delivery.
 ///
+/// A launch with files gets the time its machine may take to fetch them.
 /// The flip is atomic, so with several replicas sweeping each launch is
 /// returned to exactly one of them.
 #[tracing::instrument(target = "otel", skip_all, fields(after_secs))]
@@ -97,6 +111,6 @@ pub async fn expire_delivered(
     after_secs: i64,
     detail: &str,
 ) -> Result<Vec<Launch>, sqlx::Error> {
-    cctui_telemetry::db::traced("UPDATE machine_launches ml SET state='delivery_failed',detail=$2,updated_at=now() WHERE ml.state='delivered' AND ml.registered_session_id IS NULL AND ml.updated_at < now() - $1::bigint * interval '1 second' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=ml.session_id) RETURNING command_id,session_id,registered_session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort,state,detail", |sql| sqlx::query_as(sql)
+    cctui_telemetry::db::traced("UPDATE machine_launches ml SET state='delivery_failed',detail=$2,updated_at=now() WHERE ml.state='delivered' AND ml.registered_session_id IS NULL AND ml.updated_at < now() - ($1::bigint + COALESCE((SELECT sum(a.size) FROM session_attachments a WHERE a.session_id=ml.session_id),0)::float8/524288) * interval '1 second' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=ml.session_id) RETURNING command_id,session_id,registered_session_id,machine_id,user_id,acting_user_id,adapter_id,working_dir,name,model,effort,state,detail", |sql| sqlx::query_as(sql)
         .bind(after_secs).bind(detail).fetch_all(pool)).await
 }

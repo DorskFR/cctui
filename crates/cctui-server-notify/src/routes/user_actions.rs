@@ -10,19 +10,21 @@
 //! updates live without refetching. Each item also files a notification; a tick
 //! closes it in the same transaction.
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::{Extension, Json};
 use cctui_proto::api::{
-    AddUserActionRequest, TickUserActionRequest, USER_ACTION_LIMIT, USER_ACTION_TITLE_MAX,
-    UserAction, UserActionKind, UserActionList, UserActionResolver, UserActionResult,
-    UserActionStatus,
+    AddUserActionRequest, TickUserActionRequest, USER_ACTION_LIMIT,
+    USER_ACTION_OPTION_DESCRIPTION_MAX, USER_ACTION_OPTION_LABEL_MAX, USER_ACTION_OPTIONS,
+    USER_ACTION_TITLE_MAX, UserAction, UserActionKind, UserActionList, UserActionOption,
+    UserActionResolver, UserActionResult, UserActionStatus,
 };
 use uuid::Uuid;
 
 use crate::context::NotifyContext;
 use crate::notify::producers::{self, AddedAction};
 use crate::notify::{self, Routing};
+use cctui_server_kernel::auth::{AuthContext, KeyKind, human_reader};
 use cctui_server_kernel::context::KernelContext;
 use cctui_server_kernel::error::AppError;
 
@@ -37,6 +39,9 @@ type Row = (
     chrono::DateTime<chrono::Utc>,
     Option<chrono::DateTime<chrono::Utc>>,
     Option<String>,
+    Option<sqlx::types::Json<Vec<UserActionOption>>>,
+    bool,
+    Option<chrono::DateTime<chrono::Utc>>,
 );
 
 /// Of the resolved items, how many of the newest a list still carries.
@@ -45,7 +50,10 @@ const RESOLVED_SHOWN: i64 = 50;
 /// Open items first (blocking ahead of the rest), then resolved ones oldest
 /// first, so the list a model reads back needs no re-sorting.
 const LIST_SQL: &str = "SELECT id, title, detail, kind, blocking, status, note, created_at, \
-                        resolved_at, resolved_by FROM session_user_actions \
+                        resolved_at, resolved_by, options, multi, \
+                        (SELECT e.not_before FROM inbox_events e \
+                          WHERE e.id = answer_event AND e.status = 'pending') \
+                        FROM session_user_actions \
                         WHERE session_id = $1 AND (status = 'open' OR id IN ( \
                           SELECT id FROM session_user_actions \
                           WHERE session_id = $1 AND status <> 'open' \
@@ -54,8 +62,21 @@ const LIST_SQL: &str = "SELECT id, title, detail, kind, blocking, status, note, 
                         created_at";
 
 fn to_action(row: Row) -> UserAction {
-    let (id, title, detail, kind, blocking, status, note, created_at, resolved_at, resolved_by) =
-        row;
+    let (
+        id,
+        title,
+        detail,
+        kind,
+        blocking,
+        status,
+        note,
+        created_at,
+        resolved_at,
+        resolved_by,
+        options,
+        multi,
+        undo_until,
+    ) = row;
     UserAction {
         id,
         title,
@@ -67,6 +88,9 @@ fn to_action(row: Row) -> UserAction {
         created_at,
         resolved_at,
         resolved_by: resolved_by.as_deref().and_then(UserActionResolver::parse),
+        options: options.map(|o| o.0).unwrap_or_default(),
+        multi,
+        undo_until,
     }
 }
 
@@ -85,6 +109,51 @@ fn clean_optional(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+/// The options as they are stored, or why the agent has to send others.
+fn clean_options(req: &AddUserActionRequest) -> Result<Vec<UserActionOption>, String> {
+    if req.options.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !USER_ACTION_OPTIONS.contains(&req.options.len()) {
+        return Err(format!(
+            "options takes {} to {} choices; put more of them on a page and link it",
+            USER_ACTION_OPTIONS.start(),
+            USER_ACTION_OPTIONS.end()
+        ));
+    }
+    let mut options: Vec<UserActionOption> = Vec::new();
+    for option in &req.options {
+        let label = option.label.trim();
+        if label.is_empty() || label.chars().count() > USER_ACTION_OPTION_LABEL_MAX {
+            return Err(format!(
+                "every option needs a label of at most {USER_ACTION_OPTION_LABEL_MAX} characters"
+            ));
+        }
+        if options.iter().any(|o| o.label == label) {
+            return Err(format!("two options are called \"{label}\""));
+        }
+        let description = clean_optional(option.description.as_deref());
+        if description
+            .as_ref()
+            .is_some_and(|d| d.chars().count() > USER_ACTION_OPTION_DESCRIPTION_MAX)
+        {
+            return Err(format!(
+                "the description of \"{label}\" is one line of at most \
+                 {USER_ACTION_OPTION_DESCRIPTION_MAX} characters; the rest belongs in detail"
+            ));
+        }
+        options.push(UserActionOption {
+            label: label.to_owned(),
+            description,
+            recommended: option.recommended,
+        });
+    }
+    if !req.multi && options.iter().filter(|o| o.recommended).count() > 1 {
+        return Err("recommend one option at most, unless several may be chosen".to_owned());
+    }
+    Ok(options)
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn list(pool: &sqlx::PgPool, session_id: &str) -> Result<Vec<UserAction>, AppError> {
     let rows: Vec<Row> =
@@ -92,7 +161,10 @@ pub async fn list(pool: &sqlx::PgPool, session_id: &str) -> Result<Vec<UserActio
     Ok(rows.into_iter().map(to_action).collect())
 }
 
-async fn list_of(state: &impl KernelContext, session_id: &str) -> Result<UserActionList, AppError> {
+pub async fn list_of(
+    state: &impl KernelContext,
+    session_id: &str,
+) -> Result<UserActionList, AppError> {
     Ok(UserActionList {
         session_id: session_id.to_owned(),
         items: list(state.pool(), session_id).await?,
@@ -100,7 +172,7 @@ async fn list_of(state: &impl KernelContext, session_id: &str) -> Result<UserAct
 }
 
 /// Publish the current list so every open tab on this session updates.
-fn broadcast(state: &impl KernelContext, list: &UserActionList) {
+pub fn broadcast(state: &impl KernelContext, list: &UserActionList) {
     state.bus().publish_server(cctui_proto::ws::ServerEvent::UserActions {
         session_id: list.session_id.clone(),
         actions: list.items.clone(),
@@ -147,16 +219,27 @@ pub async fn add(
         ));
         return Ok(result);
     }
+    let options = match clean_options(req) {
+        Ok(options) => options,
+        Err(why) => {
+            result.error = Some(why);
+            return Ok(result);
+        }
+    };
     let detail = clean_optional(req.detail.as_deref());
+    let kind = if options.is_empty() { req.kind } else { UserActionKind::Decision };
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO session_user_actions (session_id, title, detail, kind, blocking) \
-         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO session_user_actions \
+           (session_id, title, detail, kind, blocking, options, multi) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
     )
     .bind(session_id)
     .bind(&title)
     .bind(&detail)
-    .bind(req.kind.as_str())
+    .bind(kind.as_str())
     .bind(req.blocking)
+    .bind((!options.is_empty()).then_some(sqlx::types::Json(&options)))
+    .bind(req.multi && !options.is_empty())
     .fetch_one(state.pool())
     .await?;
     result.added = Some(id);
@@ -168,6 +251,7 @@ pub async fn add(
         title: &title,
         detail: detail.as_deref(),
         blocking: req.blocking,
+        choice: !options.is_empty(),
     };
     if let Err(e) = producers::user_action_added(state.pool(), routing(state), &added).await {
         tracing::warn!(%session_id, "user action notification failed: {e}");
@@ -346,6 +430,18 @@ pub struct UiTickResult {
     pub applied: bool,
 }
 
+const FOR_PEOPLE: &str = "only a person can settle this: the key of a machine, a dispatcher or a \
+                          program cannot speak for its owner";
+
+/// Refuses every credential but a person's. An item settled here counts as the
+/// person's word, and an agent can read the key of the machine it runs on.
+pub fn person_only(ctx: &AuthContext, kind: Option<&KeyKind>) -> Result<(), AppError> {
+    if kind.is_some_and(|kind| human_reader(ctx, kind)) {
+        return Ok(());
+    }
+    Err(AppError::forbidden(FOR_PEOPLE))
+}
+
 /// `POST /api/v1/sessions/{id}/user-actions/{aid}/tick`.
 #[tracing::instrument(
     target = "otel",
@@ -354,9 +450,12 @@ pub struct UiTickResult {
 )]
 pub async fn ui_tick<S: NotifyContext>(
     State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<KeyKind>>,
     Path((session_id, action_id)): Path<(String, Uuid)>,
     Json(req): Json<UiTick>,
 ) -> Result<Json<UiTickResult>, AppError> {
+    person_only(&ctx, kind.as_deref())?;
     let ticked = tick(
         &state,
         &session_id,
@@ -384,6 +483,30 @@ mod tests {
         assert_eq!(clean_title("  Approve PR #12  ").as_deref(), Some("Approve PR #12"));
         let long = "x".repeat(USER_ACTION_TITLE_MAX + 40);
         assert_eq!(clean_title(&long).unwrap().chars().count(), USER_ACTION_TITLE_MAX);
+    }
+
+    #[test]
+    fn options_are_two_to_four_named_choices_with_one_recommendation() {
+        let option = |label: &str, recommended| UserActionOption {
+            label: label.to_owned(),
+            description: Some("  ".to_owned()),
+            recommended,
+        };
+        let check = |options: Vec<UserActionOption>, multi| {
+            clean_options(&AddUserActionRequest { options, multi, ..Default::default() })
+        };
+        let good = check(vec![option(" Yes ", true), option("No", false)], false).unwrap();
+        assert_eq!(good[0].label, "Yes");
+        assert!(good[0].description.is_none() && good[0].recommended);
+        assert!(check(Vec::new(), false).unwrap().is_empty());
+        assert!(check(vec![option("Yes", false)], false).is_err());
+        assert!(check((0..5).map(|n| option(&n.to_string(), false)).collect(), false).is_err());
+        assert!(check(vec![option("Yes", false), option("Yes ", false)], false).is_err());
+        assert!(check(vec![option("", false), option("No", false)], false).is_err());
+        assert!(check(vec![option("A", true), option("B", true)], false).is_err());
+        assert!(check(vec![option("A", true), option("B", true)], true).is_ok());
+        let long = "x".repeat(USER_ACTION_OPTION_LABEL_MAX + 1);
+        assert!(check(vec![option(&long, false), option("No", false)], false).is_err());
     }
 
     #[test]

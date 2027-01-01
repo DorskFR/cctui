@@ -95,17 +95,17 @@ describe('PoolUsageGauges', () => {
 	});
 
 	it('warns when the pool has no failover, and stays quiet when it has', () => {
-		expect(render(view())).toContain('Failover off');
+		expect(render(view())).toContain('Running sessions stay on their account');
 		if (comp) unmount(comp);
 		comp = null;
 		document.body.innerHTML = '';
-		expect(render(view({ failover: true }))).not.toContain('Failover off');
+		expect(render(view({ failover: true }))).not.toContain('Running sessions stay on their account');
 	});
 
 	it('reads insufficient history in the row tooltip when no projection came', () => {
 		render(view());
 		const title = document.querySelector('.soft-limit')?.getAttribute('title') ?? '';
-		expect(title).toContain('insufficient history');
+		expect(title).toContain('too early for a forecast');
 	});
 
 	it('reads the pool wall countdown and the demand behind it', () => {
@@ -124,14 +124,14 @@ describe('PoolUsageGauges', () => {
 			])
 		);
 		const title = document.querySelector('.soft-limit')?.getAttribute('title') ?? '';
-		expect(title).toContain('pool wall in ~2h00');
-		expect(title).toContain('demand 3.2 pt/h over a 3 h base');
+		expect(title).toContain('used up in about 2h00');
+		expect(title).toContain('3.2 points per hour, measured over 3 h');
 	});
 
 	it('notes the weights only when they differ from one', () => {
 		const v = view();
 		v.families[0].members[0].weight = 4;
-		expect(render(v)).toContain('weights 4 · 1');
+		expect(render(v)).toContain('plan sizes 4 · 1');
 	});
 
 	it('says usage unknown for a family without windows', () => {

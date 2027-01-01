@@ -33,6 +33,7 @@ vi.mock('@tanstack/svelte-query', () => ({
 }));
 
 import PluginsSection from './PluginsSection.svelte';
+import { m } from '#lib/paraglide/messages.js';
 import { settings } from '#lib/settings.svelte.ts';
 
 let comp: ReturnType<typeof mount> | null = null;
@@ -66,10 +67,18 @@ const plugin = (over: Partial<PluginInfo> = {}): PluginInfo => ({
 	instanceSettings: [],
 	instanceSettingValues: {},
 	backend: false,
+	lend: null,
 	...over
 });
 
 describe('PluginsSection', () => {
+	it('shows an app that can be lent with a switch like any other, and not as skills only', () => {
+		const lend = { heard: ['demo'], picture: ['M2 2h4'] };
+		render([plugin({ id: 'demo', name: 'Demo', web: null, skills: [], lend })]);
+		expect(document.querySelector('[data-journey="plugin-switch"][data-plugin="demo"]')).not.toBeNull();
+		expect(document.body.textContent).not.toContain(m.settings_plugins_skills_only());
+	});
+
 	it('explains CCTUI_PLUGINS_DIR when nothing is installed', () => {
 		render([]);
 		const empty = document.querySelector('[data-journey="plugins-empty"]');

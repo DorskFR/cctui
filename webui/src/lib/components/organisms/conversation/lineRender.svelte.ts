@@ -3,11 +3,17 @@ import { highlightBlock, renderMarkdown } from '#lib/markdown.ts';
 import { highlightTerms } from '#lib/search.ts';
 import { headHiddenByFilter } from './headHidden';
 import { createLineBuilder, type DeliveryState, type LineBuildCtx } from './lines';
-import { threadLines, type ThreadSegment } from './threadView';
+import type { Draft } from '#lib/ws/liveText.ts';
+import { PENDING_MARK_KEY, threadLines, type ThreadSegment } from './threadView';
 import type { Line, MsgCategory, ViewOpts } from './types';
 
 export const isMachineUuid = (v: string) =>
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+
+/** A code block still being written is drawn as one. */
+export function closeFence(text: string): string {
+	return (text.match(/```/g)?.length ?? 0) % 2 ? `${text}\n\`\`\`` : text;
+}
 
 export interface LineRendererOpts {
 	id: () => string;
@@ -29,7 +35,7 @@ export interface LineRendererOpts {
 export class LineRenderer {
 	#o: LineRendererOpts;
 	#build = createLineBuilder();
-	#segmentBuilds = new Map<string, ReturnType<typeof createLineBuilder>>();
+	#segmentBuilds = new Map<string, { build: ReturnType<typeof createLineBuilder>; ctx: LineBuildCtx }>();
 	#ctx: LineBuildCtx;
 
 	constructor(o: LineRendererOpts) {
@@ -38,7 +44,8 @@ export class LineRenderer {
 		// re-runs when they flip.
 		this.#ctx = {
 			visible: (c: MsgCategory) => o.view().msgFilter[c],
-			renderMarkdown: this.#markdown,
+			renderMarkdown: (s, sessionId) => this.#markdown(s, sessionId),
+			renderOwn: (s) => this.#markdown(s, undefined, true),
 			renderCode: (text, lang) => this.hl(highlightBlock(text, lang)),
 			get prettyJson() {
 				return o.view().prettyJson;
@@ -64,26 +71,52 @@ export class LineRenderer {
 	// Local file paths link to the machine read-file route only when
 	// `machine_id` is the machine UUID (daemon sessions); legacy
 	// hostname-valued rows keep paths as text.
-	#markdown = (s: string): string => {
+	#markdown = (s: string, sessionId = this.#o.id(), own = false): string => {
 		const machineId = this.#o.machineId();
 		return this.hl(
 			renderMarkdown(s, {
 				tables: this.#o.view().prettyTables,
-				sessionId: this.#o.id(),
-				machineId: isMachineUuid(machineId) ? machineId : undefined
+				sessionId,
+				machineId: isMachineUuid(machineId) ? machineId : undefined,
+				own
 			})
 		);
 	};
 
+	/** The lines of answers still being written, drawn as their finished message will be. */
+	draftLines = (drafts: readonly Draft[]): Line[] => {
+		if (!drafts.length || !this.#ctx.visible('assistant')) return [];
+		const drawn = (d: Draft) =>
+			d.done && this.lines.some((l) => l.role === 'assistant' && l.ts === d.ts && l.text === d.text);
+		return drafts
+			.filter((d) => d.text.trim() && !drawn(d))
+			.map((d) => ({
+				key: `draft:${d.id}`,
+				role: 'assistant' as const,
+				ts: d.ts,
+				html: this.#markdown(closeFence(d.text)),
+				text: d.text,
+				draft: true
+			}));
+	};
+
 	/** One memoized builder per session, so a live head event never re-renders
-	 *  the earlier generations. */
+	 *  the earlier generations. Pictures and file links belong to the session
+	 *  that posted them. */
 	segmentLines = (seg: Pick<ThreadSegment, 'sessionId' | 'events'>): Line[] => {
-		let build = this.#segmentBuilds.get(seg.sessionId);
-		if (!build) {
-			build = createLineBuilder();
-			this.#segmentBuilds.set(seg.sessionId, build);
+		let own = this.#segmentBuilds.get(seg.sessionId);
+		if (!own) {
+			const pending = seg.sessionId === PENDING_MARK_KEY;
+			const ctx: LineBuildCtx = pending
+				? this.#ctx
+				: Object.create(this.#ctx, {
+						renderMarkdown: { value: (s: string, sessionId = seg.sessionId) => this.#markdown(s, sessionId) },
+						renderOwn: { value: (s: string) => this.#markdown(s, seg.sessionId, true) }
+					});
+			own = { build: createLineBuilder(), ctx };
+			this.#segmentBuilds.set(seg.sessionId, own);
 		}
-		return build(seg.events, this.#ctx);
+		return own.build(seg.events, own.ctx);
 	};
 
 	priorLines: Line[] = $derived.by(() => {

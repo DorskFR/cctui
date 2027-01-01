@@ -346,6 +346,50 @@ async fn an_older_servers_writes_keep_the_memberships_in_step() {
     cleanup(&f).await;
 }
 
+/// A child answers what comes first: that has to be its prompt.
+#[tokio::test]
+async fn a_child_hears_of_its_room_after_its_prompt() {
+    use cctui_proto::ws::{AgentEvent, ServerEvent};
+    let Some(f) = fixture("room_note_after_prompt").await else { return };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    f.state.bus.register_daemon(f.machine, Uuid::new_v4(), tx);
+    let lead = session(&f).await;
+    let room = join(&f, &lead).await.unwrap();
+    assert!(format!("{:?}", rx.try_recv().unwrap()).contains("cctui-room-joined"), "at once");
+
+    let (key, child) = (Uuid::new_v4().to_string(), session(&f).await);
+    cctui_server_sessions::room_intents::remember(&f.pool, &key, room).await.unwrap();
+    cctui_server_sessions::room_intents::claim(&f.state, &child, Some(&key)).await;
+    assert_eq!(rooms_of(&f, &child).await, [room], "a member from the start");
+
+    let shows = |id: &str, content: &str, kind: Option<&str>| {
+        let data = AgentEvent::Text {
+            content: content.to_owned(),
+            meta: false,
+            kind: kind.map(str::to_owned),
+            operation: None,
+            ts: 1,
+            message_id: None,
+            usage: None,
+            seq: None,
+            turn_id: None,
+            degraded: false,
+        };
+        f.state.bus.publish_server(ServerEvent::Stream { session_id: id.to_owned(), data });
+    };
+    shows(&lead, "▷ User: another session's prompt", None);
+    shows(&child, "· mode: normal", Some("system_marker"));
+    let wait = std::time::Duration::from_millis(300);
+    let early = tokio::time::timeout(wait, rx.recv()).await;
+    assert!(early.is_err(), "nothing goes ahead of the prompt: {early:?}");
+
+    shows(&child, "▷ User: read the file", None);
+    let note = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+    let note = format!("{:?}", note.expect("in time"));
+    assert!(note.contains("cctui-room-joined") && note.contains(&child), "{note}");
+    cleanup(&f).await;
+}
+
 /// A coordinator puts the children it starts into its own room, and what one
 /// posts starts a turn in the other.
 #[tokio::test]

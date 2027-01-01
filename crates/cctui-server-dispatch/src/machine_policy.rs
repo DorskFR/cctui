@@ -36,18 +36,19 @@ pub fn spawn_adapter(requested: Option<&str>) -> Result<String, String> {
 }
 
 /// The requested adapter, refused when the machine reports its binary
-/// missing or a dropped privacy grant.
+/// missing or a dropped privacy grant that `working_dir` needs.
 #[tracing::instrument(target = "otel", skip_all)]
 pub async fn spawn_adapter_on(
     state: &impl DispatchCore,
     machine_uuid: Uuid,
     requested: Option<&str>,
+    working_dir: &str,
 ) -> Result<String, (StatusCode, Json<ApiError>)> {
     let adapter_id = spawn_adapter(requested).map_err(bad_request)?;
     let (machine, report) = crate::machine_adapters::machine_report(state.pool(), machine_uuid)
         .await
         .map_err(AppError::into_parts)?;
-    crate::machine_adapters::spawn_refusal(report.as_ref(), &machine, &adapter_id)
+    crate::machine_adapters::spawn_refusal(report.as_ref(), &machine, &adapter_id, working_dir)
         .map_or(Ok(adapter_id), |error| Err((StatusCode::CONFLICT, Json(ApiError { error }))))
 }
 
@@ -88,11 +89,9 @@ pub async fn persist_spawn_capability(
     permission_mode: Option<cctui_proto::adapter::PermissionMode>,
     token_session_id: &str,
 ) {
-    let mut cap = if let Some(cap) = req.spawn_capability.clone().filter(|c| !c.is_empty()) {
-        cap
-    } else {
-        default_capability_for(state, machine_uuid).await
-    };
+    let asked = req.spawn_capability.clone().filter(|c| !c.is_empty() || c.is_none());
+    let mut cap =
+        if let Some(cap) = asked { cap } else { default_capability_for(state, machine_uuid).await };
     let launched = permission_mode.unwrap_or(cctui_proto::adapter::PermissionMode::Ask);
     cap.max_permission_mode = Some(
         cap.max_permission_mode

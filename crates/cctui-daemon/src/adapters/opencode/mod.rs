@@ -349,7 +349,8 @@ impl Pump {
         let agent_mcp = crate::adapters::agent_mcp::AgentMcp::for_capability(
             &key,
             launch.spawn_capability.as_ref(),
-        );
+        )
+        .map(|m| m.with_lent(crate::lent_tool::find(&launch.plugins)));
         let attachments = match crate::adapters::uploads::stage_bootstrap(&key, &spec.bootstrap) {
             Ok(paths) => paths,
             Err(err) => {
@@ -443,7 +444,8 @@ impl Pump {
         let agent_mcp = crate::adapters::agent_mcp::AgentMcp::for_capability(
             &key,
             launch.spawn_capability.as_ref(),
-        );
+        )
+        .map(|m| m.with_lent(crate::lent_tool::find(&launch.plugins)));
         tracing::info!(%key, sessions = sessions.len(), "opencode: restoring sessions");
         self.run_session(SpawnParams {
             agent: restored_agent(&first, &self.cfg),

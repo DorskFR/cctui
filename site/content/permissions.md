@@ -14,9 +14,11 @@ An agent can stop and ask before it runs a command or changes a file. cctui show
 | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
 | **permission**   | Read the tool and its input, then **Allow** or **Deny**. Some harnesses offer their own choices                     |
 | **❓ Question**  | Pick an option or write under **Other…**, then **Send answer**                                                      |
-| **📋 Plan**      | **Yes, and auto-accept edits**, **Yes, and manually approve edits**, **No, keep planning**, or write what to change |
+| **📋 Plan**      | **Yes, and stop asking**, **Yes, and manually approve edits**, **No, keep planning**, or write what to change       |
 | **folder trust** | Claude Code asks this once for a new folder. **Trust** lets it read, edit and run files there                       |
-| **🙋 Needs you** | Tasks the agent left for you. Tick them when they are done. **Blocking** means the agent cannot go on without it    |
+| **🙋 Needs you** | Tasks and questions the agent left for you. Tap one of its answers or write your own, or tick a task when it is done. You can undo an answer for six seconds. **Blocking** means the agent cannot go on without it |
+
+While a permission request waits, the terminal of the session shows nothing. Answer it in cctui, or press Esc in the terminal. It waits for up to 24 hours.
 
 A very long request is cut and then ends in "…". If you need the rest, look at the tool call in the transcript.
 
@@ -48,7 +50,7 @@ Details to know:
 
 The switch **Auto-approve** above the transcript answers all permission requests of that session with yes. Questions, plans and folder trust still wait for you.
 
-It is separate from the permission mode and works for requests that come after you switch it on. A restart of the cctui server switches it off.
+It is separate from the permission mode and works for requests that come after you switch it on. It stays on, also after a restart of the cctui server, until you switch it off. Only a person can switch it on.
 
 ## Rules for all sessions
 

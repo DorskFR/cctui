@@ -42,7 +42,7 @@ fn scrape_owner(principal: Option<Principal>) -> Result<Option<Uuid>, StatusCode
 
 #[cfg(test)]
 mod tests {
-    use cctui_server_kernel::auth::{AuthContext, KeyKind, Principal, Scope};
+    use cctui_server_kernel::auth::{AuthContext, ClientGrant, KeyKind, Principal, Scope};
 
     use super::*;
 
@@ -73,6 +73,16 @@ mod tests {
             (KeyKind::Worker, true),
             (KeyKind::Dispatcher, false),
             (KeyKind::Plugin("ghreview".to_owned()), false),
+            (
+                KeyKind::Client(ClientGrant {
+                    key_id: Uuid::nil(),
+                    label: None,
+                    profile_id: Uuid::nil(),
+                    machine_id: Uuid::nil(),
+                    working_dir: "/w".to_owned(),
+                }),
+                false,
+            ),
         ] {
             let key = principal(kind.clone(), &Scope::all(), machine);
             assert_eq!(scrape_owner(Some(key)), Err(StatusCode::FORBIDDEN), "{kind:?}");

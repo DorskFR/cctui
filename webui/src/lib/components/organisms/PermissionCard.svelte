@@ -3,6 +3,8 @@
 	import type { PermReq } from '#lib/ws.svelte.ts';
 	import { Badge, Button, Card, Text } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
+	import { toasts } from '#lib/toast.svelte.ts';
+	import { answerGuard } from './conversation/answerGuard';
 
 	let {
 		req,
@@ -11,6 +13,16 @@
 		req: PermReq;
 		onrespond: (rid: string, allow: boolean, optionId?: string) => void;
 	} = $props();
+
+	let text = $state<HTMLElement>();
+	let whole = $state(false);
+	const unread = {
+		text: () => text,
+		open: () => {
+			whole = true;
+			toasts.info(m.permission_read_first());
+		}
+	};
 
 	const options = $derived(req.options ?? []);
 	const allows = (kind: string) => kind.startsWith('allow');
@@ -34,6 +46,7 @@
 	});
 </script>
 
+<div class="guard" use:answerGuard={unread}>
 <Card tone="attention" padding="sm" gap="var(--sp-2)">
 	<div class="row">
 		<Badge tone="warn">{m.permission_badge()}</Badge>
@@ -41,24 +54,33 @@
 	</div>
 	{#if req.description}<Text as="p" tone="muted" size="sm">{req.description}</Text>{/if}
 	{#if planMarkdown != null}
-		<div class="plan-body">{@html renderMarkdown(planMarkdown)}</div>
-	{:else if req.input_preview}<pre class="prev mono">{req.input_preview}</pre>{/if}
+		<div class="plan-body" class:whole bind:this={text}>{@html renderMarkdown(planMarkdown)}</div>
+	{:else if req.input_preview}<pre class="prev mono" class:whole bind:this={text}>{req.input_preview}</pre>{/if}
 	<div class="row acts">
 		{#if options.length}
-			{#each options as o (o.option_id)}
+			{#each options as o, i (i)}
 				<Button
 					variant={variant(o)}
+					data-answers={allows(o.kind) ? 'approve' : 'refuse'}
 					onclick={() => onrespond(req.request_id, allows(o.kind), o.option_id)}>{o.name || o.kind}</Button
 				>
 			{/each}
 		{:else}
-			<Button variant="ghost" onclick={() => onrespond(req.request_id, false)}>{m.permission_deny()}</Button>
-			<Button variant="primary" onclick={() => onrespond(req.request_id, true)}>{m.permission_allow()}</Button>
+			<Button variant="ghost" data-answers="refuse" onclick={() => onrespond(req.request_id, false)}
+				>{m.permission_deny()}</Button
+			>
+			<Button variant="primary" data-answers="approve" onclick={() => onrespond(req.request_id, true)}
+				>{m.permission_allow()}</Button
+			>
 		{/if}
 	</div>
 </Card>
+</div>
 
 <style>
+	.guard {
+		display: contents;
+	}
 	.prev {
 		max-height: 8rem;
 		overflow-y: auto;
@@ -77,6 +99,9 @@
 		background: var(--bg);
 		border-radius: var(--r-sm);
 		padding: var(--sp-2);
+	}
+	.whole {
+		max-height: none;
 	}
 	.acts {
 		justify-content: flex-end;

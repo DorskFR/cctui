@@ -11,7 +11,7 @@ use super::state::App;
 /// The plan continuations, in the order the harness's own form lists them. The
 /// index is what rides along as the structured pick.
 pub const PLAN_OPTIONS: [&str; 3] =
-    ["Yes, and auto-accept edits", "Yes, and manually approve edits", "No, keep planning"];
+    ["Yes, and stop asking", "Yes, and manually approve edits", "No, keep planning"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskOption {

@@ -17,7 +17,7 @@ pub use self::unredacted::{
     CLOSE as UNREDACTED_CLOSE, MAX_SPAN as UNREDACTED_MAX_SPAN, OPEN as UNREDACTED_OPEN,
 };
 
-pub use self::stream::{STREAM_HOLD_MAX, split_streamed_secrets};
+pub use self::stream::{HELD_ITEMS, Held, STREAM_HOLD_MAX, split_streamed_secrets};
 
 pub use self::user::{
     MIN_ECHO_LITERAL_LEN, USER_CATEGORY, USER_PLACEHOLDER, UserLiterals, collect_user_literals,
@@ -72,6 +72,14 @@ pub struct CompiledPatterns {
     key: Vec<u8>,
     allow: BTreeSet<String>,
     honour_unredacted: bool,
+    over_words: OverWords,
+}
+
+/// The user's patterns that can match across a space, where a stream is cut otherwise.
+struct OverWords {
+    patterns: Vec<Regex>,
+    /// The most characters a match can have; `None`: no limit known.
+    reach: Option<usize>,
 }
 
 impl CompiledPatterns {
@@ -84,6 +92,7 @@ impl CompiledPatterns {
             key: Vec::new(),
             allow: BTreeSet::new(),
             honour_unredacted: false,
+            over_words: OverWords { patterns: Vec::new(), reach: Some(0) },
         }
     }
 
@@ -602,10 +611,11 @@ const BUILTINS: &[Builtin] = &[
         group: 1,
         high_entropy: false,
     },
+    // A search or a numbered listing puts `path:17:` or `17:` before the line.
     B {
         category: "env_assignment",
         family: "generic",
-        regex: r"(?m)^\s*(?:export\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|APIKEY|API_KEY|CREDENTIAL)[A-Z0-9_]*\s*=\s*([^\s\[\]]{8,})",
+        regex: r"(?m)^(?:[^\s=]*[:-])?(?:\s*\d+[:\t→-])?\s*(?:export\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|APIKEY|API_KEY|CREDENTIAL|(?:VAULT|PRIVATE|SIGNING|ENCRYPTION|MASTER|DISPATCHER)_KEY)[A-Z0-9_]*\s*=\s*([^\s\[\]]{8,})",
         group: 1,
         high_entropy: true,
     },
@@ -669,6 +679,13 @@ fn secret_key_re() -> &'static Regex {
 
 fn is_secret_key_name(name: &str) -> bool {
     secret_key_re().is_match(name)
+}
+
+/// Whether `name = value` is a setting that holds a secret.
+#[must_use]
+pub fn names_a_secret(name: &str, value: &str) -> bool {
+    (is_secret_key_name(name) || name.to_ascii_uppercase().ends_with("_KEY"))
+        && looks_like_secret_value(value)
 }
 
 /// Whether a value sitting under a secret-announcing key is opaque enough to be
@@ -789,6 +806,7 @@ pub fn compile(enabled: bool, user: &[(String, String)], key: &[u8]) -> Compiled
         key: key.to_vec(),
         allow: BTreeSet::new(),
         honour_unredacted: false,
+        over_words: stream::over_words(user),
     }
 }
 
@@ -1377,6 +1395,26 @@ mod tests {
         assert!(out.starts_with("export FIREWORKS_API_KEY=[REDACTED:env_assignment:"), "{out}");
         assert!(out.ends_with("next line"));
         assert!(!out.contains("zX9qLmNb2v8Kd4Rt"));
+    }
+
+    #[test]
+    fn env_assignment_in_a_search_result_or_a_listing_is_masked() {
+        let value = "zX9q.mNb2-Kd4Rt";
+        for before in
+            ["conf/main.tf:17:  ", "conf/main.tf-17-  ", "17:", "    17\t", "   17→", "main.tf: "]
+        {
+            for name in ["APP_TOKENS", "APP_VAULT_KEY", "APP_DISPATCHER_KEY"] {
+                let out = redact_str(&format!("a first line\n{before}{name} = \"{value}\"\nnext"));
+                assert!(!out.contains(value), "{before:?} {name}: {out}");
+                assert!(out.starts_with(&format!("a first line\n{before}{name} = [")), "{out}");
+                assert!(out.ends_with("\nnext"), "{out}");
+            }
+        }
+        for plain in
+            ["see TOKEN = the thing", "SORT_KEY = created_at", "main.rs:4: let key = compute()"]
+        {
+            assert_eq!(redact_str(plain), plain);
+        }
     }
 
     #[test]

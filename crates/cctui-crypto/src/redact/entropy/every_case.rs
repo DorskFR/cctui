@@ -283,6 +283,56 @@ fn a_document_link_stays_usable() {
     }
 }
 
+/// A link to a chat message is no secret. Whatever else stands in it, or beside it, still is.
+#[test]
+fn a_chat_link_stays_usable() {
+    let patterns = compile(true, &[], b"");
+    for channel in ["C08QZ4M7XKT", "D06TR2W9BNA", "G7HK3PVX5"] {
+        let link = format!("https://some-team2.slack.com/archives/{channel}/p1735441208364517");
+        let thread = format!("{link}?thread_ts=1735441197.403829&cid={channel}");
+        for text in [
+            link.clone(),
+            thread.clone(),
+            format!("see <{link}|this> and [that]({thread})."),
+            format!(r#"{{"url": "{thread}"}}"#),
+            format!("{link}\n{link}"),
+        ] {
+            assert_eq!(masked(&text, &patterns), text);
+        }
+        for secret in [STD, URL, ALNUM] {
+            for text in [
+                format!("{link}?token={secret}"),
+                format!("{thread}&x={secret}"),
+                format!("{link}#{secret}"),
+                format!("{link}/{secret}"),
+                format!("{link}{secret}"),
+                format!("{link} {secret}"),
+                format!("{secret} {link}"),
+                format!("https://some-team2.slack.com/archives/{channel}/{secret}"),
+                format!("https://some-team2.slack.com/archives/{secret}/p1735441208364517"),
+                format!("https://hooks.slack.com/services/{channel}/{secret}"),
+            ] {
+                let shown = masked(&text, &patterns);
+                assert!(!shown.contains(&secret[..12]), "{text}: {shown}");
+            }
+        }
+    }
+    let link = "https://team.slack.com/archives/C08QZ4M7XKT/p1735441208364517";
+    for other in [
+        link.replace("https://team.", "team."),
+        link.replace("https://", "http://"),
+        link.replace("team.slack.", "team.slack.example."),
+        link.replace("slack.", "notslack."),
+        link.replace("/archives/", "/archive2/"),
+        link.replace("C08QZ4M7XKT", "X08QZ4M7XKT"),
+        link.replace("C08QZ4M7XKT", "C08QZ4m7XKT"),
+        link.replace("p1735441208364517", "p17354412083645172"),
+        link.replace("p1735441208364517", "p173544120836451a"),
+    ] {
+        assert_ne!(masked(&other, &patterns), other);
+    }
+}
+
 /// File names and links to one version of a file stay readable; a secret among words in a path is
 /// still found.
 #[test]

@@ -187,9 +187,24 @@ pub struct LaunchEnv {
     pub hook_policy: Option<cctui_proto::hook_policy::SessionHookPolicy>,
     /// The mode the session last reported; `None` when nobody recorded one.
     pub permission_mode: Option<cctui_proto::adapter::PermissionMode>,
+    /// The mode chosen for it in cctui, likewise.
+    pub chosen_mode: Option<cctui_proto::adapter::PermissionMode>,
     /// The model and effort the session last reported, likewise.
     pub model: Option<String>,
     pub effort: Option<String>,
+}
+
+impl LaunchEnv {
+    /// The mode to go on in, for an adapter that keeps no sealed record of the choice.
+    #[must_use]
+    pub const fn mode(&self) -> Option<cctui_proto::adapter::PermissionMode> {
+        use cctui_proto::adapter::PermissionMode;
+        match (self.chosen_mode, self.permission_mode) {
+            (Some(chosen), Some(reported)) => Some(PermissionMode::stricter(chosen, reported)),
+            (Some(mode), None) | (None, Some(mode)) => Some(mode),
+            (None, None) => None,
+        }
+    }
 }
 
 pub async fn resolve_launch(
@@ -210,7 +225,7 @@ pub async fn resolve_launch(
             let plugins = resp.plugins.clone();
             let context = resp.context.clone();
             let hook_policy = resp.hook_policy.clone();
-            let permission_mode = resp.permission_mode;
+            let (permission_mode, chosen_mode) = (resp.permission_mode, resp.chosen_mode);
             let (model, effort) = (resp.model.clone(), resp.effort.clone());
             let env = launch_env_decision(adapter, local_id, &resp, hint, required_keys)?;
             Ok(LaunchEnv {
@@ -221,6 +236,7 @@ pub async fn resolve_launch(
                 context,
                 hook_policy,
                 permission_mode,
+                chosen_mode,
                 model,
                 effort,
             })
@@ -552,6 +568,7 @@ mod tests {
                     skills_hash: "abcdef".into(),
                     files: vec!["yubisashi/SKILL.md".into()],
                     env: BTreeMap::new(),
+                    tool: None,
                 }],
                 ..Default::default()
             })

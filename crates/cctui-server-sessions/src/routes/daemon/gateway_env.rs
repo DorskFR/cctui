@@ -87,6 +87,7 @@ pub async fn gateway_env_for<S: SessionsContext>(
             context: Vec::new(),
             hook_policy: None,
             permission_mode: None,
+            chosen_mode: None,
             model: None,
             effort: None,
             deny_rules: None,
@@ -116,13 +117,18 @@ pub async fn gateway_env_for<S: SessionsContext>(
     let context = context?;
     let bound = bound?;
     let hook_policy = hook_policy?;
-    let Reported { permission_mode, model, effort } = last?;
+    let Reported { permission_mode, chosen_mode, model, effort } = last?;
     // The machine user's whip stall-phrase override rides this pull to reach
     // the connectionless `whip-stop-hook`, bound or not.
     let whip_phrases =
         user_settings.as_ref().and_then(crate::routes::settings::whip_stop_phrases_of);
-    let plugins =
+    let mut plugins =
         if with_plugins { state.session_plugins(user_settings.as_ref()) } else { Vec::new() };
+    if plugins.iter().any(|p| p.tool.is_some()) && of_a_program(state, session_id).await {
+        for plugin in &mut plugins {
+            plugin.tool = None;
+        }
+    }
     let (account_bound, env, settings) = bound.map_or_else(
         || (false, std::collections::BTreeMap::default(), None),
         |BoundLaunch { env, settings }| (true, env, settings),
@@ -137,6 +143,7 @@ pub async fn gateway_env_for<S: SessionsContext>(
         context,
         hook_policy: Some(hook_policy),
         permission_mode,
+        chosen_mode,
         model,
         effort,
         deny_rules: Some(crate::deny_rules::switched_on(user_settings.as_ref())),
@@ -154,10 +161,11 @@ async fn recorded_hook_policy<S: SessionsContext>(
     })
 }
 
-/// How the session said it runs; what it never said is `None`.
+/// How the session said it runs, and the mode chosen for it; `None` where nobody said.
 #[derive(Default)]
 struct Reported {
     permission_mode: Option<cctui_proto::adapter::PermissionMode>,
+    chosen_mode: Option<cctui_proto::adapter::PermissionMode>,
     model: Option<String>,
     effort: Option<String>,
 }
@@ -167,9 +175,12 @@ async fn last_reported<S: SessionsContext>(
     state: &S,
     session_id: &str,
 ) -> Result<Reported, StatusCode> {
-    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT permission_mode, model, effort FROM sessions WHERE id = $1",
-    )
+    type Row = (Option<String>, Option<String>, Option<String>, Option<String>);
+    let row: Option<Row> = sqlx::query_as(concat!(
+        "SELECT s.permission_mode, ",
+        cctui_server_kernel::chosen_mode_sql!("s"),
+        ", s.model, s.effort FROM sessions s WHERE s.id = $1",
+    ))
     .bind(session_id)
     .fetch_optional(state.pool())
     .await
@@ -177,13 +188,23 @@ async fn last_reported<S: SessionsContext>(
         tracing::error!(%session_id, "daemon gateway-env mode and model lookup failed: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    Ok(row.map_or_else(Reported::default, |(label, model, effort)| Reported {
-        permission_mode: label
-            .as_deref()
-            .and_then(cctui_proto::adapter::PermissionMode::from_session_label),
+    let mode = |label: Option<String>| {
+        label.as_deref().and_then(cctui_proto::adapter::PermissionMode::from_session_label)
+    };
+    Ok(row.map_or_else(Reported::default, |(reported, chosen, model, effort)| Reported {
+        permission_mode: mode(reported),
+        chosen_mode: mode(chosen),
         model,
         effort,
     }))
+}
+
+/// A program started the session, as a lent app does for a planner of its own. Unknown counts as yes.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn of_a_program<S: SessionsContext>(state: &S, session_id: &str) -> bool {
+    cctui_server_kernel::store::client_keys::starter(state.pool(), session_id)
+        .await
+        .map_or(true, |starter| starter.is_some())
 }
 
 #[tracing::instrument(target = "otel", skip_all)]

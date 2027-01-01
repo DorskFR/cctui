@@ -1,5 +1,5 @@
 use axum::http::Method;
-use cctui_server_kernel::routing::{get, post};
+use cctui_server_kernel::routing::{delete, get, post};
 
 use super::{sess_read, sess_write};
 use crate::authz::Routes;
@@ -17,6 +17,20 @@ pub(super) fn register(r: Routes) -> Routes {
         &[Method::POST],
         "/sessions/{id}/user-actions/{aid}/tick",
         post(cctui_server_notify::routes::user_actions::ui_tick::<crate::state::AppState>),
+        Authn::Bearer,
+        sess_write(),
+    )
+    .add(
+        &[Method::POST],
+        "/sessions/{id}/user-actions/{aid}/answer",
+        post(crate::routes::user_action_answer::answer),
+        Authn::Bearer,
+        sess_write(),
+    )
+    .add(
+        &[Method::DELETE],
+        "/sessions/{id}/user-actions/{aid}/answer",
+        delete(crate::routes::user_action_answer::take_back),
         Authn::Bearer,
         sess_write(),
     )

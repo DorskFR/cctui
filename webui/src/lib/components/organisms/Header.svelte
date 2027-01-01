@@ -7,6 +7,7 @@
 	import HeaderBrand from './header/HeaderBrand.svelte';
 	import ListBoundary from '#lib/components/molecules/ListBoundary.svelte';
 	import NotificationBell from '#lib/components/organisms/NotificationBell.svelte';
+	import WorkJobs from '#lib/components/organisms/WorkJobs.svelte';
 	import AccountMenu from './header/AccountMenu.svelte';
 	import HeaderStatus from './header/HeaderStatus.svelte';
 	import { installShellWatchers } from './header/shellWatchers.svelte.ts';
@@ -40,7 +41,11 @@
 				/>
 				<FontScalePicker />
 			</span>
-			<ListBoundary name="notifications"><NotificationBell /></ListBoundary>
+			<ListBoundary name="notifications">
+				<WorkJobs>
+					{#snippet children(jobs)}<NotificationBell {jobs} />{/snippet}
+				</WorkJobs>
+			</ListBoundary>
 			<AccountMenu />
 		</div>
 	</div>

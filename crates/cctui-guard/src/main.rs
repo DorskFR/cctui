@@ -59,6 +59,11 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:9999")]
     listen: SocketAddr,
 
+    /// Unix socket to answer on as well. In a directory the agent can't write, nobody else can
+    /// answer there once the guard is gone, unlike on a port.
+    #[arg(long = "listen-unix")]
+    listen_unix: Option<PathBuf>,
+
     /// Root-owned state file.
     #[arg(long, default_value = "/var/run/workflow-guard/state")]
     state: PathBuf,
@@ -93,6 +98,12 @@ struct Cli {
     /// `[llmjudge]` ⇒ that step's transition is refused (fail closed).
     #[arg(long = "judge-cmd", env = "GUARD_JUDGE_CMD")]
     judge_cmd: Option<String>,
+
+    /// One word of the command that `[gate]`, per-transition gate and judge
+    /// commands run through, e.g. `--gate-wrapper=cctui-supervisor
+    /// --gate-wrapper=--` (repeatable, in order).
+    #[arg(long = "gate-wrapper", allow_hyphen_values = true)]
+    gate_wrapper: Vec<String>,
 
     /// Append every `/check` and `/transition` decision as a JSON line here. The
     /// guard-proxy points its own `--decision-log` at the same file so egress
@@ -135,6 +146,12 @@ enum Command {
     Wants {
         /// Prompt markdown, or a `workflow.json`, which always wants one.
         prompt: PathBuf,
+    },
+    /// List the steps of a context pack that behave differently since 0.37.0, by file and
+    /// number and with the reason, without any text of the prompts. Reads only.
+    UpgradeCheck {
+        /// The pack's folder, the one with `prompts/`.
+        pack: PathBuf,
     },
     /// Print the most recent exec denials ("Permission denied" on a command).
     Why(WhyArgs),
@@ -426,6 +443,47 @@ fn wants_guard(prompt: &Path) -> anyhow::Result<bool> {
     Ok(json || speaks_to_guard(&text) || sent())
 }
 
+/// Print what 0.37.0 changes for `pack`. `false` when a prompt could not be read as a worker
+/// would read it, so that its steps are not told.
+fn run_upgrade_check(pack: &Path) -> anyhow::Result<bool> {
+    let prompts = cctui_guard::upgrade::prompts(pack)
+        .map_err(|e| anyhow::anyhow!("no prompts to read in {}: {e}", pack.display()))?;
+    let rules = cctui_guard::upgrade::rules_file(pack);
+    println!("rules: {}", rules.as_deref().map_or_else(|| "none".into(), Path::to_string_lossy));
+    let rules = rules.unwrap_or_else(|| pack.join("guard-rules.md"));
+    let (mut checked, mut steps, mut changed, mut unread) = (0, 0, 0, 0);
+    for path in &prompts {
+        let name = path.strip_prefix(pack).unwrap_or(path).display();
+        if !wants_guard(path)? {
+            continue;
+        }
+        let Ok((workflow, _)) = load_workflow(path) else {
+            println!("{name}: not readable as a prompt with steps, `cctui-guard lint` says why");
+            unread += 1;
+            continue;
+        };
+        let resolved = resolve_sets(None, &rules, path, &workflow);
+        if !resolved.import_errors.is_empty() || !undefined_sets(&workflow, &resolved).is_empty() {
+            println!("{name}: uses a set that is not defined, `cctui-guard lint` says which");
+            unread += 1;
+            continue;
+        }
+        checked += 1;
+        steps += workflow.steps.len();
+        let told = cctui_guard::upgrade::of_workflow(&workflow, &resolved.sets);
+        changed += told.iter().map(|(step, _)| step).collect::<HashSet<_>>().len();
+        for (step, change) in told {
+            println!("{name}: step {step}: {change}");
+        }
+    }
+    println!(
+        "{changed} of {steps} steps change, in {checked} prompts with rules ({} without, {unread} \
+         not checked)",
+        prompts.len() - checked - unread
+    );
+    Ok(unread == 0)
+}
+
 /// The first step number used twice: the later step would drop the rules of the
 /// earlier one.
 fn repeated_step(ids: &[u32]) -> Option<u32> {
@@ -505,6 +563,9 @@ async fn main() -> anyhow::Result<()> {
         println!("no rules in {}", prompt.display());
         std::process::exit(NO_GUARD);
     }
+    if let Some(Command::UpgradeCheck { pack }) = &cli.command {
+        return if run_upgrade_check(pack)? { Ok(()) } else { std::process::exit(1) };
+    }
     if let Some(Command::Why(args)) = &cli.command {
         print!("{}", cctui_guard::exec::why::fetch(guard_addr(&args.guard))?);
         return Ok(());
@@ -573,6 +634,7 @@ async fn main() -> anyhow::Result<()> {
             Duration::from_secs(cli.gate_timeout_secs),
             Duration::from_secs(cli.judge_timeout_secs),
         )
+        .with_gate_wrapper(cli.gate_wrapper.clone())
         .with_proxy_handshake(
             Some(cli.proxy_ready.clone()),
             Duration::from_millis(cli.proxy_ready_timeout_ms),
@@ -582,11 +644,37 @@ async fn main() -> anyhow::Result<()> {
 
     let why = Arc::new(WhyRing::default());
     arm_exec(&cli, &engine, &why)?;
-    let app = router_with_why(engine, why);
+    serve(&cli, router_with_why(engine, why)).await
+}
+
+async fn serve(cli: &Cli, app: axum::Router) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
     tracing::info!("Listening on {}", cli.listen);
-    axum::serve(listener, app).await?;
+    let Some(path) = &cli.listen_unix else {
+        axum::serve(listener, app).await?;
+        return Ok(());
+    };
+    let socket = bind_unix(path)?;
+    tracing::info!("Listening on {}", path.display());
+    tokio::try_join!(
+        axum::serve(listener, app.clone()).into_future(),
+        axum::serve(socket, app).into_future()
+    )?;
     Ok(())
+}
+
+/// A socket every user may ask, in place of one a former guard left.
+fn bind_unix(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        anyhow::bail!("cannot replace {}: {e}", path.display());
+    }
+    let socket = tokio::net::UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    Ok(socket)
 }
 
 #[cfg(test)]
@@ -605,6 +693,15 @@ mod tests {
         let cli = Cli::try_parse_from(["cctui-guard", "--prompt", "p.md"]).unwrap();
         assert!(cli.exec_socket.is_none());
         assert_eq!(cli.exec_timeout_ms, 5000);
+    }
+
+    #[test]
+    fn the_gate_wrapper_keeps_its_words_in_order() {
+        let words = ["cctui-supervisor", "--ro", "/usr", "--user", "1000", "--"];
+        let flags = words.map(|w| format!("--gate-wrapper={w}"));
+        let args = std::iter::once("cctui-guard".to_string()).chain(flags);
+        assert_eq!(Cli::try_parse_from(args).unwrap().gate_wrapper, words);
+        assert!(Cli::try_parse_from(["cctui-guard"]).unwrap().gate_wrapper.is_empty());
     }
 
     #[test]

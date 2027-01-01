@@ -32,6 +32,15 @@ afterEach(() => {
 });
 
 describe("Settings save → load round-trip through the blob", () => {
+  it("schedules without asking is off until it is exactly true", () => {
+    expect(loadFromCache().schedulesWithoutAsking).toBe(false);
+    settings.setSchedulesWithoutAsking(true);
+    expect(loadFromCache().schedulesWithoutAsking).toBe(true);
+    settings.setSchedulesWithoutAsking(false);
+    expect(loadFromCache().schedulesWithoutAsking).toBe(false);
+    expect(mergeDefaults({ schedulesWithoutAsking: "yes" } as never).schedulesWithoutAsking).toBe(false);
+  });
+
   it("a plugin switch survives a persist then reload; unknown ids are dropped", () => {
     expect(loadFromCache().plugins.enabled).toEqual({});
     settings.setPluginEnabled("yubisashi", true);

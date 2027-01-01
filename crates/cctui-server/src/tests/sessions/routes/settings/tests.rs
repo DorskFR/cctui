@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use axum::extract::Path;
+use cctui_server_kernel::auth::KeyKind;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -110,9 +111,11 @@ async fn a_save_while_a_plugin_is_off_keeps_the_users_choice() {
     let state = AppState::for_test(pool.clone());
     let archive = cctui_server_extras::plugin_archive::test_support::demo_tgz(None, "1.0.0");
     let plugin = cctui_server_extras::plugin_archive::load_archive(&archive, true).unwrap();
+    state.plugins.detach();
     state.plugins.upsert_installed(plugin);
     let put = async |data: serde_json::Value| {
-        let read = get_settings(State(state.clone()), Extension(ctx(user_id))).await.unwrap().0;
+        let read =
+            get_settings(State(state.clone()), Extension(ctx(user_id)), None).await.unwrap().0;
         let body = SettingsPayload { version: 1, data, revision: read.revision };
         put_settings(State(state.clone()), Extension(ctx(user_id)), Json(body)).await.unwrap().0
     };
@@ -416,7 +419,7 @@ fn ctx(user_id: Uuid) -> AuthContext {
         user_id,
         key_id: Uuid::new_v4(),
         machine_id: None,
-        scopes: BTreeSet::new(),
+        scopes: BTreeSet::from([cctui_server_kernel::auth::Scope::Read]),
         expires_at: None,
     }
 }
@@ -472,7 +475,7 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
     assert_eq!(refused.status(), StatusCode::CONFLICT);
 
     let first = put(json!({ "nav": "top" }), None).await.unwrap().0;
-    let read_by_stale_tab = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    let read_by_stale_tab = get_settings(state(), Extension(ctx(user_id)), None).await.unwrap().0;
     assert_eq!(read_by_stale_tab.revision, first.revision);
 
     let second = put(json!({ "nav": "side" }), first.revision.clone()).await.unwrap().0;
@@ -482,7 +485,7 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
         panic!("a copy read before the second write must not overwrite it");
     };
     assert_eq!(refused.status(), StatusCode::CONFLICT);
-    let kept = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    let kept = get_settings(state(), Extension(ctx(user_id)), None).await.unwrap().0;
     assert_eq!(kept.data["nav"], json!("side"));
     assert_eq!(kept.revision, second.revision);
 
@@ -491,7 +494,7 @@ async fn put_settings_refuses_a_copy_read_before_another_write() {
     };
     assert_eq!(refused.status(), StatusCode::PRECONDITION_REQUIRED);
     assert!(refused.message().contains("nothing was saved"), "{}", refused.message());
-    let kept = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    let kept = get_settings(state(), Extension(ctx(user_id)), None).await.unwrap().0;
     assert_eq!((kept.data, kept.revision), (second.data, second.revision));
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
@@ -539,6 +542,36 @@ async fn a_page_of_0_35_keeps_the_settings_it_does_not_know() {
     for key in top.as_object().unwrap().keys() {
         assert!(cleared.data.get(key).is_none(), "{key}");
     }
+
+    // A page of 0.37 from before talking over a reply had settings of its own.
+    let mut chosen = json!({ "mode": "voice", "sentSound": false });
+    for (key, value) in [
+        ("bargeInMs", json!(900)),
+        ("bargeInLevel", json!("any")),
+        ("stopWords", json!(["basta"])),
+        ("muteCue", json!("sound")),
+        ("folders", json!({ "m/home": { "voice": "am_onyx", "speed": null } })),
+    ] {
+        chosen[key] = value;
+    }
+    let asks_no_more = json!({ "schedulesWithoutAsking": true, "voice": chosen });
+    let new = put(asks_no_more, cleared.revision).await;
+    let old = json!({ "voice": { "mode": "mic" } });
+    let saved = put(old, new.revision).await;
+    let kept = json!({
+        "mode": "mic", "bargeInMs": 900, "bargeInLevel": "any", "stopWords": ["basta"],
+        "muteCue": "sound", "folders": { "m/home": { "voice": "am_onyx", "speed": null } },
+    });
+    assert_eq!(saved.data["voice"], kept, "and what it did know, it cleared");
+    assert_eq!(saved.data["schedulesWithoutAsking"], true);
+    let none = json!({
+        "bargeInMs": 400, "bargeInLevel": "normal", "stopWords": [], "muteCue": "none",
+        "folders": {},
+    });
+    let today = json!({ "schedulesWithoutAsking": false, "voice": none });
+    let emptied = put(today, saved.revision).await;
+    assert_eq!(emptied.data["voice"], none, "today's page empties the list on purpose");
+    assert!(emptied.data.get("schedulesWithoutAsking").is_none(), "off is not stored");
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
 }
 
@@ -559,7 +592,7 @@ async fn only_a_person_changes_what_keeps_sessions_safe() {
     let machine = AuthContext { machine_id: Some(Uuid::new_v4()), ..ctx(user_id) };
     let put = async |who: &AuthContext, data: serde_json::Value| {
         let state = || State(AppState::for_test(pool.clone()));
-        let read = get_settings(state(), Extension(who.clone())).await.unwrap().0;
+        let read = get_settings(state(), Extension(who.clone()), None).await.unwrap().0;
         let body = SettingsPayload { version: 1, data, revision: read.revision };
         put_settings(state(), Extension(who.clone()), Json(body)).await
     };
@@ -607,7 +640,7 @@ async fn a_user(pool: &sqlx::PgPool) -> Uuid {
 
 async fn save(pool: &sqlx::PgPool, who: Uuid, data: serde_json::Value) -> SettingsPayload {
     let state = || State(AppState::for_test(pool.clone()));
-    let read = get_settings(state(), Extension(ctx(who))).await.unwrap().0;
+    let read = get_settings(state(), Extension(ctx(who)), None).await.unwrap().0;
     let body = SettingsPayload { version: 1, data, revision: read.revision };
     put_settings(state(), Extension(ctx(who)), Json(body)).await.unwrap().0
 }
@@ -665,7 +698,7 @@ async fn a_replaced_copy_is_kept_and_can_be_put_back() {
 
     let back = restore(state(), Extension(ctx(user_id)), id()).await.unwrap().0;
     assert_eq!(back.data, full);
-    let read = get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+    let read = get_settings(state(), Extension(ctx(user_id)), None).await.unwrap().0;
     assert_eq!((read.data, read.revision), (full, back.revision));
     assert_eq!(versions(user_id).await.len(), 2, "what a restore replaces is kept too");
 
@@ -687,7 +720,8 @@ async fn a_macros_redacted_text_is_stored_sealed_and_served_real() {
             cctui_server_kernel::crypto::install_vault_key(vec![7u8; 32]);
             let state = || State(AppState::for_test(pool.clone()));
             let user_id = a_user(&pool).await;
-            let read = async || get_settings(state(), Extension(ctx(user_id))).await.unwrap().0;
+            let read =
+                async || get_settings(state(), Extension(ctx(user_id)), None).await.unwrap().0;
             let sealed_on_disk = async || {
                 let stored: String = sqlx::query_scalar(
                     "SELECT string_agg(data::text, '') FROM (SELECT data FROM user_settings \
@@ -882,6 +916,28 @@ async fn a_mistaken_vault_key_seals_no_stored_macro() {
         assert_eq!(seal_stored(&pool).await, None, "the stored credential does not open");
         assert_eq!(stored().await, data, "nothing was touched");
 
+        sqlx::query("UPDATE account_providers SET encrypted_refresh_token = NULL WHERE id = $1")
+            .bind(provider)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (store, undo) in [
+            (
+                "UPDATE accounts SET env_json = $1::jsonb #>> '{encrypted_key}'",
+                "UPDATE accounts SET env_json = NULL",
+            ),
+            (
+                "INSERT INTO instance_settings (key, value) VALUES ('web_push_vapid', $1)",
+                "DELETE FROM instance_settings WHERE key = 'web_push_vapid'",
+            ),
+        ] {
+            let foreign = json!({ "encrypted_key": encrypt("other", &[8; 32]) });
+            sqlx::query(store).bind(foreign).execute(&pool).await.unwrap();
+            assert_eq!(seal_stored(&pool).await, None, "{store}");
+            assert_eq!(stored().await, data, "{store}");
+            sqlx::query(undo).execute(&pool).await.unwrap();
+        }
+
         sqlx::query("UPDATE account_providers SET encrypted_refresh_token = $2 WHERE id = $1")
             .bind(provider)
             .bind(encrypt("token", &[7; 32]))
@@ -936,4 +992,41 @@ async fn earlier_settings_thin_out_to_what_each_hour_began_with() {
     assert_eq!(new, (0..20).collect::<Vec<_>>(), "the last twenty all stay");
 
     sqlx::query("DELETE FROM users WHERE id = $1").bind(user_id).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_machine_reads_the_settings_without_what_was_typed_as_secret() {
+    let Some(url) = cctui_server_kernel::test_support::db_url("settings_for_a_machine") else {
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&url).await.expect("connect test db");
+    let user_id = a_user(&pool).await;
+    let state = || State(AppState::for_test(pool.clone()));
+    let data = json!({
+        "macros": { "items": [{ "id": "m", "prompt": "use <redacted>…", "sealed_prompt": "v1:aa" }] },
+        "secretScrubPatterns": ["hunter2-[0-9]+"],
+        "plugins": { "enabled": { "demo": true }, "config": { "demo": { "token": "t0p" } } },
+        "locale": "fr"
+    });
+    sqlx::query("INSERT INTO user_settings (user_id, version, data) VALUES ($1, 1, $2)")
+        .bind(user_id)
+        .bind(&data)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let person = ctx(user_id);
+    let machine = AuthContext { machine_id: Some(Uuid::new_v4()), ..person.clone() };
+    for (who, kind) in [(machine, KeyKind::Machine), (person.clone(), KeyKind::Worker)] {
+        let read = get_settings(state(), Extension(who), Some(Extension(kind))).await.unwrap().0;
+        let said = read.data.to_string();
+        for secret in ["v1:aa", "hunter2", "t0p"] {
+            assert!(!said.contains(secret), "{secret} in {said}");
+        }
+        assert_eq!(
+            (&read.data["locale"], &read.data["plugins"]["enabled"]["demo"]),
+            (&json!("fr"), &json!(true))
+        );
+    }
+    let read = get_settings(state(), Extension(person), None).await.unwrap().0;
+    assert_eq!(read.data["plugins"]["config"]["demo"]["token"], "t0p");
 }

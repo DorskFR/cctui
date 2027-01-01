@@ -506,6 +506,12 @@ tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
+id = "get_dispatch_records_worker_jobs"
+# GET /dispatch-records/worker-jobs — Worker jobs that were lost and need the user, and those waiting for room on a node.
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
 id = "post_dispatch_records_by_id_redispatch"
 # POST /dispatch-records/{id}/redispatch — Send a recorded dispatch again as a new dispatch.
 tui = "waived"
@@ -690,6 +696,12 @@ id = "get_models_by_harness"
 # GET /models/{harness} — Model and effort options for a harness picker (optional machine_id).
 tui = "handled"
 module = "app/effects.rs"
+
+[[route]]
+id = "get_client_models"
+# GET /client/models — For a program's own key: the models it may name when it starts a session.
+tui = "waived"
+reason = "asked by a program with its own key"
 
 [[route]]
 id = "get_meta_usage_probes"
@@ -1339,6 +1351,36 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "post_uploads"
+# POST /uploads — Begin the upload of one file in parts.
+tui = "waived"
+reason = "cctui-client sends large files ahead by itself, for the two routes that take files"
+
+[[route]]
+id = "get_uploads_by_id"
+# GET /uploads/{id} — Which parts of an upload have arrived, to resume it.
+tui = "waived"
+reason = "cctui-client sends large files ahead by itself, for the two routes that take files"
+
+[[route]]
+id = "delete_uploads_by_id"
+# DELETE /uploads/{id} — Cancel an upload and remove what arrived of it.
+tui = "waived"
+reason = "cctui-client sends large files ahead by itself, for the two routes that take files"
+
+[[route]]
+id = "put_uploads_by_id_parts_by_part"
+# PUT /uploads/{id}/parts/{part} — Send one part of an upload as the raw request body.
+tui = "waived"
+reason = "cctui-client sends large files ahead by itself, for the two routes that take files"
+
+[[route]]
+id = "post_uploads_by_id_finish"
+# POST /uploads/{id}/finish — Make a file of the parts, to name it in a later request.
+tui = "waived"
+reason = "cctui-client sends large files ahead by itself, for the two routes that take files"
+
+[[route]]
 id = "post_sessions_by_id_files"
 # POST /sessions/{id}/files — Attach files to a live session mid-conversation.
 tui = "handled"
@@ -1597,6 +1639,12 @@ tui = "handled"
 module = "app/effects.rs"
 
 [[route]]
+id = "get_sessions_by_id_text"
+# GET /sessions/{id}/text — Follow a session's reply text as newline-delimited JSON, with a client key only.
+tui = "waived"
+reason = "for a program with a client key; a person's client gets the same text over the socket"
+
+[[route]]
 id = "get_sessions_by_id_result"
 # GET /sessions/{id}/result — Completion state and final assistant text of a session.
 tui = "waived"
@@ -1743,6 +1791,18 @@ reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in
 [[route]]
 id = "post_sessions_by_id_user_actions_by_aid_tick"
 # POST /sessions/{id}/user-actions/{aid}/tick — Resolve one user action as the user (done or dropped).
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
+id = "post_sessions_by_id_user_actions_by_aid_answer"
+# POST /sessions/{id}/user-actions/{aid}/answer — Answer one user action with its options or own words; the agent gets it as a message.
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
+id = "delete_sessions_by_id_user_actions_by_aid_answer"
+# DELETE /sessions/{id}/user-actions/{aid}/answer — Take an answer back, as long as it has not gone to the agent.
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
@@ -2035,6 +2095,21 @@ tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
 
 [[route]]
+id = "get_users_by_id_keys_by_kid_purge"
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
+id = "put_users_by_id_keys_by_kid_purge"
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
+id = "post_users_by_id_keys_by_kid_purge_confirm"
+tui = "waived"
+reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
+
+[[route]]
 id = "post_version_refresh"
 # POST /version/refresh — Probe upstream for a newer release now instead of waiting out the background interval.
 tui = "waived"
@@ -2063,6 +2138,36 @@ id = "post_otlp_v1_traces"
 # POST /otlp/v1/traces — Forward the webui's OTLP trace export to this server's collector.
 tui = "waived"
 reason = "browser trace export relay for the webui; the TUI emits no browser traces"
+
+[[route]]
+id = "post_page_errors"
+# POST /page-errors — Write an error of the web page to the server's log, without what was on the page.
+tui = "waived"
+reason = "errors of the web page; the TUI writes its own log"
+
+[[route]]
+id = "get_lending"
+# GET /lending — The caller's apps that can be lent, whether each runs, and the session that has it.
+tui = "waived"
+reason = "an app is lent from the webui or in a voice call"
+
+[[route]]
+id = "get_lending_orders"
+# GET /lending/orders — For such an app itself: who has it, and what its owner said to that session.
+tui = "waived"
+reason = "asked by the lent app with its own key"
+
+[[route]]
+id = "put_sessions_by_id_lending_by_app"
+# PUT /sessions/{id}/lending/{app} — Lend an app to this session.
+tui = "waived"
+reason = "an app is lent from the webui or in a voice call"
+
+[[route]]
+id = "delete_sessions_by_id_lending_by_app"
+# DELETE /sessions/{id}/lending/{app} — Take a lent app back from this session.
+tui = "waived"
+reason = "an app is lent from the webui or in a voice call"
 
 # --- ServerEvent variants -----------------------------------------------------
 #
@@ -2225,6 +2330,16 @@ tui = "waived"
 reason = "the next session-list refresh applies the new hidden set"
 
 [[ws_event]]
+name = "lending_changed"
+tui = "waived"
+reason = "an app is lent from the webui or in a voice call"
+
+[[ws_event]]
+name = "voice_calls_changed"
+tui = "waived"
+reason = "voice input and playback need a browser audio stack; the TUI has none"
+
+[[ws_event]]
 name = "user_actions"
 tui = "waived"
 reason = "administration, spawn drafts, profiles, bookmarks and dispatch live in the webui; the TUI keeps the operator loop"
@@ -2317,6 +2432,18 @@ reason = "voice input and playback need a browser audio stack; the TUI has none"
 [[route]]
 id = "get_voice_voices"
 # GET /voice/voices
+tui = "waived"
+reason = "voice input and playback need a browser audio stack; the TUI has none"
+
+[[route]]
+id = "get_voice_calls"
+# GET /voice/calls
+tui = "waived"
+reason = "voice input and playback need a browser audio stack; the TUI has none"
+
+[[route]]
+id = "post_voice_calls_end"
+# POST /voice/calls/end
 tui = "waived"
 reason = "voice input and playback need a browser audio stack; the TUI has none"
 

@@ -16,4 +16,5 @@ export * from "./plugins";
 export * from "./scheduled";
 export * from "./events";
 export * from "./hiddenOwners";
+export * from "./lending";
 export * from "./notificationSettings";

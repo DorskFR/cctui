@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use cctui_proto::api::WorkerExit;
+use cctui_proto::api::worker_jobs::NoRoom;
 use cctui_proto::models::SessionEndReason;
 use uuid::Uuid;
 
@@ -62,6 +63,7 @@ pub fn end_reason_for(reason: &str) -> SessionEndReason {
         | "CreateContainerError"
         | "CreateContainerConfigError" => SessionEndReason::SpawnFailed,
         _ if reason.starts_with("pod pending")
+            || NoRoom::names(reason)
             || reason.starts_with("preflight:")
             || reason.starts_with("launch refused:") =>
         {
@@ -153,6 +155,10 @@ pub async fn sweep_unlocked(state: &impl DispatchLivenessContext) {
     if let Err(err) = dispatch_records::mark_registered(state.dispatch_pool()).await {
         tracing::warn!(%err, "dispatch record registration sweep failed");
     }
+    if let Err(err) = crate::dispatch_identity::forget_spent_keys(state.dispatch_pool()).await {
+        tracing::warn!(%err, "spent dispatch key sweep failed");
+    }
+    crate::unanswered::sweep(state).await;
     match live_handles(state.dispatch_pool()).await {
         Ok(rows) => {
             futures_util::stream::iter(rows)
@@ -266,7 +272,9 @@ async fn probe(state: &impl DispatchLivenessContext, row: LiveHandle) {
         HandleStatus::Failed(reason) => {
             verdict(state, &row.session_id, failure_text(reason, exit.as_ref())).await
         }
-        HandleStatus::Complete if state.execution_finished(&row.session_id).await => {
+        HandleStatus::Complete
+            if state.execution_finished(&row.session_id).await || delivered(state, &row).await =>
+        {
             (SessionEndReason::Completed, EXITED_CLEANLY.to_owned())
         }
         HandleStatus::Complete => match oom_kill(exit.as_ref()) {
@@ -277,7 +285,7 @@ async fn probe(state: &impl DispatchLivenessContext, row: LiveHandle) {
             Some(end) => end,
             None => return,
         },
-        HandleStatus::Running | HandleStatus::Queued => return,
+        HandleStatus::Running | HandleStatus::Queued(_) => return,
     };
     if !end_session(state.dispatch_pool(), &row.session_id, end_reason, &detail).await {
         return;
@@ -290,6 +298,24 @@ async fn probe(state: &impl DispatchLivenessContext, row: LiveHandle) {
     record_end(state, row, end_reason, &detail);
 }
 
+/// Whether this run's worker handed over its result file. With a clean exit
+/// that is finished work, even if the agent never took the guard's exit step.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %row.session_id))]
+async fn delivered(state: &impl DispatchLivenessContext, row: &LiveHandle) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM session_outcomes \
+                        WHERE session_id = $1 AND source = 'result_file' AND created_at >= $2)",
+    )
+    .bind(&row.session_id)
+    .bind(row.created_at)
+    .fetch_one(state.dispatch_pool())
+    .await
+    .unwrap_or_else(|err| {
+        tracing::warn!(%err, session_id = %row.session_id, "delivered result read failed");
+        false
+    })
+}
+
 const fn is_failure(end_reason: SessionEndReason) -> bool {
     matches!(
         end_reason,
@@ -299,7 +325,7 @@ const fn is_failure(end_reason: SessionEndReason) -> bool {
 
 /// The dispatch's name, else its session's, else the short session id.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-async fn dispatch_label(pool: &sqlx::PgPool, session_id: &str) -> String {
+pub(crate) async fn dispatch_label(pool: &sqlx::PgPool, session_id: &str) -> String {
     let name: Option<String> = sqlx::query_scalar(
         "SELECT COALESCE((SELECT name FROM dispatch_records WHERE session_id = $1), \
                          (SELECT session_name FROM sessions WHERE id = $1))",
@@ -314,14 +340,14 @@ async fn dispatch_label(pool: &sqlx::PgPool, session_id: &str) -> String {
     name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| session_id.chars().take(8).collect())
 }
 
-struct Failure<'a> {
-    session_id: &'a str,
-    owner: Option<Uuid>,
-    label: &'a str,
+pub(crate) struct Failure<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) owner: Option<Uuid>,
+    pub(crate) label: &'a str,
 }
 
 impl Failure<'_> {
-    fn notification(
+    pub(crate) fn notification(
         &self,
         end_reason: SessionEndReason,
         detail: &str,
@@ -419,7 +445,7 @@ async fn probe_unregistered(
     else {
         return;
     };
-    let queued = match status {
+    let (queued, waits_for) = match status {
         HandleStatus::Failed(reason) => {
             let detail = failure_text(reason, exit.as_ref());
             let dead = Unregistered {
@@ -431,11 +457,19 @@ async fn probe_unregistered(
             mark_failed(state, &dead, &detail).await;
             return;
         }
-        HandleStatus::Queued => true,
-        HandleStatus::Running => false,
-        HandleStatus::Complete | HandleStatus::Gone => return,
+        HandleStatus::Queued(waits_for) => (true, waits_for),
+        // A vanished workload leaves the queue too, so its record turns up as
+        // one that never started.
+        HandleStatus::Running | HandleStatus::Gone => (false, None),
+        HandleStatus::Complete => return,
     };
-    if let Err(err) = dispatch_records::set_queued(state.dispatch_pool(), &session_id, queued).await
+    if let Err(err) = dispatch_records::set_queued(
+        state.dispatch_pool(),
+        &session_id,
+        queued,
+        waits_for.as_deref(),
+    )
+    .await
     {
         tracing::warn!(%err, %session_id, "dispatch record queue state not stored");
     }
@@ -472,9 +506,24 @@ async fn mark_failed(state: &impl DispatchLivenessContext, dead: &Unregistered<'
             let label = dispatch_label(state.dispatch_pool(), session_id).await;
             let notice = Failure { session_id, owner: user_id, label: &label };
             state.notify(notice.notification(end_reason, detail, false));
+            if NoRoom::names(detail) {
+                give_up_waiting(state, dead).await;
+            }
         }
         Ok(false) => {}
         Err(err) => tracing::warn!(%err, %session_id, "dispatch record update failed"),
+    }
+}
+
+/// Take a worker given up for want of room out of the cluster, where it would
+/// still start once there is room. A failure here is made up for before the job
+/// is run again.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn give_up_waiting(state: &impl DispatchLivenessContext, dead: &Unregistered<'_>) {
+    if let Err(err) =
+        crate::routes::dispatch::remove_workload(state, dead.session_id, dead.user_id).await
+    {
+        tracing::warn!(session_id = %dead.session_id, %err, "waiting workload not removed");
     }
 }
 
@@ -528,6 +577,8 @@ mod tests {
                 "preflight: k8s API reachable (kubernetes.default.svc:443)",
                 SessionEndReason::SpawnFailed,
             ),
+            ("no room for memory in 240 minutes", SessionEndReason::SpawnFailed),
+            ("Evicted: The node was low on resource: memory.", SessionEndReason::Crashed),
             ("launch refused: hook policy unavailable", SessionEndReason::SpawnFailed),
             (
                 "launch refused: the daemon exited before registering the session",

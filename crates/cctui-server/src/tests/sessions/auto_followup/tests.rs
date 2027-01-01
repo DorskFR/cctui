@@ -228,6 +228,7 @@ fn scheduled_row(
         session_status: Some("active".into()),
         session_tempo: None,
         claim_token: Uuid::nil(),
+        origin: None,
     }
 }
 
@@ -261,6 +262,7 @@ fn inbox_event(f: &Fixture, batch: Uuid) -> cctui_server_sessions::inbox::claim:
         attempts: 0,
         batch_id: batch,
         created_at: chrono::Utc::now(),
+        not_before: chrono::Utc::now(),
         claim_token: Uuid::nil(),
     }
 }
@@ -498,6 +500,7 @@ async fn an_auto_followup_carries_the_replys_attachments_into_the_child() {
         name: "shot.png".to_owned(),
         bytes: axum::body::Bytes::copy_from_slice(&png),
         content_type: Some("image/png".to_owned()),
+        stored: None,
     };
     cctui_server_sessions::routes::attachments::record_uploads::<AppState>(
         &f.pool,

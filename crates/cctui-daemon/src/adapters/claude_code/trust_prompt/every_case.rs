@@ -135,7 +135,7 @@ fn escape_sequences_and_cuts_do_not_hide_the_dialog() {
 /// The keys move the cursor from the marked option onto "Yes" and confirm; with no mark the first
 /// option counts as marked. The screen check also wants the question on top and nothing below the
 /// options but the key hint of at most 64 characters. Bound: every order of question and options,
-/// each mark, both wordings, options numbered or not, and every ending; each piece missing once.
+/// each mark, every wording, options numbered or not, and every ending; each piece missing once.
 #[test]
 fn the_keys_reach_yes_from_the_marked_option() {
     let mut cases = 0;
@@ -150,6 +150,16 @@ fn the_keys_reach_yes_from_the_marked_option() {
     let words = [
         (QUESTION, "Yes, I trust this folder "),
         ("Do you trust the files in this folder? ", "Yes, proceed "),
+        ("Trust this folder? ", "Yes, I trust this folder "),
+        ("Trust this repository? ", "Yes, I trust this repository "),
+        (
+            "Trust this repository and your home folder? ",
+            "Yes, I trust this repository and my home folder ",
+        ),
+        (
+            "Trust every worktree listed in this folder, now or later? ",
+            "Yes, trust every listed worktree ",
+        ),
     ];
     for (question, accept) in words {
         for (yes_first, marked, numbered) in [true, false]

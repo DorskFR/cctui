@@ -261,6 +261,9 @@ pub struct VoiceConfigInfo {
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct VoiceSpeakRequest {
     pub text: String,
+    /// `opus`, `mp3`, `aac`, `flac`, `wav` or `pcm`; absent = the instance's.
+    #[cfg_attr(test, ts(optional))]
+    pub format: Option<String>,
     /// Read a summary of long text instead of all of it.
     #[cfg_attr(test, ts(optional))]
     pub summarize: Option<bool>,

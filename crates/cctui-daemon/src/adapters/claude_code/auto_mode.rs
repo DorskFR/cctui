@@ -75,6 +75,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: mode,
+            chosen_mode: None,
             children: Vec::new(),
         }
     }

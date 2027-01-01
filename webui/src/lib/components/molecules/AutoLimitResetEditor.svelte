@@ -1,5 +1,7 @@
 <script lang="ts">
-	import { Input, Switch, Text } from '@dorsk/tsumikit';
+	import { Switch, Text } from '@dorsk/tsumikit';
+	import { SLOT } from '#lib/components/atoms/InlineCode.svelte';
+	import NumberInText from '#lib/components/molecules/NumberInText.svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import type { AutoLimitReset } from '#lib/components/organisms/accounts/provider-drawer/auto-limit-reset.logic.ts';
 
@@ -8,7 +10,6 @@
 		family
 	}: {
 		value: AutoLimitReset;
-		/** `openai` shows the Codex knobs, `anthropic` the Claude one. */
 		family: 'openai' | 'anthropic';
 	} = $props();
 	const idBase = $derived(`auto-limit-reset-${family}`);
@@ -24,57 +25,26 @@
 		/>
 	</div>
 	<div class="knobs">
-		{#if family === 'openai'}
-			<label class="knob" for="{idBase}-used">
-				<Text as="span" size="xs" tone="muted">{m.auto_limit_reset_used_label()}</Text>
-				<Input
-					id="{idBase}-used"
-					type="number"
-					min="0"
-					max="100"
-					step="1"
-					size="sm"
-					mono
-					width="64px"
-					disabled={!value.enabled}
-					bind:value={value.used_pct}
-				/>
-			</label>
-			<label class="knob" for="{idBase}-expires">
-				<Text as="span" size="xs" tone="muted">{m.auto_limit_reset_expires_label()}</Text>
-				<Input
-					id="{idBase}-expires"
-					type="number"
-					min="0"
-					step="1"
-					size="sm"
-					mono
-					width="64px"
-					disabled={!value.enabled}
-					bind:value={value.expires_within_hours}
-				/>
-			</label>
-		{:else}
-			<label class="knob" for="{idBase}-weekly">
-				<Text as="span" size="xs" tone="muted">{m.auto_limit_reset_weekly_label()}</Text>
-				<Input
-					id="{idBase}-weekly"
-					type="number"
-					min="0"
-					max="100"
-					step="1"
-					size="sm"
-					mono
-					width="64px"
-					disabled={!value.enabled}
-					bind:value={value.weekly_max_pct}
-				/>
-			</label>
-		{/if}
+		<NumberInText
+			id="{idBase}-used"
+			text={m.auto_limit_reset_used({ percent: SLOT })}
+			min="0"
+			max="100"
+			step="1"
+			disabled={!value.enabled}
+			bind:value={value.week_used_pct}
+		/>
+		<NumberInText
+			id="{idBase}-left"
+			text={m.auto_limit_reset_left({ days: value.week_days_left ?? 0, field: SLOT })}
+			min="0"
+			max="6"
+			step="1"
+			disabled={!value.enabled}
+			bind:value={value.week_days_left}
+		/>
 	</div>
-	<Text as="p" tone="faint" size="xs">
-		{family === 'openai' ? m.auto_limit_reset_help_codex() : m.auto_limit_reset_help_claude()}
-	</Text>
+	<Text as="p" tone="faint" size="xs">{m.auto_limit_reset_help()}</Text>
 </div>
 
 <style>
@@ -94,11 +64,6 @@
 	.knobs {
 		display: flex;
 		flex-wrap: wrap;
-		gap: var(--sp-3);
-	}
-	.knob {
-		display: inline-flex;
-		align-items: center;
 		gap: var(--sp-2);
 	}
 </style>

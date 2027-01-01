@@ -136,13 +136,15 @@ The developer tools of the browser show error 403 for a WebSocket connection.
 
 ### macOS: "folder access denied" or "macOS needs permission approvals"
 
-**Cause:** macOS blocks the daemon or Claude Code from a protected folder or from the local network. cctui refuses to start Claude Code sessions on this Mac until it is fixed.
+**Cause:** macOS blocks the daemon or Claude Code from a protected folder or from the local network. With a blocked network cctui starts no Claude Code session on this Mac until it is fixed; with a blocked folder only the sessions inside that folder are refused.
 
 **Fix:** do the step [Full Disk Access](/enroll/#full-disk-access-on-a-mac), then run this at the Mac and accept its questions:
 
 ```sh
 ~/.local/bin/cctui-daemon doctor --grant
 ```
+
+The line "the running daemon" is the one that counts: the command makes the daemon check again, and prints what is still missing. "from this terminal" can say "ok" at the same time, because macOS gives the terminal its own permissions.
 
 ## The agent
 
@@ -169,7 +171,7 @@ The message contains "was not found on the daemon's PATH".
 
 **Cause:** the machine cannot reach the address in `CCTUI_EXTERNAL_URL`, or your proxy does not forward everything to cctui.
 
-**Fix:** check both with [Use a domain with TLS](/install/#use-a-domain-with-tls). Start a new session afterwards. If the message says that the gateway refused the base URL, an admin must add the host to **Allowed upstream hosts**: see [Accounts](/accounts/#add-an-api-key-or-your-own-endpoint).
+**Fix:** check both with [Use a domain with TLS](/install/#use-a-domain-with-tls). Start a new session afterwards. If the message says that the gateway refused the base URL, an admin must add the host to **Allowed private servers**: see [Accounts](/accounts/#add-an-api-key-or-your-own-endpoint).
 
 ### "codex's sandbox (bubblewrap) cannot start on this host"
 

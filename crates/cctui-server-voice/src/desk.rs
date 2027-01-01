@@ -516,7 +516,7 @@ const COMMON: &[&str] = &[
     "du", "et", "la", "le", "les", "moi", "non", "oui", "un", "une",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Named {
     pub id: String,
     pub name: String,
@@ -539,7 +539,7 @@ pub enum Route {
     Next,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Waiting {
     pub from: Named,
     pub text: String,
@@ -562,6 +562,18 @@ fn run_of(heard: &[&str], phrases: &[&[&str]]) -> usize {
 }
 
 pub type SharedDesk = Arc<Mutex<Desk>>;
+
+/// What one connection of a call leaves to the next, see [`Desk::leave`].
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Left {
+    known: Vec<Named>,
+    waiting: VecDeque<Waiting>,
+    unannounced: VecDeque<Named>,
+    drafts: HashMap<String, String>,
+    begun: HashMap<String, String>,
+    hushed: HashMap<String, String>,
+    hinted: bool,
+}
 
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -2263,6 +2275,78 @@ impl Desk {
             self.began(id, "");
             self.drafts.insert(id.to_owned(), text.to_owned());
         }
+    }
+
+    /// Whose answers wait here, or are being written.
+    #[must_use]
+    pub fn heard_from(&self) -> Vec<String> {
+        let waiting = self.waiting.iter().map(|w| &w.from.id);
+        let mut ids: Vec<String> = waiting.chain(self.drafts.keys()).cloned().collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// A desk with nothing but what a connection to another server left, for the next to inherit.
+    #[must_use]
+    pub fn of(left: Left) -> Self {
+        let nobody = Named { id: String::new(), name: String::new(), helper: false };
+        let Left { known, waiting, unannounced, drafts, begun, hushed, hinted } = left;
+        Self { known, drafts, begun, hushed, waiting, unannounced, hinted, ..Self::alone(nobody) }
+    }
+
+    /// Hands what waits to be heard, and what is known of the turns that still run,
+    /// to the desk of the next connection.
+    pub fn leave(&mut self) -> Left {
+        Left {
+            known: self.known.clone(),
+            waiting: std::mem::take(&mut self.waiting),
+            unannounced: std::mem::take(&mut self.unannounced),
+            drafts: std::mem::take(&mut self.drafts),
+            begun: std::mem::take(&mut self.begun),
+            hushed: std::mem::take(&mut self.hushed),
+            hinted: self.hinted,
+        }
+    }
+
+    /// Goes on with what the desk of the connection before has left.
+    pub fn inherit(&mut self, left: Left) {
+        let Left { known, waiting, unannounced, drafts, begun, hushed, hinted } = left;
+        if !self.fixed {
+            for session in known {
+                if !self.known.iter().any(|s| s.id == session.id) {
+                    self.known.push(session);
+                }
+            }
+        }
+        for (id, text) in hushed {
+            self.hushed.entry(id).or_insert(text);
+        }
+        for (id, prompt) in begun {
+            self.begun.entry(id).or_insert(prompt);
+        }
+        for (id, text) in drafts {
+            if self.knows(&id) {
+                self.drafts.entry(id).or_insert(text);
+            }
+        }
+        let newer = std::mem::take(&mut self.waiting);
+        for Waiting { from, text } in waiting.into_iter().chain(newer) {
+            if from.id == self.focus.id || !self.knows(&from.id) {
+                continue;
+            }
+            match self.waiting.iter_mut().find(|w| w.from.id == from.id) {
+                // Both connections were open when it came.
+                Some(before) if before.text.ends_with(&text) => {}
+                Some(before) => {
+                    before.text.push('\n');
+                    before.text.push_str(&text);
+                }
+                None => self.waiting.push_back(Waiting { from, text }),
+            }
+        }
+        self.unannounced.extend(unannounced);
+        self.hinted |= hinted;
     }
 
     /// Its turn is over: the answer waits, after an older one.

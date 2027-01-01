@@ -6,7 +6,7 @@ import {
 import { Message } from '@ricky0123/vad-web/dist/messages.js';
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_VOICE } from '#lib/settings.svelte.ts';
-import { configureOrt, createVad, oneAtATime, type OrtEnvLike, vadTiming } from './vad';
+import { closes, configureOrt, createVad, oneAtATime, type OrtEnvLike, restInSilence, SILENT_RMS, vadTiming } from './vad';
 
 describe('configureOrt', () => {
 	it('pins a single wasm thread when the page is not cross-origin isolated', () => {
@@ -174,6 +174,36 @@ describe('a soft answer after something loud', () => {
 	});
 });
 
+describe('a detector that rests in silence', () => {
+	const frame = (n: number, level: number) => Object.assign(new Float32Array(512).fill(level), { n });
+	const setup = () => {
+		const heard: number[] = [];
+		const judge = restInSilence(async (f) => {
+			await new Promise((r) => setTimeout(r, Math.random()));
+			heard.push((f as ReturnType<typeof frame>).n);
+			return { isSpeech: 0.9, notSpeech: 0.1 };
+		});
+		return { heard, judge };
+	};
+
+	it('stops judging, then hears what came just before the first sound, in order', async () => {
+		const { heard, judge } = setup();
+		const silence = await Promise.all(Array.from({ length: 100 }, (_, n) => judge(frame(n, 0))));
+		expect(heard.length).toBeLessThan(20);
+		expect(silence.at(-1)?.isSpeech).toBe(0);
+		heard.length = 0;
+		const [first] = await Promise.all([judge(frame(100, 0.01)), judge(frame(101, 0.01))]);
+		expect(first.isSpeech).toBe(0.9);
+		expect(heard).toEqual([92, 93, 94, 95, 96, 97, 98, 99, 100, 101]);
+	});
+
+	it('never rests on a sound, however soft, nor in a pause between words', async () => {
+		const { heard, judge } = setup();
+		for (let n = 0; n < 60; n++) await judge(frame(n, n % 20 < 10 ? SILENT_RMS * 1.1 : 0));
+		expect(heard).toHaveLength(60);
+	});
+});
+
 describe('opening and closing the microphone', () => {
 	it('stays closed until asked, so voice that starts muted never opens it', async () => {
 		const cb = { onSpeechStart() {}, onSpeechEnd() {}, onMisfire() {}, onFrame() {} };
@@ -249,4 +279,21 @@ describe('opening and closing the microphone', () => {
 		const denied = oneAtATime({ ...mic, start: () => Promise.reject(new Error('denied')) });
 		await expect(denied.start()).rejects.toThrow('denied');
 	});
+});
+
+it('closes the microphone though the library broke off its start and can close nothing', async () => {
+	const track = { stop: vi.fn() };
+	const close = vi.fn(async () => {});
+	const broken = {
+		start: async () => {},
+		pause: async () => {},
+		destroy: async () => {
+			throw new Error('MicVAD has null stream, audio context, or processor adapter');
+		}
+	};
+	const inside = { _audioContext: { state: 'running', close } as unknown as AudioContext };
+	const vad = oneAtATime(closes(broken, inside, () => ({ getTracks: () => [track] }) as unknown as MediaStream));
+	await vad.destroy();
+	expect(track.stop).toHaveBeenCalledOnce();
+	expect(close).toHaveBeenCalledOnce();
 });

@@ -180,6 +180,22 @@ pub async fn list_for_user(
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
+pub async fn get(
+    pool: &PgPool,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<Option<SessionProfile>, sqlx::Error> {
+    let row: Option<ProfileRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLS} FROM session_profiles WHERE id = $1 AND user_id = $2"
+    )))
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(SessionProfile::from))
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
 pub async fn insert(
     pool: &PgPool,
     user_id: Uuid,
@@ -371,6 +387,8 @@ pub async fn delete_profile<S: SessionsContext>(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     if delete(state.pool(), ctx.user_id, id).await? {
+        // Client keys bound to it are gone with it.
+        state.auth_config().purge_all();
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::not_found("profile not found"))

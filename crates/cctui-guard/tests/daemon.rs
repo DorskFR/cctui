@@ -901,6 +901,44 @@ max-visits: 1
     assert_eq!(denied["ok"], json!(false), "re-entering the max-visits:1 entry step is denied");
 }
 
+/// Step gate, transition gate and judge all run behind the wrapper.
+#[test]
+fn every_gate_runs_behind_the_wrapper() {
+    let prompt = "\
+# Step 1: Work
+[allowed]: *
+[gate]: test \"$WRAPPED\" = yes
+[llmjudge]
+- Is it done?
+[transition]: 2
+```guard
+transitions: [{to: 2, gate: \"test $WRAPPED = yes\"}]
+```
+
+# Step 2: End
+[allowed]: *
+[transition]: Exit
+";
+    for (wrapper, ok) in [(&["env", "WRAPPED=yes"][..], true), (&["env", "WRAPPED=no"][..], false)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let judge = "test \"$WRAPPED\" = yes && echo '[{\"question\": 1, \"answer\": 1}]'";
+        let engine = WorkflowEngine::new(
+            Workflow::compile(prompt).unwrap().into_steps(),
+            no_sets(),
+            dir.path().join("state"),
+            dir.path().join("guard-proxy").join("policy.json"),
+            vec![],
+            dir.path().to_path_buf(),
+            Some(judge.to_string()),
+            false,
+        )
+        .with_gate_wrapper(strvec(wrapper));
+        let answer = engine.transition(&json!(2));
+        assert_eq!(answer["ok"], json!(ok), "{answer}");
+    }
+}
+
 #[test]
 fn an_external_state_file_rewrite_does_not_move_the_step() {
     let prompt = "\

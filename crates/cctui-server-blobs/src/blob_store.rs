@@ -83,6 +83,11 @@ pub enum BlobStore {
     S3 { client: S3Client, prefix: String },
 }
 
+/// Where a directory keeps the hash that the parked file `name` is renamed to.
+fn renamed(name: &str) -> String {
+    format!("{name}.hash")
+}
+
 impl BlobStore {
     pub fn from_config(config: Config) -> anyhow::Result<Self> {
         Ok(match config {
@@ -167,6 +172,186 @@ impl BlobStore {
         Ok(bytes)
     }
 
+    /// Opens an upload under `name`, a [`parked_name`]. Yields what the store
+    /// calls it.
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub(crate) async fn begin(&self, name: &str) -> anyhow::Result<String> {
+        match self {
+            Self::Postgres => anyhow::bail!("no external blob store is configured"),
+            Self::File(root) => {
+                tokio::fs::create_dir_all(root).await?;
+                tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(root.join(name))
+                    .await?;
+                Ok(String::new())
+            }
+            Self::S3 { client, prefix } => {
+                client.create_multipart(&format!("{prefix}{name}")).await
+            }
+        }
+    }
+
+    /// Writes one part as it arrives. A part sent again replaces the first.
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub(crate) async fn take_part<S>(
+        &self,
+        to: &Parked,
+        part: Part,
+        body: S,
+    ) -> anyhow::Result<String>
+    where
+        S: futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static,
+    {
+        match self {
+            Self::Postgres => anyhow::bail!("no external blob store is configured"),
+            Self::File(root) => {
+                use futures_util::StreamExt as _;
+                use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+                let mut file =
+                    tokio::fs::OpenOptions::new().write(true).open(root.join(&to.name)).await?;
+                file.seek(std::io::SeekFrom::Start(part.offset)).await?;
+                let mut body = std::pin::pin!(body);
+                while let Some(chunk) = body.next().await {
+                    file.write_all(&chunk?).await?;
+                }
+                file.sync_all().await?;
+                Ok(String::new())
+            }
+            Self::S3 { client, prefix } => {
+                let key = format!("{prefix}{}", to.name);
+                client.upload_part(&key, &to.store_id, part.number, part.size, body).await
+            }
+        }
+    }
+
+    /// Makes one file of the parts and returns its name: the parked one, or its
+    /// hash when an earlier try got as far as [`Self::adopt`]. May be asked again
+    /// after a server stopped half way.
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub(crate) async fn assemble(
+        &self,
+        parked: &Parked,
+        parts: &[(u32, String)],
+        size: u64,
+    ) -> anyhow::Result<String> {
+        match self {
+            Self::Postgres => anyhow::bail!("no external blob store is configured"),
+            Self::File(root) => {
+                let mut name = parked.name.clone();
+                if !tokio::fs::try_exists(root.join(&name)).await? {
+                    let hash = tokio::fs::read_to_string(root.join(renamed(&name))).await?;
+                    anyhow::ensure!(is_sha256_hex(&hash), "invalid blob key");
+                    name = hash;
+                }
+                let len = tokio::fs::metadata(root.join(&name)).await?.len();
+                anyhow::ensure!(len == size, "{len} of {size} bytes are in the file");
+                Ok(name)
+            }
+            Self::S3 { client, prefix } => {
+                let key = format!("{prefix}{}", parked.name);
+                if client.head_object(&key).await? != Some(size) {
+                    client.complete_multipart(&key, &parked.store_id, parts).await?;
+                }
+                Ok(parked.name.clone())
+            }
+        }
+    }
+
+    /// Removes an upload in whatever state it is.
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub(crate) async fn abandon(&self, parked: &Parked) -> anyhow::Result<()> {
+        if let Self::S3 { client, prefix } = self {
+            client.abort_multipart(&format!("{prefix}{}", parked.name), &parked.store_id).await?;
+        }
+        self.drop_parked(&parked.name).await
+    }
+
+    /// Uploads in parts the bucket still holds, with the time they began.
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub(crate) async fn unfinished(&self) -> anyhow::Result<Vec<(Parked, std::time::SystemTime)>> {
+        let Self::S3 { client, prefix } = self else { return Ok(Vec::new()) };
+        let uploads = client.list_multipart(&format!("{prefix}{PARKED}")).await?;
+        Ok(uploads
+            .into_iter()
+            .filter_map(|u| {
+                let name = u.key.strip_prefix(prefix.as_str())?.to_owned();
+                Some((Parked { name, store_id: u.id }, u.initiated))
+            })
+            .collect())
+    }
+
+    /// Gives parked bytes their hash as name. Runs under the lock of the row
+    /// that owns them.
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub(crate) async fn adopt(&self, name: &str, hash: &str, size: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(is_sha256_hex(hash), "invalid blob key");
+        if name == hash {
+            return Ok(());
+        }
+        match self {
+            Self::Postgres => anyhow::bail!("no external blob store is configured"),
+            Self::File(root) => {
+                // The transaction this is part of may still fail, and then the
+                // parked name is gone.
+                let note = tokio::fs::File::create(root.join(renamed(name))).await?;
+                let mut note = tokio::io::BufWriter::new(note);
+                tokio::io::AsyncWriteExt::write_all(&mut note, hash.as_bytes()).await?;
+                tokio::io::AsyncWriteExt::flush(&mut note).await?;
+                note.get_ref().sync_all().await?;
+                tokio::fs::rename(root.join(name), root.join(hash)).await?;
+                Ok(tokio::fs::File::open(root).await?.sync_all().await?)
+            }
+            Self::S3 { client, prefix } => {
+                let key = format!("{prefix}{hash}");
+                if client.head_object(&key).await? == Some(size) {
+                    return Ok(());
+                }
+                client.copy_object(&format!("{prefix}{name}"), &key).await
+            }
+        }
+    }
+
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub(crate) async fn drop_parked(&self, name: &str) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres => Ok(()),
+            Self::File(root) => {
+                for name in [name, &renamed(name)] {
+                    if let Err(e) = tokio::fs::remove_file(root.join(name)).await
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(e.into());
+                    }
+                }
+                Ok(())
+            }
+            Self::S3 { client, prefix } => client.delete_object(&format!("{prefix}{name}")).await,
+        }
+    }
+
+    /// A blob to be read piece by piece. Nobody checks its hash on the way: the
+    /// reader does, or trusts the store.
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub(crate) async fn open(&self, hash: &str) -> anyhow::Result<Opened> {
+        anyhow::ensure!(is_sha256_hex(hash), "invalid blob key");
+        self.open_named(hash).await
+    }
+
+    #[tracing::instrument(target = "otel", skip_all)]
+    pub(crate) async fn open_named(&self, name: &str) -> anyhow::Result<Opened> {
+        match self {
+            Self::Postgres => anyhow::bail!("no external blob store is configured"),
+            Self::File(root) => Ok(Opened::File(tokio::fs::File::open(root.join(name)).await?)),
+            Self::S3 { client, prefix } => client
+                .open_object(&format!("{prefix}{name}"))
+                .await?
+                .map(Opened::Object)
+                .ok_or_else(|| anyhow::anyhow!("blob object is missing")),
+        }
+    }
+
     #[tracing::instrument(target = "otel", skip_all, fields(hash = %hash))]
     /// An object that is already gone counts as deleted.
     pub async fn delete_external(&self, hash: &str) -> anyhow::Result<()> {
@@ -183,6 +368,59 @@ impl BlobStore {
                 }
             }),
             Self::S3 { client, prefix } => client.delete_object(&format!("{prefix}{hash}")).await,
+        }
+    }
+}
+
+/// Names of bytes whose hash is not known yet, told apart from blobs so that
+/// the sweep can remove what an interrupted upload left.
+pub(crate) const PARKED: &str = "incoming-";
+
+/// How long an upload may rest before the sweep removes it.
+pub const UPLOAD_LIFE: std::time::Duration = std::time::Duration::from_hours(24);
+
+/// Bytes on their way in: where they lie, and what the store calls the upload.
+#[derive(Debug, Clone)]
+pub(crate) struct Parked {
+    pub name: String,
+    pub store_id: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Part {
+    /// Counted from 1, as S3 does.
+    pub number: u32,
+    pub offset: u64,
+    pub size: u64,
+}
+
+impl BlobStore {
+    pub(crate) fn parked_name(&self, id: uuid::Uuid) -> String {
+        match self {
+            // The sweep of a directory takes names with a dot for temporary files.
+            Self::File(_) => format!(".{PARKED}{id}"),
+            _ => format!("{PARKED}{id}"),
+        }
+    }
+}
+
+pub(crate) enum Opened {
+    File(tokio::fs::File),
+    Object(cctui_aws::s3::ObjectBody),
+}
+
+impl Opened {
+    const PIECE: usize = 256 * 1024;
+
+    pub(crate) async fn chunk(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        match self {
+            Self::File(file) => {
+                let mut piece = vec![0; Self::PIECE];
+                let read = tokio::io::AsyncReadExt::read(file, &mut piece).await?;
+                piece.truncate(read);
+                Ok((read > 0).then_some(piece))
+            }
+            Self::Object(body) => body.chunk().await.map_err(std::io::Error::other),
         }
     }
 }
@@ -341,6 +579,7 @@ async fn sweep_store(pool: &sqlx::PgPool, store: &BlobStore) {
         Ok(outcome) => record(&outcome),
         Err(e) => tracing::warn!("blob sweep: {e}"),
     }
+    crate::files::sweep(pool, store, UPLOAD_LIFE, owned).await;
     if !owned {
         return;
     }

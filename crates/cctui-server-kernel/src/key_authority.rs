@@ -58,6 +58,13 @@ impl Grant {
         Self { scopes: ceiling, expires_at: None }
     }
 
+    /// A program's key. Its rights are its kind's, so it is granted no scope:
+    /// see [`crate::auth::client_key_scopes`].
+    #[must_use]
+    pub const fn client(expires_at: DateTime<Utc>) -> Self {
+        Self { scopes: BTreeSet::new(), expires_at: Some(expires_at) }
+    }
+
     /// The session key an interactive browser sign-in opens.
     #[must_use]
     pub const fn browser_login(ceiling: BTreeSet<Scope>, expires_at: DateTime<Utc>) -> Self {

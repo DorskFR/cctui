@@ -44,6 +44,24 @@ struct SessionPosture {
     name: Option<String>,
 }
 
+impl SessionPosture {
+    /// Fill in what an earlier daemon process launched the session with. A
+    /// model picked since then stays.
+    fn adopt(&mut self, kept: &super::control::LaunchFlags) {
+        self.permission_flag = self.permission_flag.take().or_else(|| kept.permission_flag.clone());
+        self.model = self.model.take().or_else(|| kept.model.clone());
+        self.effort = self.effort.take().or_else(|| kept.effort.clone());
+    }
+
+    fn flags(&self) -> super::control::LaunchFlags {
+        super::control::LaunchFlags {
+            permission_flag: self.permission_flag.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+        }
+    }
+}
+
 /// Shared so an interrupt can write its `control_request` without waiting
 /// for the serial command loop.
 type SharedStdin = Arc<tokio::sync::Mutex<ChildStdin>>;
@@ -386,6 +404,11 @@ impl SdkDriver {
         if let Some(dead) = self.take_child(local_id) {
             dead.terminate().await;
         }
+        if !self.postures.contains_key(local_id)
+            && let Some(cwd) = super::transcript::launch_cwd(&self.cfg.projects_root, local_id)
+        {
+            self.postures.entry(local_id.to_owned()).or_default().cwd = cwd;
+        }
         let mut posture = self.postures.get(local_id).cloned().ok_or_else(|| {
             anyhow::anyhow!("cannot (re)launch {local_id}: no known working_dir/posture")
         })?;
@@ -393,16 +416,22 @@ impl SdkDriver {
         let launch_env = self.resolve_launch_env(local_id, env_hint).await?;
         let short = short_of(local_id);
         let seal_key = self.machine_key.as_deref();
-        let hooks = if let Some(hooks) = posture.hooks.take() {
+        let mut hooks = if let Some(hooks) = posture.hooks.take() {
             hooks
         } else {
-            super::control::HookPosture::recover(short, seal_key, &launch_env).with_context(
-                || format!("refusing to relaunch {local_id} without its hook policy"),
-            )?
+            let hooks = super::control::HookPosture::recover(short, seal_key, &launch_env)
+                .with_context(|| {
+                    format!("refusing to relaunch {local_id} without its hook policy")
+                })?;
+            posture.adopt(&hooks.flags);
+            hooks
         };
+        // A model switched in place since the launch is kept from here on.
+        hooks.flags = posture.flags();
         let settings_path =
             hooks.write(&self.cfg.hook_socket_path, short, &launch_env, seal_key)?;
         if let Some(known) = self.postures.get_mut(local_id) {
+            known.adopt(&hooks.flags);
             known.hooks = Some(hooks);
         }
         let launch = LaunchArgs {
@@ -628,6 +657,25 @@ impl SessionDriver for SdkDriver {
         Ok(Handled::Done)
     }
 
+    async fn purge(
+        &mut self,
+        order: crate::adapter_runtime::PurgeOrder,
+    ) -> Option<cctui_proto::adapter::PurgeOutcome> {
+        let roots = super::purge::Roots::of(&self.cfg);
+        let outcome = match super::purge::look(&roots, &order, std::time::SystemTime::now()) {
+            Err(why) => cctui_proto::adapter::PurgeOutcome::Kept { why },
+            Ok(super::purge::Look::Gone(outcome)) => outcome,
+            Ok(super::purge::Look::There) => {
+                let local_id = order.local_id.clone();
+                self.kill(&local_id).await;
+                self.postures.remove(&local_id);
+                self.forget(&local_id);
+                super::purge::delete(&roots, &order)
+            }
+        };
+        Some(outcome)
+    }
+
     async fn permission_response(
         &mut self,
         local_id: String,
@@ -780,6 +828,20 @@ mod tests {
         assert!(d.children.is_empty(), "no persistent claude child was started");
         assert!(d.postures[id].hooks.is_some(), "the posture survives for a later retry");
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_relaunch_takes_the_kept_flags_but_not_over_a_newer_model() {
+        let kept = super::super::control::LaunchFlags {
+            permission_flag: Some("default".into()),
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+        };
+        let mut posture =
+            SessionPosture { model: Some("sonnet".into()), ..SessionPosture::default() };
+        posture.adopt(&kept);
+        let model = Some("sonnet".to_owned());
+        assert_eq!(posture.flags(), super::super::control::LaunchFlags { model, ..kept });
     }
 
     #[test]

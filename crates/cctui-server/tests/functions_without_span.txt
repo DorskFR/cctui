@@ -4,11 +4,14 @@
 # Runs per row of a loop, per frame, per streamed chunk or per part of speech, or
 # only on behalf of such a function. The pass around it carries the span.
 [repeated]
+cctui-server-blobs/src/blob_store.rs: chunk
 cctui-server-search/src/lib.rs: insert_chunks record_live_from
 cctui-server-sessions/src/auto_archive.rs: arm_superseded claim_intent live_children
 cctui-server-sessions/src/auto_followup.rs: claim_intent
 cctui-server-sessions/src/auto_resume.rs: claim_attempt exhaust fire
 cctui-server-sessions/src/brief.rs: last_reply load readable
+cctui-server-sessions/src/client_scope.rs: allows started
+cctui-server-sessions/src/client_text.rs: on_voice
 cctui-server-sessions/src/cold_gate.rs: check
 cctui-server-sessions/src/cold_hold.rs: as_follow_up ask_again claim close decide finish lapse pass_on send_now settle_one tell
 cctui-server-sessions/src/daemon_checkpoints.rs: ack_transcript_mark update_transcript_mark
@@ -54,24 +57,28 @@ cctui-server-sessions/src/routes/privacy_scan.rs: cancel_requested save_progress
 cctui-server-sessions/src/routes/privacy_scan/local.rs: save
 cctui-server-sessions/src/routes/sessions.rs: archive_ended_thread_root archive_one archive_replaced archive_single archived_within_undo_window conv_window count dispatch_remove forget_live_state matches pin_one resolve_switch_target still_archived switch_options unarchive_one unpin_one window
 cctui-server-sessions/src/routes/spawn.rs: launch_queued
+cctui-server-sessions/src/routes/text_stream.rs: write
 cctui-server-sessions/src/scheduled_messages.rs: authorize_author claimed deliver_due
 cctui-server-sessions/src/scheduled_spawns.rs: announce_settled draft_facts drop_batch launch launch_ctx
 cctui-server-sessions/src/session_overrides.rs: claim
-cctui-server-sessions/src/session_viewers.rs: closed opened
+cctui-server-sessions/src/session_viewers.rs: closed
 cctui-server-sessions/src/spawn_labels.rs: claim_intent
 cctui-server-sessions/src/targets/daemon/ownership.rs: admit adopt claim_announced in_tree reaches resolve try_admit
 cctui-server-sessions/src/targets/daemon/reconcile.rs: push_reconcile
 cctui-server-sessions/src/targets/daemon/transport.rs: leaves_of next write
 cctui-server-sessions/src/turn_dedupe.rs: release_command
 cctui-server-sessions/src/undo_window.rs: archived_with
-cctui-server-sessions/src/ws.rs: ack_message allows allows allows attach_session count_watch handle_message handle_subscribe hidden hides memoized owner placement placement replay_pending send_event set_daemon_pty_watch shared_with stop_viewing ws_owns_session
+cctui-server-sessions/src/ws.rs: ack_message allows allows allows attach_session count_watch handle_message handle_subscribe hidden hides memoized owner placement placement replay_pending send_event set_daemon_pty_watch shared_with stop_viewing watch_text ws_owns_session
 cctui-server-voice/src/engine.rs: announce barge_in block control delta emit_state enqueue enqueue_as go_live handed_off hear hear_chunk heard hushed live_event live_event pause play show signal speak speak_one speak_up stream_failed succeed superseded tell_waiting transcribe turn_end unheard utterance utterance_end
 cctui-server-voice/src/lib.rs: heir_of permits several take_over
 
 # Lives as long as a connection or the process, so its span would never end.
 [endless]
+cctui-server-kernel/src/bus.rs: streams_close
 cctui-server-search/src/lib.rs: run
+cctui-server-sessions/src/client_text.rs: run
 cctui-server-sessions/src/routes/daemon/connection.rs: handle read_loop until_ended
+cctui-server-sessions/src/routes/text_stream.rs: run write_lines
 cctui-server-sessions/src/targets/daemon/transport.rs: new outbound_pump
 cctui-server-sessions/src/ws.rs: handle_tui_ws relay_server_frames run_tui_socket sync_then_relay
 cctui-server-voice/src/engine.rs: moved moved next_job run_voice_loop
@@ -88,9 +95,10 @@ cctui-server-voice/src/speech.rs: send
 
 # Hears what is said while a call is muted: it must leave no trace at all.
 [silent]
-cctui-server-voice/src/engine.rs: peek
+cctui-server-voice/src/engine.rs: peek said_over stop_peek
 cctui-server-voice/src/lib.rs: peek
 cctui-server-voice/src/speech.rs: transcribe_unseen
+cctui-server/src/voice_context.rs: voice_said_over
 
 # Not looked at yet.
 [open]
@@ -138,6 +146,7 @@ cctui-server-extras/src/preview/csrf.rs: middleware
 cctui-server-extras/src/preview/handler.rs: host_gate
 cctui-server-extras/src/preview/mod.rs: abort_stream get on_frame relay_body
 cctui-server-extras/src/rooms.rs: enter leave member_limit members_and
+cctui-server-extras/src/rooms.rs: has_its_prompt
 cctui-server-extras/src/routes/cctuiverse.rs: list own_room require_human set
 cctui-server-extras/src/routes/plugins_admin.rs: plugin_by_id
 cctui-server-extras/src/routes/rooms.rs: own_session

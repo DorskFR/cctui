@@ -276,9 +276,9 @@ describe('TrackedSend ack / retry / reconnect state machine', () => {
 		expect(messages(s).length).toBe(2);
 	});
 
-	// Adapters that never report a delivery result must not strand the send:
-	// unconfirmed clears rather than failing, so it never invites a duplicate.
-	it('clears the send when no adapter delivery result ever arrives', async () => {
+	// Without a result it may lie in a dead connection. The server repeats it, so
+	// the page neither calls it sent nor invites a duplicate.
+	it('keeps the send handed over while no delivery result arrives', async () => {
 		const c = openClient();
 		c.trackedSend('s1', 'hello', 100);
 		const s = last();
@@ -288,9 +288,13 @@ describe('TrackedSend ack / retry / reconnect state machine', () => {
 		await vi.advanceTimersByTimeAsync(DELIVERY_ACK_TIMEOUT_MS);
 
 		const snap = c.deliverySnapshot('s1');
-		expect(snap.pending.size).toBe(0);
+		expect(snap.handed?.has(100)).toBe(true);
 		expect(snap.failed.size).toBe(0);
 		expect(messages(s).length).toBe(1);
+
+		s.deliver({ type: 'command_result', command_id: 'cmd-1', ok: true });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(c.deliverySnapshot('s1').pending.size).toBe(0);
 	});
 });
 

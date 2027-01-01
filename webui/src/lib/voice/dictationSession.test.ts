@@ -8,6 +8,7 @@ const { postForm, toast } = vi.hoisted(() => ({
 	toast: { error: vi.fn(), info: vi.fn() }
 }));
 vi.mock('#lib/api.ts', () => ({ api: { postForm }, errMessage: (e: unknown) => String(e) }));
+vi.mock('./wakeSpeech', () => ({ wakeSpeech: vi.fn() }));
 vi.mock('#lib/toast.svelte.ts', () => ({ toasts: toast }));
 vi.mock('#lib/settings.svelte.ts', () => ({
 	settings: { voice: { micId: null, language: 'auto', autoSend: false } }
@@ -100,6 +101,32 @@ describe('DictationSession transcribing exit', () => {
 		expect(s.phase).toBe('idle');
 		expect(ondictated).not.toHaveBeenCalled();
 		expect(toast.error).not.toHaveBeenCalled();
+	});
+
+	it('hands words that come back after the view is left to whoever keeps them', async () => {
+		const req = abortableStall();
+		const s = new DictationSession(ondictated);
+		await recorded(s);
+		const kept = vi.fn();
+		s.leave(kept);
+		expect(req.signal()?.aborted).toBe(false);
+		req.reply({ text: 'buy some milk' });
+		await settle();
+		expect(kept).toHaveBeenCalledWith('buy some milk');
+		expect(ondictated).not.toHaveBeenCalled();
+		expect(s.phase).toBe('idle');
+	});
+
+	it('drops a recording that still runs when the view is left', async () => {
+		const s = new DictationSession(ondictated);
+		s.toggle();
+		await settle();
+		const kept = vi.fn();
+		s.leave(kept);
+		await settle();
+		expect(s.phase).toBe('idle');
+		expect(kept).not.toHaveBeenCalled();
+		expect(postForm).not.toHaveBeenCalled();
 	});
 
 	it('drops a transcript that resolves after cancel', async () => {

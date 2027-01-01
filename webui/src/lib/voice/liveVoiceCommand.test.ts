@@ -173,7 +173,7 @@ describe('mute and unmute by voice', () => {
 		h.mic(400, 0.9);
 		h.mic(2000, 0.01);
 		h.cb().onSpeechEnd();
-		expect(h.sock().sent, 'what follows is said to the session').toEqual(['speech_start', 'peek', 'audio', 'audio']);
+		expect(h.sock().sent, 'what follows is said to the session').toEqual(['speech_start', 'peek', 'audio', 'quiet', 'audio']);
 	});
 
 	it('keeps what was begun right after "unmute"', async () => {
@@ -187,7 +187,7 @@ describe('mute and unmute by voice', () => {
 		h.command('unmute');
 		h.mic(640, 0.9);
 		h.cb().onSpeechEnd();
-		expect(h.sock().sent).toEqual(['speech_start', 'audio']);
+		expect(h.sock().sent).toEqual(['speech_start', 'quiet', 'audio']);
 	});
 
 	it('works over a reply without stopping it, but not on words the reply says', async () => {

@@ -1,6 +1,5 @@
 <script lang="ts">
-	import { Dot, Link, Text } from '@dorsk/tsumikit';
-	import { openFailures, useFailedDispatches } from '#lib/queries/failedDispatches.ts';
+	import { Dot } from '@dorsk/tsumikit';
 	import MachineBadge from '#lib/components/molecules/MachineBadge.svelte';
 	import SessionSectionHeader from '#lib/components/molecules/SessionSectionHeader.svelte';
 	import { m } from '#lib/paraglide/messages.js';
@@ -32,10 +31,6 @@
 	} = $props();
 
 	const sectionSort = $derived(sp.sortOf(key));
-	const failures = useFailedDispatches(() => key === 'dispatched');
-	// Switched off it still hands out what another header fetched.
-	const failed = $derived(key === 'dispatched' ? openFailures(failures.data ?? []) : 0);
-
 	function bucketColor(key: string | null | undefined): string {
 		switch (key) {
 			case 'blocked':
@@ -65,13 +60,7 @@
 	ontogglehidden={() => sp.toggleSection(key)}
 	onarchive={archiveIds ? () => sp.archiveSection(label, archiveIds) : undefined}
 	archiving={sp.archiving}
-	note={failed > 0 ? failedNote : undefined}
 />
-{#snippet failedNote()}
-	<Link href="/dispatch-failures" data-journey="failed-dispatches">
-		<Text size="xs" tone="danger" nowrap>{m.dispatch_failed_count({ count: failed })}</Text>
-	</Link>
-{/snippet}
 {#snippet headerLead()}
 	{#if machine}
 		<MachineBadge name={machine} id={machine} {hue} mono />

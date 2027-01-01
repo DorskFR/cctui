@@ -4,16 +4,52 @@
 
 use cctui_proto::adapter::{AdapterEvent, PermissionChoice, WORKSPACE_TRUST_TOOL};
 use serde_json::json;
+use std::path::{Path, PathBuf};
 
 const WINDOW: usize = 8192;
 const CLEAR_AFTER: usize = 256;
 
-const QUESTIONS: &[&[u8]] = &[
-    b"trustthisfolder?",
-    b"isthisaprojectyoucreatedoroneyoutrust",
-    b"doyoutrustthefilesinthisfolder",
+/// What a Yes covers, as the question words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Scope {
+    #[default]
+    Folder,
+    /// Asked in any folder inside a git repository: Yes covers all of it.
+    Repository,
+    RepositoryAndHome,
+    Worktrees,
+}
+
+impl Scope {
+    const ALL: [Self; 4] =
+        [Self::Folder, Self::Repository, Self::RepositoryAndHome, Self::Worktrees];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Folder => "folder",
+            Self::Repository => "repository",
+            Self::RepositoryAndHome => "repository_and_home",
+            Self::Worktrees => "worktrees",
+        }
+    }
+}
+
+const QUESTIONS: &[(&[u8], Scope)] = &[
+    (b"trustthisfolder?", Scope::Folder),
+    (b"trustthisrepository?", Scope::Repository),
+    (b"trustthisrepositoryandyourhomefolder?", Scope::RepositoryAndHome),
+    (b"trusteveryworktreelistedinthisfolder,noworlater?", Scope::Worktrees),
+    (b"isthisaprojectyoucreatedoroneyoutrust", Scope::Folder),
+    (b"doyoutrustthefilesinthisfolder", Scope::Folder),
 ];
-const ACCEPTS: &[&[u8]] = &[b"yes,itrustthisfolder", b"yes,proceed"];
+/// A wording that starts with another one stands before it.
+const ACCEPTS: &[&[u8]] = &[
+    b"yes,itrustthisfolder",
+    b"yes,itrustthisrepositoryandmyhomefolder",
+    b"yes,itrustthisrepository",
+    b"yes,trusteverylistedworktree",
+    b"yes,proceed",
+];
 const EXIT: &[u8] = b"no,exit";
 const CURSOR: &[u8] = "\u{276f}".as_bytes();
 /// The key hint Claude Code draws under the dialog's options, the only text
@@ -30,12 +66,57 @@ const ACCEPT_ABOVE: Keys = &[b"\x1b[A", ENTER];
 /// Claude Code 2.1.345 lists "No, exit" first and preselects it.
 pub(super) const DEFAULT_ACCEPT: Keys = ACCEPT_BELOW;
 
-/// `PendingPerm::needs` prefix of a pending trust prompt, followed by the cwd.
+/// `PendingPerm::needs` prefix of a pending trust prompt, followed by the scope
+/// and the path.
 pub(super) const NEEDS_PREFIX: &str = "trust ";
+
+/// The `PendingPerm::needs` of the dialog a session in `cwd` shows.
+pub(super) fn needs(scope: Scope, cwd: &str) -> String {
+    format!("{NEEDS_PREFIX}{} {}", scope.name(), covered(scope, cwd).display())
+}
+
+/// The scope and the path of a [`needs`].
+pub(super) fn parse_needs(needs: &str) -> Option<(Scope, &str)> {
+    let (scope, path) = needs.strip_prefix(NEEDS_PREFIX)?.split_once(' ')?;
+    Some((Scope::ALL.into_iter().find(|s| s.name() == scope)?, path))
+}
+
+/// The folder the dialog names: for a repository its root, unless that is a
+/// linked worktree or cannot be found.
+fn covered(scope: Scope, cwd: &str) -> PathBuf {
+    let cwd = Path::new(cwd);
+    let root = match scope {
+        Scope::Folder | Scope::Worktrees => None,
+        Scope::Repository | Scope::RepositoryAndHome => {
+            cwd.ancestors().find(|dir| dir.join(".git").exists())
+        }
+    };
+    root.filter(|dir| is_root(dir)).unwrap_or(cwd).to_owned()
+}
+
+/// A linked worktree has a file there: its repository is elsewhere.
+fn is_root(dir: &Path) -> bool {
+    dir.join(".git").is_dir()
+}
 
 pub(super) const DECLINED: &str = "Folder trust declined";
 
-pub(super) fn permission_request(local_id: &str, request_id: String, cwd: &str) -> AdapterEvent {
+/// `root`: the repository asked about is the named folder itself, so that a
+/// Yes to that folder is a Yes to all of it.
+fn trust_input(scope: Scope, cwd: &str) -> serde_json::Value {
+    let mut input = json!({ "cwd": cwd, "covers": scope.name() });
+    if scope == Scope::Repository {
+        input["root"] = is_root(Path::new(cwd)).into();
+    }
+    input
+}
+
+pub(super) fn permission_request(
+    local_id: &str,
+    request_id: String,
+    scope: Scope,
+    cwd: &str,
+) -> AdapterEvent {
     let choice = |id: &str, name: &str, kind: &str| PermissionChoice {
         option_id: id.to_owned(),
         name: name.to_owned(),
@@ -45,7 +126,7 @@ pub(super) fn permission_request(local_id: &str, request_id: String, cwd: &str) 
         local_id: local_id.to_owned(),
         request_id,
         tool: WORKSPACE_TRUST_TOOL.to_owned(),
-        input: json!({ "cwd": cwd }),
+        input: trust_input(scope, cwd),
         options: vec![
             choice("trust", "Trust", "allow_once"),
             choice("cancel", "Cancel", "reject_once"),
@@ -71,6 +152,7 @@ pub(super) struct TrustPromptDetector {
     since_match: usize,
     visible: Option<bool>,
     accept: Keys,
+    scope: Scope,
     done: bool,
 }
 
@@ -87,8 +169,9 @@ impl TrustPromptDetector {
         let added = self.normalize(bytes);
         let mut settle = if self.visible == Some(true) { CLEAR_AFTER } else { WINDOW };
         let mut now = false;
-        if let Some((accept, _, end)) = locate(&self.window) {
-            self.accept = accept;
+        if let Some(Located { keys, scope, end, .. }) = locate(&self.window) {
+            self.accept = keys;
+            self.scope = scope;
             self.window.drain(..end);
             self.since_match = self.window.len();
             settle = CLEAR_AFTER;
@@ -102,7 +185,7 @@ impl TrustPromptDetector {
         let mut redraw = 0;
         if settle == CLEAR_AFTER {
             redraw = first_rule(&self.window);
-            if QUESTIONS.iter().any(|q| last(&self.window, q).is_some()) {
+            if QUESTIONS.iter().any(|(q, _)| last(&self.window, q).is_some()) {
                 settle = WINDOW;
             }
         }
@@ -122,6 +205,11 @@ impl TrustPromptDetector {
     /// The keys that accept the dialog last seen.
     pub(super) const fn accept_keys(&self) -> Keys {
         if self.accept.is_empty() { DEFAULT_ACCEPT } else { self.accept }
+    }
+
+    /// What a Yes to the dialog last seen covers.
+    pub(super) const fn scope(&self) -> Scope {
+        self.scope
     }
 
     fn normalize(&mut self, bytes: &[u8]) -> usize {
@@ -163,17 +251,22 @@ fn last(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).rposition(|w| w == needle)
 }
 
-/// The keys that accept the dialog when a fresh full-screen repaint shows it
+/// The scope and the accept keys when a fresh full-screen repaint shows the dialog
 /// as the last thing drawn: the question above both options and nothing
 /// after them but the key hint. Dialog text quoted inside a tool-permission
 /// prompt or a transcript is always followed by more of the screen.
-pub(super) fn accept_keys_on_screen(frame: &[u8]) -> Option<Keys> {
+pub(super) fn dialog_on_screen(frame: &[u8]) -> Option<(Scope, Keys)> {
     let mut d = TrustPromptDetector::default();
     d.normalize(frame);
-    let (keys, question_first, end) = locate(&d.window)?;
+    let Located { keys, scope, question_first, end } = locate(&d.window)?;
     let tail = &d.window[end..];
     let footer_only = tail.is_empty() || (tail.starts_with(FOOTER) && tail.len() <= FOOTER_MAX);
-    (question_first && footer_only).then_some(keys)
+    (question_first && footer_only).then_some((scope, keys))
+}
+
+#[cfg(test)]
+fn accept_keys_on_screen(frame: &[u8]) -> Option<Keys> {
+    dialog_on_screen(frame).map(|(_, keys)| keys)
 }
 
 /// Whether `window` holds both options and the cursor: what an arrow key makes
@@ -184,10 +277,18 @@ fn options_in(window: &[u8]) -> bool {
         && last(window, CURSOR).is_some()
 }
 
-/// The accept keys, whether the question sits above both options, and where
-/// the dialog ends: what follows may belong to the next one.
-fn locate(window: &[u8]) -> Option<(Keys, bool, usize)> {
-    let question = QUESTIONS.iter().find_map(|q| last(window, q))?;
+struct Located {
+    keys: Keys,
+    scope: Scope,
+    /// The question sits above both options.
+    question_first: bool,
+    /// Where the dialog ends: what follows may belong to the next one.
+    end: usize,
+}
+
+fn locate(window: &[u8]) -> Option<Located> {
+    let (question, scope) =
+        QUESTIONS.iter().find_map(|(q, scope)| last(window, q).map(|at| (at, *scope)))?;
     let (yes, yes_len) = ACCEPTS.iter().find_map(|a| last(window, a).map(|at| (at, a.len())))?;
     let no = last(window, EXIT)?;
     let marks = |option: usize| {
@@ -204,7 +305,7 @@ fn locate(window: &[u8]) -> Option<(Keys, bool, usize)> {
     let end = (yes + yes_len).max(no + EXIT.len());
     // Between the options the question may begin a redraw whose rest is still to come.
     let end = if (yes < question) == (no < question) { end } else { question };
-    Some((keys, question < yes.min(no), end))
+    Some(Located { keys, scope, question_first: question < yes.min(no), end })
 }
 
 /// Claude Code's Bash permission prompt for a command that quotes the
@@ -238,6 +339,10 @@ mod tests {
 
     /// The first paint in 2.1.358, which words the question anew.
     const RECORDED_358: &[u8] = include_bytes!("fixtures/trust_dialog_2.1.358.bin");
+
+    /// The first paint in a folder inside a git repository.
+    const RECORDED_REPOSITORY: &[u8] =
+        include_bytes!("fixtures/trust_dialog_repository_2.1.358.bin");
 
     /// A layout with numbered options and "Yes" preselected.
     fn numbered_dialog_frame() -> Vec<u8> {
@@ -299,12 +404,12 @@ mod tests {
     #[test]
     fn trust_permission_request_carries_cwd_and_choices() {
         let AdapterEvent::PermissionRequest { tool, input, options, .. } =
-            permission_request("s1", "s1#perm1".to_owned(), "/home/alice/widgets")
+            permission_request("s1", "s1#perm1".to_owned(), Scope::Folder, "/home/alice/widgets")
         else {
             panic!("expected a PermissionRequest");
         };
         assert_eq!(tool, WORKSPACE_TRUST_TOOL);
-        assert_eq!(input, json!({ "cwd": "/home/alice/widgets" }));
+        assert_eq!(input, json!({ "cwd": "/home/alice/widgets", "covers": "folder" }));
         let kinds: Vec<_> =
             options.iter().map(|o| (o.option_id.as_str(), o.kind.as_str())).collect();
         assert_eq!(kinds, [("trust", "allow_once"), ("cancel", "reject_once")]);
@@ -312,13 +417,45 @@ mod tests {
 
     #[test]
     fn real_startup_trust_dialog_is_still_detected() {
-        for recorded in [RECORDED, RECORDED_358] {
+        for (recorded, scope) in [
+            (RECORDED, Scope::Folder),
+            (RECORDED_358, Scope::Folder),
+            (RECORDED_REPOSITORY, Scope::Repository),
+        ] {
             let mut d = TrustPromptDetector::default();
             assert_eq!(d.feed(recorded), Some(true));
-            assert_eq!(d.accept_keys(), ACCEPT_BELOW);
-            assert_eq!(accept_keys_on_screen(recorded), Some(ACCEPT_BELOW));
+            assert_eq!((d.accept_keys(), d.scope()), (ACCEPT_BELOW, scope));
+            assert_eq!(dialog_on_screen(recorded), Some((scope, ACCEPT_BELOW)));
         }
         assert_eq!(accept_keys_on_screen(&numbered_dialog_frame()), Some(ACCEPT_SELECTED));
+    }
+
+    #[test]
+    fn a_repository_dialog_names_the_repository_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let inner = dir.path().join("a/b");
+        std::fs::create_dir_all(&inner).unwrap();
+        let inner = inner.to_str().unwrap();
+        let shown = |scope| {
+            let needs = needs(scope, inner);
+            let (parsed, path) = parse_needs(&needs).unwrap();
+            assert_eq!(parsed, scope);
+            path.to_owned()
+        };
+        assert_eq!(shown(Scope::Repository), inner, "no root found");
+        let is_root = |path: &str| trust_input(Scope::Repository, path)["root"].clone();
+        assert_eq!(is_root(inner), json!(false));
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        assert_eq!(shown(Scope::Repository), root);
+        assert_eq!(is_root(root), json!(true));
+        assert_eq!(trust_input(Scope::Folder, root), json!({ "cwd": root, "covers": "folder" }));
+        assert_eq!(shown(Scope::RepositoryAndHome), root);
+        assert_eq!(shown(Scope::Folder), inner);
+        std::fs::write(std::path::Path::new(inner).join(".git"), "gitdir: x").unwrap();
+        assert_eq!(shown(Scope::Repository), inner, "a linked worktree is not its repository");
+        assert_eq!(is_root(inner), json!(false));
+        assert_eq!(parse_needs("approve Bash: ls"), None);
     }
 
     #[test]

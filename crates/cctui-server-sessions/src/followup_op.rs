@@ -1,3 +1,4 @@
+use cctui_server_kernel::store::chosen_mode;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -244,7 +245,7 @@ pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let claimed: sqlx::Result<Option<(Uuid, String, String)>> = sqlx::query_as(
         "UPDATE session_followup_ops SET state = 'registered', target_session_id = $1, \
              registered_at = now(), updated_at = now() \
-         WHERE state = 'pending' AND source_session_id <> $1 \
+         WHERE state IN ('pending', 'queued') AND source_session_id <> $1 \
            AND (spawn_key IN ($1, $2) OR command_id IN ( \
                 SELECT command_id FROM machine_launches \
                  WHERE session_id IN ($1, $2) OR registered_session_id = $1)) \
@@ -309,7 +310,8 @@ pub async fn fail_launch<S: SessionsContext>(
     error: &str,
 ) -> sqlx::Result<Option<Op>> {
     let id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM session_followup_ops WHERE command_id = $1 AND state = 'pending'",
+        "SELECT id FROM session_followup_ops \
+         WHERE command_id = $1 AND state IN ('pending', 'queued')",
     )
     .bind(command_id)
     .fetch_optional(state.pool())
@@ -349,14 +351,19 @@ pub async fn fail_queued<S: SessionsContext>(
 
 /// The queued follow-up `queued_session_id` holds, pending again under a fresh
 /// command id for the launch about to go out.
-pub async fn dequeue(pool: &PgPool, queued_session_id: &str) -> sqlx::Result<Option<Op>> {
+pub async fn dequeue(
+    pool: &PgPool,
+    queued_session_id: &str,
+    sent_as: Option<Uuid>,
+) -> sqlx::Result<Option<Op>> {
     sqlx::query_as(concat!(
-        "UPDATE session_followup_ops SET state = 'pending', command_id = gen_random_uuid(), \
+        "UPDATE session_followup_ops SET state = 'pending', command_id = COALESCE($2, gen_random_uuid()), \
              dispatched_at = now(), updated_at = now() \
          WHERE queued_session_id = $1 AND state = 'queued' RETURNING ",
         op_columns!()
     ))
     .bind(queued_session_id)
+    .bind(sent_as)
     .fetch_optional(pool)
     .await
 }
@@ -725,6 +732,8 @@ pub struct Found {
     pub name: String,
     pub bytes: Vec<u8>,
     pub content_type: Option<String>,
+    /// Set for a file too large to be read for this.
+    pub stored: Option<crate::uploads::StoredUpload>,
 }
 
 #[derive(Default)]
@@ -749,11 +758,20 @@ async fn stored_upload<B: SessionsBlobs>(
     name: &str,
 ) -> Option<Found> {
     let row = rows.iter().rev().find(|r| r.name == name)?;
+    if let Some(stored) = crate::routes::attachments::left_stored(row) {
+        return Some(Found {
+            name: name.to_owned(),
+            bytes: Vec::new(),
+            content_type: row.content_type.clone(),
+            stored: Some(stored),
+        });
+    }
     match B::fetch_session_blob(pool, source, &row.hash).await {
         Ok(found) => found.map(|(_, bytes)| Found {
             name: name.to_owned(),
             bytes,
             content_type: row.content_type.clone(),
+            stored: None,
         }),
         Err(e) => {
             tracing::warn!(%source, %name, error = %e, "follow-up attachment fetch failed");
@@ -809,21 +827,26 @@ pub fn fit_attachments(
     let mut bytes_left = caps.max_total_bytes.saturating_sub(brief_bytes.map_or(0, |b| b as u64));
     let mut carry = Carry::default();
     for file in found {
-        let size = file.bytes.len() as u64;
+        let size = file.stored.as_ref().map_or(file.bytes.len() as u64, |s| s.size);
         if files_left == 0 || size > caps.max_file_bytes || size > bytes_left {
             lost.push(file.name);
             continue;
         }
         files_left -= 1;
         bytes_left -= size;
-        carry.files.push(cctui_proto::adapter::BootstrapFile {
-            name: file.name.clone(),
-            content_b64: base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+        carry.files.push(match &file.stored {
+            Some(stored) => crate::uploads::stored_file(&file.name, stored),
+            None => cctui_proto::adapter::BootstrapFile {
+                name: file.name.clone(),
+                content_b64: base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+                blob: None,
+            },
         });
         carry.raw.push(crate::uploads::RawUpload {
             name: file.name,
             bytes: file.bytes.into(),
             content_type: file.content_type,
+            stored: file.stored,
         });
     }
     if !kept.is_empty() {
@@ -908,21 +931,21 @@ async fn launch<S: SessionsContext>(
     let (req, files, raw) = prepare::<S>(state.pool(), ctx, op, caps).await?;
     let queueable = queues_offline(op.reason())
         .then(|| (req.clone(), crate::routes::spawn::copy_uploads(&raw)));
-    let failure = match crate::routes::spawn::try_dispatch_spawn_as(
-        state,
-        ctx,
-        req,
-        files,
-        raw,
-        op.command_id,
-    )
-    .await
-    {
-        Ok((_, Json(launched))) => return Ok(Launch::Spawned(launched)),
-        Err(failure) => failure,
+    let ids = if queueable.is_some() {
+        op.command_id.into()
+    } else {
+        crate::routes::spawn::Ids::patient(op.command_id)
     };
-    let (Some(target), Some((req, raw))) = (failure.queue, queueable) else { return Err(failure) };
-    match queue(state, ctx, op, target, &req, &raw).await {
+    let failure =
+        match crate::routes::spawn::try_dispatch_spawn_as(state, ctx, req, files, raw, ids).await {
+            Ok((_, Json(launched))) => return Ok(Launch::Spawned(launched)),
+            Err(failure) => failure,
+        };
+    let (Some(target), Some((req, raw))) = (failure.queue, queueable) else {
+        return crate::routes::spawn::or_sent(Err(failure))
+            .map(|(_, Json(sent))| Launch::Spawned(sent));
+    };
+    match queue(state, ctx, op, target, (&req, &raw), failure.sent.as_deref()).await {
         Ok(queued) => Ok(Launch::Queued(queued)),
         Err(e) => {
             tracing::warn!(followup = %op.id, error = %e, "queueing the undelivered follow-up");
@@ -940,8 +963,8 @@ async fn queue<S: SessionsContext>(
     ctx: &AuthContext,
     op: &Op,
     target: crate::routes::spawn::QueueTarget,
-    req: &cctui_proto::api::SpawnRequest,
-    raw: &[crate::uploads::RawUpload],
+    (req, raw): (&cctui_proto::api::SpawnRequest, &[crate::uploads::RawUpload]),
+    sent: Option<&SpawnResponse>,
 ) -> Result<Op, AppError> {
     let queued_id = crate::routes::spawn::store_spawn_row(
         state,
@@ -951,6 +974,9 @@ async fn queue<S: SessionsContext>(
         crate::store::sessions::SessionRowStatus::Queued,
     )
     .await?;
+    if let Some(sent) = sent {
+        crate::inbox::queued::note_sent(state.pool(), &queued_id.to_string(), sent).await?;
+    }
     let queued: Op = sqlx::query_as(concat!(
         "UPDATE session_followup_ops SET state = 'queued', queued_session_id = $2, \
              updated_at = now() \
@@ -1024,9 +1050,12 @@ pub async fn start<S: SessionsContext>(
 pub async fn create<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(source): Path<String>,
     Json(req): Json<FollowupRequest>,
 ) -> Result<Response, AppError> {
+    let mode = chosen_mode::given(state.pool(), &source).await?;
+    crate::routes::spawn::refuse_wider(kind.as_deref(), &ctx, mode)?;
     let (code, body) = start(&state, &ctx, &source, &req).await?;
     Ok((code, Json(body)).into_response())
 }

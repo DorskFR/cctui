@@ -35,6 +35,14 @@ pub(super) fn register(r: Routes) -> Routes {
         Authenticated,
     )
     .add(
+        &[GET],
+        "/dispatch-records/worker-jobs",
+        get(cctui_server_dispatch::routes::dispatch::list_worker_jobs::<crate::state::AppState>),
+        Authn::Bearer,
+        // owner_filter() SQL filter in the handler.
+        Authenticated,
+    )
+    .add(
         &[Method::POST],
         "/dispatch-records/{id}/redispatch",
         post(cctui_server_dispatch::routes::dispatch::redispatch::<crate::state::AppState>),

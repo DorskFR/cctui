@@ -5,8 +5,8 @@ use crate::authz::Routes;
 use axum::http::Method;
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz};
-use cctui_server_kernel::routing::{delete, erase, get, patch, post};
+use cctui_server_kernel::authz::Authz::{Authenticated, Human, HumanWrite, Scope as ScopeAz};
+use cctui_server_kernel::routing::{delete, erase, get, patch, post, put};
 
 pub(super) fn register(r: Routes) -> Routes {
     r.add_step_up(
@@ -58,6 +58,30 @@ pub(super) fn register(r: Routes) -> Routes {
         Authn::Bearer,
         // In-handler: self or admin, with a human credential; each key as DELETE.
         Authenticated,
+    )
+    .add(
+        &[GET],
+        "/users/{id}/keys/{kid}/purge",
+        get(cctui_server_accounts::identity::client_key::purge_survey::<crate::state::AppState>),
+        Authn::Bearer,
+        // In-handler: self or admin.
+        Human,
+    )
+    .add(
+        &[Method::PUT],
+        "/users/{id}/keys/{kid}/purge",
+        put(cctui_server_accounts::identity::client_key::set_purge::<crate::state::AppState>),
+        Authn::Bearer,
+        // In-handler: self or admin.
+        HumanWrite,
+    )
+    .add(
+        &[Method::POST],
+        "/users/{id}/keys/{kid}/purge/confirm",
+        post(cctui_server_accounts::identity::client_key::confirm_purge::<crate::state::AppState>),
+        Authn::Bearer,
+        // In-handler: self or admin.
+        HumanWrite,
     )
     .add_step_up(
         &[Method::PATCH],

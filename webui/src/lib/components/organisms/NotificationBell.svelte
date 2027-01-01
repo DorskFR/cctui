@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import { Button, ConfirmModal, NotificationCenter, Switch } from '@dorsk/tsumikit';
+	import { Button, ConfirmModal, NotificationCenter, Switch, type NotificationData } from '@dorsk/tsumikit';
 	import { errMessage } from '#lib/api.ts';
 	import {
 		REDISPATCH,
@@ -21,18 +21,25 @@
 		type WaitingStore
 	} from '#lib/waiting.svelte.ts';
 	import { notify } from '#lib/notify.svelte.ts';
+	import { pendingSpawns, type PendingSpawn } from '#lib/pendingSpawns.svelte.ts';
 	import { settings } from '#lib/settings.svelte.ts';
 	import { failedDispatchEndpoints } from '#lib/queries/failedDispatches.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
+	import type { JobsEntry } from './WorkJobs.svelte';
+
+	const JOBS = 'work-jobs';
 
 	let {
+		jobs = null,
 		store = notifications,
 		waiting = waitingStore,
 		open = $bindable(false),
 		redispatch = failedDispatchEndpoints.redispatch,
 		settleMs = 600
 	}: {
+		/** Stopped work jobs: one entry and one count for all of them. */
+		jobs?: JobsEntry | null;
 		store?: NotificationStore;
 		waiting?: WaitingStore;
 		open?: boolean;
@@ -116,11 +123,40 @@
 	const news = $derived(
 		store.items.filter(
 			(n) =>
-				n.kind !== 'needs_input' && !listed.has(n.id) && !(n.subject_id && listed.has(n.subject_id))
+				n.kind !== 'needs_input' &&
+				!listed.has(n.id) &&
+				!(n.subject_id && listed.has(n.subject_id)) &&
+				!jobs?.records.includes(failedDispatchOf(n) ?? '')
 		)
 	);
+	const jobsRow = (j: JobsEntry): NotificationData => ({
+		id: JOBS,
+		title: j.title,
+		time: j.time,
+		icon: 'alert-circle',
+		tone: j.counts ? 'warn' : 'neutral',
+		fixed: true,
+		actions: [{ id: JOBS, label: m.common_open() }]
+	});
+	/** A session that did not start has no row: it is said here. */
+	const START = 'start:';
+	const startRow = (p: PendingSpawn): NotificationData => ({
+		id: START + p.commandId,
+		title: m.bell_start_failed({ name: p.name.trim() || p.workingDir }),
+		text: p.failure ?? undefined,
+		time: new Date(p.since).toISOString(),
+		icon: 'alert',
+		tone: 'danger',
+		unread: true
+	});
+	function openJobs() {
+		open = false;
+		jobs?.open();
+	}
 	const items = $derived([
 		...rows.map((r) => waitingRow(r.item, r.state, noticeIsUnread(r.item.ref_id))),
+		...pendingSpawns.failed.map(startRow),
+		...(jobs ? [jobsRow(jobs)] : []),
 		...news.map(toItem)
 	]);
 	const freshNews = $derived(news.filter(isUnread).length);
@@ -130,9 +166,13 @@
 		store.load().catch((e) => toasts.error(m.notif_load_failed({ error: errMessage(e) })));
 	}
 
+	function read(id: string) {
+		if (id !== JOBS && !id.startsWith(START)) void store.markRead(noticeOf(id) ?? id);
+	}
+
 	/** A hidden tab renders nothing anyone saw; reading would cancel the push. */
 	function onvisible(id: string) {
-		if (document.visibilityState === 'visible') void store.markRead(noticeOf(id) ?? id);
+		if (document.visibilityState === 'visible') read(id);
 	}
 
 	/** The notice that announced a waiting item. */
@@ -169,10 +209,16 @@
 
 	$effect(() => {
 		waiting.onundelivered = () => toasts.error(m.waiting_not_delivered());
-		return () => (waiting.onundelivered = null);
+		waiting.onunsent = (id, why) => {
+			if (why === 'over') return void toasts.info(m.user_actions_kept());
+			answers.set(id, m.waiting_settled());
+			toasts.info(m.user_actions_already_answered());
+		};
+		return () => (waiting.onundelivered = waiting.onunsent = null);
 	});
 
 	async function onaction(id: string, action: string) {
+		if (id === JOBS) return openJobs();
 		if (rows.some((r) => waitingId(r.item) === id)) return answer(id, action);
 		const notice = store.items.find((n) => n.id === id);
 		const failed = notice ? failedDispatchOf(notice) : null;
@@ -200,6 +246,7 @@
 	}
 
 	async function ondismiss(id: string) {
+		if (id.startsWith(START)) return pendingSpawns.dismiss(id.slice(START.length));
 		const out = await store.dismiss(id);
 		if (out === 'blocking') {
 			blockingId = id;
@@ -219,6 +266,8 @@
 	let confirmingClear = $state(false);
 
 	async function clearAll(confirm = false) {
+		for (const p of pendingSpawns.failed) pendingSpawns.dismiss(p.commandId);
+		if (news.length === 0) return;
 		try {
 			const done = await store.clearAll(confirm);
 			if (done.kept === 0) return;
@@ -246,6 +295,7 @@
 	}
 
 	function onitemopen(id: string) {
+		if (id === JOBS) return openJobs();
 		if (items.find((n) => n.id === id)?.href) open = false;
 	}
 </script>
@@ -271,7 +321,7 @@
 <NotificationCenter
 	compact
 	{items}
-	unread={waiting.count}
+	unread={waiting.count + pendingSpawns.failed.length + (jobs?.counts ? 1 : 0)}
 	dot={freshNews > 0}
 	dotLabel={m.waiting_bell_news()}
 	loading={store.loading || (waiting.loading && waiting.count === 0)}
@@ -282,7 +332,7 @@
 	headerAction={{
 		icon: 'trash',
 		label: m.notif_clear_all(),
-		disabled: news.length === 0,
+		disabled: news.length + pendingSpawns.failed.length === 0,
 		onclick: () => void clearAll()
 	}}
 	closeLabel={m.notif_center_close()}
@@ -291,7 +341,7 @@
 	placement="bottom-end"
 	{onopenchange}
 	{onaction}
-	onread={(id) => void store.markRead(noticeOf(id) ?? id)}
+	onread={read}
 	onloadmore={() => void store.loadMore().catch(() => {})}
 	{onvisible}
 	{onitemopen}

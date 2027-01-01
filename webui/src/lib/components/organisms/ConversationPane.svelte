@@ -13,9 +13,9 @@
 	import LivePrompts from './conversation/LivePrompts.svelte';
 	import DrawerBanners from './conversation/DrawerBanners.svelte';
 	import AutoArchiveNotice from './conversation/AutoArchiveNotice.svelte';
+	import ModeNotice from './conversation/ModeNotice.svelte';
 	import HeldMessages from './conversation/HeldMessages.svelte';
 	import TaskPanel from './conversation/TaskPanel.svelte';
-	import SessionEventsPanel from './conversation/SessionEventsPanel.svelte';
 	import TerminalPane from './conversation/TerminalPane.svelte';
 	import SignInLinkCard from './conversation/SignInLinkCard.svelte';
 	import SilentStartNote from './conversation/SilentStartNote.svelte';
@@ -207,7 +207,6 @@
 			{/if}
 
 			<TaskPanel sessionId={id} progress={stream.todoProgress} />
-			<SessionEventsPanel sessionId={id} />
 
 			{#if signInUrl}
 				<SignInLinkCard url={signInUrl} ondismiss={() => (signInUrl = null)} />
@@ -224,6 +223,7 @@
 				sessionId={id}
 				viewKey={p.viewKey}
 				{lines}
+				drafts={renderer.draftLines(stream.drafts)}
 				isLoading={p.history.isLoading && lines.length === 0}
 				canFetchOlder={earlier.canFetch || (p.threadShown && line.canFetchOlder)}
 				fetchingOlder={earlier.fetching || line.fetching}
@@ -253,6 +253,7 @@
 				pluginActionsFor={(ln) => plugins.actionsFor(ln)}
 				onpluginaction={(a) => plugins.openWith(a.pluginId, a.params)}
 				onquote={p.quoteLine}
+				onreply={archived ? undefined : p.quoteText}
 				onspeak={voice.caps.tts ? voice.speak : undefined}
 				speakingKey={voice.speakingKey}
 				sounding={voice.sounding}
@@ -274,6 +275,7 @@
 
 			<ActivityBanner
 				{stream}
+				sessionId={id}
 				{archived}
 				needsInput={p.needsInput}
 				{waitingSince}
@@ -296,6 +298,7 @@
 				{/snippet}
 			</ActivityBanner>
 			<HeldMessages sessionId={id} />
+			{#if !archived}<ModeNotice given={session.mode_to_give} />{/if}
 			<AutoArchiveNotice {session} onpin={organising ? () => p.togglePin(session) : undefined} />
 
 			{#key p.viewKey}
@@ -309,7 +312,9 @@
 					onvoicelive={voice.caps.live ? voice.toggleLive : undefined}
 					supportsAttachments={p.supportsAttachments}
 					scroll={p.scroll}
-					onsend={(body, dictated, followup) => stream.sendBody(body, dictated, followup)}
+					lendable={plugins.lendable}
+					onsend={(body, dictated, followup, typed) => stream.sendBody(body, dictated, followup, typed)}
+					onsendfrom={p.sendFrom}
 					stageFiles={(files) => actions.stageFiles(id, files)}
 					onNewFromScript={() => onNewFromScript?.(session)}
 					onFork={harnessForks ? fork.openDialog : undefined}

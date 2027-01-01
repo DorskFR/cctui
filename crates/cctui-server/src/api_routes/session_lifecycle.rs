@@ -6,8 +6,8 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::Method;
 use cctui_server_kernel::auth;
 use cctui_server_kernel::authz::Authn;
-use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz};
-use cctui_server_kernel::routing::post;
+use cctui_server_kernel::authz::Authz::{Authenticated, Scope as ScopeAz, Write};
+use cctui_server_kernel::routing::{erase, get, post, put};
 
 fn body_limit() -> usize {
     cctui_server_kernel::config::upload_body_limit() as usize
@@ -32,9 +32,7 @@ pub(super) fn register(r: Routes) -> Routes {
     .add(
         &[Method::POST],
         "/sessions/spawn",
-        // Multipart spawn with file uploads: the route enforces the configured
-        // total cap itself, which must stay strictly below this ceiling so an
-        // over-cap upload yields its 413 rather than a body-limit error.
+        // Multipart spawn with small files; large ones came through `/uploads`.
         post(cctui_server_sessions::routes::spawn::spawn_session::<crate::state::AppState>)
             .layer(DefaultBodyLimit::max(body_limit())),
         Authn::Bearer,
@@ -50,5 +48,29 @@ pub(super) fn register(r: Routes) -> Routes {
             .layer(DefaultBodyLimit::max(body_limit())),
         Authn::Bearer,
         sess_write(),
+    )
+    .add(&[Method::POST], "/uploads", post(crate::routes::uploads::begin), Authn::Bearer, Write)
+    .add(
+        &[super::GET, Method::DELETE],
+        "/uploads/{id}",
+        get(erase(crate::routes::uploads::progress)).delete(erase(crate::routes::uploads::cancel)),
+        Authn::Bearer,
+        Write,
+    )
+    .add(
+        // The raw body goes to the blob store as it arrives, held to the size
+        // of its part in-handler.
+        &[Method::PUT],
+        "/uploads/{id}/parts/{part}",
+        put(crate::routes::uploads::take_part),
+        Authn::Bearer,
+        Write,
+    )
+    .add(
+        &[Method::POST],
+        "/uploads/{id}/finish",
+        post(crate::routes::uploads::finish),
+        Authn::Bearer,
+        Write,
     )
 }

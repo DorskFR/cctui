@@ -54,6 +54,11 @@ export class UtteranceChunker {
 		return this.speaking;
 	}
 
+	/** How far what is kept from before an utterance reaches back. */
+	get keptMs(): number {
+		return (this.preRollSamples * 1000) / this.opts.sampleRate;
+	}
+
 	setLivePartMs(ms: number | null) {
 		this.livePartMs = ms && ms > 0 ? ms : null;
 	}

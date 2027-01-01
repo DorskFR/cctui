@@ -70,10 +70,21 @@ impl Driver {
         // Status build below.
         let observed_efforts = super::super::envcheck::worker_efforts(&plan.now_shorts).await;
 
+        let workers = plan.visible.iter().filter_map(|j| Some((j.short.as_str(), j.pid?)));
+        self.registered = self
+            .cfg
+            .projects_root
+            .parent()
+            .map(|root| {
+                super::super::session_registry::conversations(&root.join("sessions"), workers)
+            })
+            .unwrap_or_default();
+
         let now = Instant::now();
         for job in plan.visible.iter().filter(|j| plan.started.contains(&j.short)) {
             self.boot_grace.note(&job.short, now);
             self.adopt_started(job).await;
+            self.open_asks_due.insert(job.short.clone(), now + super::open_asks::SETTLES);
         }
         for job in &plan.visible {
             self.reconcile_job(job, &observed_efforts).await;
@@ -109,6 +120,7 @@ impl Driver {
         self.liveness.retain(&plan.now_shorts);
         self.roster = plan.now_shorts;
         self.roster.extend(held);
+        self.tell_open_asks().await;
     }
 
     /// Removes from `gone` the shorts with no job state on disk that may still
@@ -137,7 +149,12 @@ impl Driver {
     }
 
     async fn adopt_started(&self, job: &LiveSnapshot) {
-        let session_id = job.session_id().map_or_else(|| job.short.clone(), str::to_owned);
+        let session_id = job.session_id().map_or_else(
+            || job.short.clone(),
+            |reported| {
+                super::conversation::session_of(&job.short, reported, self.machine_key.as_deref())
+            },
+        );
         self.short_by_session.insert(session_id.clone(), job.short.clone());
         // If this short was just forked or spawned as a subagent,
         // carry the parent link so the server resolves it into
@@ -231,6 +248,7 @@ impl Driver {
         for (local_id, meta) in pending {
             self.emit(AdapterEvent::SessionStarted { local_id, meta }).await;
         }
+        self.repeat_asks().await;
     }
 
     /// Status update for one listed job: live snapshot + on-disk state.json
@@ -249,7 +267,14 @@ impl Driver {
             .transcript_locations
             .get(&job.short)
             .map(|loc| loc.local_id.clone())
-            .or_else(|| job.session_id().map(str::to_owned))
+            .or_else(|| {
+                let reported = job.session_id()?;
+                Some(super::conversation::session_of(
+                    &job.short,
+                    reported,
+                    self.machine_key.as_deref(),
+                ))
+            })
             .unwrap_or_else(|| job.short.clone());
         let on_disk = StateJson::read(&self.cfg.jobs_root, &job.short);
 
@@ -287,9 +312,16 @@ impl Driver {
         if (!self.foreign_shorts.contains(&job.short) || job.source.as_deref() == Some("respawn"))
             && let Some(settings) =
                 super::settings::hook_settings_path(&format!("hook-settings-{}.json", job.short))
-            && super::settings::is_managed_gateway_settings(&settings, &local_id)
+            && super::settings::is_managed_settings(&settings, &local_id)
         {
-            match StateJson::repair_settings_flag(&self.cfg.jobs_root, &job.short, &settings) {
+            let chosen = super::settings::chosen_mode(&job.short, self.machine_key.as_deref())
+                .unwrap_or_else(|_| Some("default".to_owned()));
+            match StateJson::repair_settings_flag(
+                &self.cfg.jobs_root,
+                &job.short,
+                &settings,
+                chosen.as_deref(),
+            ) {
                 Ok(true) => {
                     tracing::info!(short = %job.short, "restored managed settings in native respawn flags");
                 }
@@ -300,19 +332,22 @@ impl Driver {
             }
         }
 
+        self.keep_restart_mode(job, &local_id).await;
         self.raise_sign_in_links(&job.short, &local_id).await;
 
         // Surface (or clear) a tool-permission prompt from the live
         // `tempo`/`needs` signal, before the Status emit below.
-        let trust_cwd = self.trust_dialog_cwd(job, on_disk.as_ref());
+        let trust = self.trust_dialog(job, on_disk.as_ref());
+        let on_screen = trust.or_else(|| self.screen_question(job, &local_id));
         self.reconcile_permission(
             &job.short,
             &local_id,
             job.tempo.as_deref(),
             job.needs.as_deref(),
-            trust_cwd,
+            on_screen,
         )
         .await;
+        self.watch_start_question(job, &local_id, on_disk.as_ref());
 
         self.pin_transcript(job, &local_id, on_disk.as_ref()).await;
         self.emit_status(job, local_id, on_disk.as_ref(), observed_efforts).await;
@@ -403,14 +438,24 @@ impl Driver {
         // file but the control socket's `list` keeps reporting the stale
         // spawn `sessionId` (it's the immutable `--session-id` launch arg in
         // `roster.json`). The rotated id only surfaces in `state.json`'s
-        // `resumeSessionId`, so prefer that; fall back to the snapshot id
-        // when no reset has happened. Without this the rotation check below
-        // never fires for `/clear` and the message stream silently stops.
-        let live_session =
-            on_disk.and_then(|s| s.resume_session_id.as_deref()).or_else(|| job.session_id());
+        // `resumeSessionId`, so prefer that, then the CLI's registry, for a
+        // session served from a spare has no `state.json`; fall back to the
+        // snapshot id when no reset has happened. Without this the rotation
+        // check below never fires for `/clear` and the message stream silently
+        // stops.
+        let registered = self.registered.get(&job.short).map(|r| r.session.clone());
+        let live_session = on_disk
+            .and_then(|s| s.resume_session_id.as_deref())
+            .or(registered.as_deref())
+            .or_else(|| job.session_id());
         let (Some(cwd), Some(sess)) = (job.cwd.as_deref(), live_session) else {
             return;
         };
+        if registered.as_deref() == Some(local_id) {
+            super::conversation::forget(&job.short);
+        } else {
+            super::conversation::keep(&job.short, local_id, sess, self.machine_key.as_deref());
+        }
         let rotated =
             self.transcript_locations.get(&job.short).is_some_and(|loc| loc.offset_key != sess);
         let first_pin = !self.transcript_locations.contains_key(&job.short);
@@ -436,6 +481,7 @@ impl Driver {
         if first_pin {
             self.short_by_session.insert(sess.to_owned(), job.short.clone());
             self.map_session(sess, local_id);
+            self.repeat_hook_asks(Some(sess)).await;
             self.transcript_locations.insert(
                 job.short.clone(),
                 TranscriptLocation {
@@ -454,6 +500,7 @@ impl Driver {
             // to the session the server knows.
             self.short_by_session.insert(sess.to_owned(), job.short.clone());
             self.map_session(sess, local_id);
+            self.repeat_hook_asks(Some(sess)).await;
             if let Some(loc) = self.transcript_locations.get_mut(&job.short) {
                 loc.path = path;
                 sess.clone_into(&mut loc.offset_key);
@@ -509,7 +556,12 @@ impl Driver {
         // question. The `AskUserQuestion` PreToolUse hook delivers the real
         // prompt over the daemon socket.
 
-        let (tempo, state) = if self.transcript_turn_ended(job, &local_id).await {
+        let turn_ended = self.transcript_turn_ended(job, &local_id).await;
+        let (tempo, state) = if self.asks_on_screen(&job.short) {
+            // The roster says `active` here, and the server drops the prompt of a worker that is
+            // not blocked.
+            (Some("blocked".to_owned()), job.state.clone())
+        } else if turn_ended || self.rests(job, &local_id) {
             (Some("idle".to_owned()), Some("done".to_owned()))
         } else {
             (job.tempo.clone(), job.state.clone())
@@ -524,9 +576,18 @@ impl Driver {
             effort: effort.clone(),
             source: job.source.clone(),
             started_at: job.started_at,
+            version: job.cli_version.clone(),
             asking: super::reply::asking(job),
         };
-        let resend = self.status_resend.remove(&job.short);
+        // Only the report says so: how a message goes in is decided by the roster.
+        let asks_trust = self.asks_for_trust(&job.short);
+        let turned = if asks_trust {
+            self.trust_told.insert(job.short.clone())
+        } else {
+            self.trust_told.remove(&job.short)
+        };
+        let tempo = if asks_trust { Some("blocked".to_owned()) } else { tempo };
+        let resend = self.status_resend.remove(&job.short) || turned;
         if !resend && self.last_status.get(&job.short) == Some(&snap) {
             return;
         }
@@ -542,6 +603,7 @@ impl Driver {
             model,
             effort,
             permission_mode: None,
+            chosen_mode: None,
             children,
         })
         .await;
@@ -569,22 +631,36 @@ impl Driver {
         }
     }
 
-    /// Whether a text watcher waits on any pinned session.
-    pub(super) fn has_text_watch(&self) -> bool {
-        self.transcript_locations.values().any(|l| crate::text_deltas::wanted(&l.local_id))
+    /// Somebody waits for what this session says next, and no file event will tell.
+    fn hurried(&self, short: &str, local_id: &str) -> bool {
+        !self.files.covers(short)
+            && (crate::text_deltas::wanted(local_id) || self.spoken_to.contains_key(local_id))
     }
 
-    /// Tails only the sessions a text watcher waits on, between polls, so a
-    /// finished block reaches it without waiting for the next `list`.
-    pub(super) async fn tail_watched(&mut self) {
+    pub(super) fn has_tail_to_hurry(&self) -> bool {
+        self.transcript_locations.iter().any(|(short, l)| self.hurried(short, &l.local_id))
+    }
+
+    /// Between polls, so a finished block does not wait for the next `list`.
+    pub(super) async fn tail_hurried(&mut self) {
+        let hurried: std::collections::HashSet<String> = self
+            .transcript_locations
+            .iter()
+            .filter(|(short, l)| self.hurried(short, &l.local_id))
+            .map(|(short, _)| short.clone())
+            .collect();
+        self.tail_only(|short| hurried.contains(short)).await;
+    }
+
+    pub(super) async fn tail_only(&mut self, wanted: impl Fn(&str) -> bool) {
         if self.awaits_marks() {
             return;
         }
         let locations: Vec<TranscriptLocation> = self
             .transcript_locations
-            .values()
-            .filter(|l| crate::text_deltas::wanted(&l.local_id))
-            .cloned()
+            .iter()
+            .filter(|(short, _)| wanted(short))
+            .map(|(_, location)| location.clone())
             .collect();
         let mut dirty_offsets = false;
         for loc in locations {
@@ -595,13 +671,39 @@ impl Driver {
         }
     }
 
+    pub(super) fn follow_files(&mut self) {
+        self.spoken_to.retain(|_, at| at.elapsed() < super::ANSWER_AWAITED);
+        let files = self.transcript_locations.iter();
+        self.files.follow(files.map(|(short, location)| (short, location.path.as_path())));
+    }
+
     /// Emits what `loc` gained since its offset; true when the offset moved.
     async fn tail_location(&mut self, loc: &TranscriptLocation) -> bool {
         let prev = self.offsets.get(&loc.offset_key);
         let off = self.resume_offset(&loc.offset_key, &loc.path);
         let mut dirty = off != prev;
         match transcript::tail_bounded(&loc.path, &loc.local_id, off, super::LIVE_TAIL_BUDGET) {
-            Ok((events, new_off)) => {
+            Ok((mut events, new_off)) => {
+                if new_off > off
+                    && let Some(short) = self.short_by_session.get(&loc.offset_key)
+                    && let Some(mode) = transcript::last_mode(&loc.path, off)
+                {
+                    super::settings::follow_mode(&short, &mode, self.machine_key.as_deref());
+                    // Claude Code writes a line of its own for a change of mode only sometimes;
+                    // the user lines always name the mode.
+                    let told = events.iter().any(|evt| {
+                        matches!(evt, AdapterEvent::Status { permission_mode: Some(_), .. })
+                    });
+                    if let Some(mode) =
+                        transcript::permission_mode_from_claude(&mode).filter(|_| !told)
+                    {
+                        let fields = crate::adapters::StatusFields {
+                            permission_mode: Some(mode),
+                            ..Default::default()
+                        };
+                        events.push(fields.event(loc.local_id.clone()));
+                    }
+                }
                 if new_off != off {
                     self.offsets.set(loc.offset_key.clone(), new_off);
                     self.server_marks.insert(loc.offset_key.clone(), new_off);
@@ -650,6 +752,42 @@ impl Driver {
         dirty
     }
 
+    /// Once per start of the worker: a session of an older daemon gets a mode to restart in, and a
+    /// restart that took back a freer mode is explained.
+    async fn keep_restart_mode(&mut self, job: &LiveSnapshot, local_id: &str) {
+        let Some(transcript) = self.transcript_locations.get(&job.short).map(|l| l.path.clone())
+        else {
+            return;
+        };
+        let start = (job.started_at, job.attempt);
+        let before = self.mode_seen_at.insert(job.short.clone(), start);
+        if before == Some(start) {
+            return;
+        }
+        let Some(settings) =
+            super::settings::hook_settings_path(&format!("hook-settings-{}.json", job.short))
+                .filter(|p| super::settings::is_managed_settings(p, local_id))
+        else {
+            return;
+        };
+        let Some(running) = transcript::last_mode(&transcript, 0) else { return };
+        match super::settings::fill_mode(&settings, &running) {
+            Ok(true) => {
+                tracing::info!(short = %job.short, %running, "permission mode kept for a restart");
+            }
+            Ok(false) => {}
+            Err(err) => tracing::warn!(short = %job.short, %err, "permission mode not kept"),
+        }
+        if before.is_some()
+            && let Some(text) = super::settings::restart_mode(&settings)
+                .and_then(|now| super::settings::stricter_again(&running, &now))
+            && super::settings::say_mode(&job.short)
+        {
+            let payload = super::settings::mode_marker(&text);
+            self.emit(crate::adapters::message(local_id, payload)).await;
+        }
+    }
+
     /// Whip is ours: Claude's transcript knows it as `bypassPermissions`, and a
     /// follow-up launches in the mode the server was last told.
     fn name_whip(&self, short: &str, evt: &mut AdapterEvent) {
@@ -667,6 +805,7 @@ impl Driver {
 
     async fn reap_gone(&mut self, short: &str) {
         self.boot_grace.forget(short);
+        self.mode_seen_at.remove(short);
         self.last_status.remove(short);
         if let Ok(mut watch) = self.auto_mode_watch.lock() {
             watch.forget(short);
@@ -752,6 +891,9 @@ impl Driver {
         if grew {
             self.version_gate.note_roster_busy();
         }
+        if crate::guardwatch::global().exited() {
+            tracker.settle_within(dispatch_done::EXITED_SETTLE);
+        }
         if tracker.observe(busy, Instant::now()) {
             let path = tracker.marker_path();
             if let Some(parent) = path.parent() {
@@ -819,15 +961,16 @@ impl Driver {
         local_id: &str,
         tempo: Option<&str>,
         needs: Option<&str>,
-        trust_cwd: Option<&str>,
+        on_screen: Option<String>,
     ) {
         // `tempo:"blocked"` + an `approve …` need is the interactive
         // tool-permission prompt. Other `needs`/blocked states (e.g. a
         // background "needs input") are not permission prompts. It wins over
-        // a trust card: answering that one would press keys on this prompt.
-        let pending_needs = match (trust_cwd, needs.map(str::trim)) {
+        // a card read off the screen: answering that one would press keys on
+        // this prompt.
+        let pending_needs = match (on_screen, needs.map(str::trim)) {
             (_, Some(n)) if is_tool_permission(tempo, n) => Some(n.to_owned()),
-            (Some(cwd), _) => Some(format!("{}{cwd}", trust_prompt::NEEDS_PREFIX)),
+            (Some(on_screen), _) => Some(on_screen),
             _ => None,
         };
 
@@ -847,29 +990,38 @@ impl Driver {
                 self.resolve_pending_perm(short).await;
                 self.perm_seq += 1;
                 let request_id = format!("{short}#perm{}", self.perm_seq);
-                self.pending_perms.insert(
-                    short.to_owned(),
-                    PendingPerm {
-                        request_id: request_id.clone(),
-                        local_id: local_id.to_owned(),
-                        needs: n.clone(),
-                        answered: None,
-                        repeated,
-                        misses,
-                    },
-                );
-                let evt = n.strip_prefix(trust_prompt::NEEDS_PREFIX).map_or_else(
+                let evt = trust_prompt::parse_needs(&n).map_or_else(
                     || {
-                        let (tool, description) = parse_permission_needs(&n);
+                        let (tool, input) = self.screen_asks.ask(short, &n).map_or_else(
+                            || {
+                                let (tool, description) = parse_permission_needs(&n);
+                                (tool, json!({ "description": description, "needs": n }))
+                            },
+                            |ask| (ask.tool.clone(), ask.input.clone()),
+                        );
                         AdapterEvent::PermissionRequest {
                             local_id: local_id.to_owned(),
                             request_id: request_id.clone(),
                             tool,
-                            input: json!({ "description": description, "needs": n }),
+                            input,
                             options: Vec::new(),
                         }
                     },
-                    |cwd| trust_prompt::permission_request(local_id, request_id.clone(), cwd),
+                    |(scope, cwd)| {
+                        trust_prompt::permission_request(local_id, request_id.clone(), scope, cwd)
+                    },
+                );
+                self.pending_perms.insert(
+                    short.to_owned(),
+                    PendingPerm {
+                        request_id,
+                        local_id: local_id.to_owned(),
+                        asked: evt.clone(),
+                        needs: n,
+                        answered: None,
+                        repeated,
+                        misses,
+                    },
                 );
                 self.emit(evt).await;
             }
@@ -877,15 +1029,11 @@ impl Driver {
         }
     }
 
-    /// The cwd to raise a folder-trust card for, while the attach sees Claude
+    /// The `needs` to raise a folder-trust card for, while the attach sees Claude
     /// Code's dialog and the worker is still at its startup: no tool prompt
     /// pending and no prompt run since it was first seen. Past that the
     /// dialog cannot appear, so detection is disarmed for good.
-    fn trust_dialog_cwd<'a>(
-        &mut self,
-        job: &'a LiveSnapshot,
-        on_disk: Option<&StateJson>,
-    ) -> Option<&'a str> {
+    fn trust_dialog(&mut self, job: &LiveSnapshot, on_disk: Option<&StateJson>) -> Option<String> {
         let short = job.short.as_str();
         let attach = self.attach.snapshot(short);
         if attach.as_ref().is_some_and(|a| a.trust_disarmed) {
@@ -904,11 +1052,12 @@ impl Driver {
             self.attach.disarm_trust(short);
             return None;
         }
-        attach.trust_prompt.then(|| job.cwd.as_deref().unwrap_or_default())
+        let cwd = job.cwd.as_deref().unwrap_or_default();
+        attach.trust_prompt.then(|| trust_prompt::needs(attach.trust_scope, cwd))
     }
 
     /// Bytes in the worker's live transcript, 0 before Claude Code writes one.
-    fn transcript_len(&self, job: &LiveSnapshot, on_disk: Option<&StateJson>) -> u64 {
+    pub(super) fn transcript_len(&self, job: &LiveSnapshot, on_disk: Option<&StateJson>) -> u64 {
         let pinned = self.transcript_locations.get(&job.short).map(|loc| loc.path.clone());
         let path = pinned.or_else(|| {
             let sess = on_disk
@@ -917,6 +1066,13 @@ impl Driver {
             Some(self.resolve_live_transcript(job.cwd.as_deref()?, sess))
         });
         path.and_then(|p| p.metadata().ok()).map_or(0, |m| m.len())
+    }
+
+    /// Whether the folder-trust card of `short` is open and unanswered.
+    pub(super) fn asks_for_trust(&self, short: &str) -> bool {
+        self.pending_perms.get(short).is_some_and(|p| {
+            p.answered.is_none() && p.needs.starts_with(trust_prompt::NEEDS_PREFIX)
+        })
     }
 
     /// The folder-trust dialog is still the startup one for `short`: nothing
@@ -935,6 +1091,8 @@ impl Driver {
     /// `PermissionResolved` so clients dismiss a prompt whose session is gone.
     pub(super) async fn clear_permission(&mut self, short: &str) {
         self.trust_baseline.remove(short);
+        self.start_questions.forget(short);
+        self.screen_asks.forget(short);
         self.resolve_pending_perm(short).await;
     }
 
@@ -1456,7 +1614,7 @@ mod tests {
         while let Ok(evt) = rx.try_recv() {
             if let AdapterEvent::PermissionRequest { request_id, tool, input, .. } = evt {
                 assert_eq!(tool, cctui_proto::adapter::WORKSPACE_TRUST_TOOL);
-                assert_eq!(input, json!({ "cwd": "/tmp" }));
+                assert_eq!(input, json!({ "cwd": "/tmp", "covers": "folder" }));
                 request = Some(request_id);
             }
         }
@@ -1483,6 +1641,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_at_the_trust_dialog_is_reported_blocked_until_it_is_gone() {
+        let (mut d, mut rx) = driver();
+        let mut tempos = Vec::new();
+        for shown in [false, true, true, false] {
+            d.attach.set_trust_prompt("abcd1234", shown);
+            d.apply_snapshot(vec![snap("abcd1234", "idle", None)]).await;
+            tempos.push(
+                std::iter::from_fn(|| rx.try_recv().ok())
+                    .filter_map(|e| match e {
+                        AdapterEvent::Status { tempo, .. } => tempo,
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            assert_ne!(d.last_status["abcd1234"].tempo.as_deref(), Some("blocked"));
+        }
+        assert_eq!(tempos, [vec!["active"], vec!["blocked"], vec![], vec!["active"]]);
+    }
+
+    #[tokio::test]
     async fn permission_need_wins_over_a_pending_trust_card() {
         let (mut direct, mut direct_rx) = driver();
         direct
@@ -1491,7 +1669,7 @@ mod tests {
                 "e",
                 Some("blocked"),
                 Some("approve Bash: x"),
-                Some("/tmp"),
+                Some("trust folder /tmp".to_owned()),
             )
             .await;
         let tools: Vec<_> = std::iter::from_fn(|| direct_rx.try_recv().ok())
@@ -1891,17 +2069,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restart_by_claude_that_takes_back_a_freer_mode_is_explained() {
+        let root = tempfile::tempdir().unwrap();
+        let _root = super::super::settings::ConfigRootOverride::set(root.path());
+        let (mut d, mut rx) = driver();
+        let sid = "abcd1234-5678-90ab-cdef-000000000000";
+        dispatch_with_transcript(&mut d, &[r#"{"type":"user","permissionMode":"acceptEdits"}"#]);
+        let settings = json!({
+            "env": {"CCTUI_SESSION_ID": sid}, "permissions": {"defaultMode": "default"},
+        });
+        std::fs::write(root.path().join("hook-settings-abcd1234.json"), settings.to_string())
+            .unwrap();
+        let mut job = snap("abcd1234", "working", None);
+        job.started_at = Some(5);
+        for (attempt, said) in [(1, false), (1, false), (2, true), (2, false)] {
+            job.attempt = Some(attempt);
+            d.keep_restart_mode(&job, sid).await;
+            let text = match rx.try_recv() {
+                Ok(AdapterEvent::Message { payload, .. }) => payload["text"].to_string(),
+                _ => String::new(),
+            };
+            assert_eq!(text.contains("asks for permission again"), said, "attempt {attempt}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_whip_session_is_reported_as_whip_and_leaves_it_with_its_mode() {
         use cctui_proto::adapter::PermissionMode;
-        let line =
-            |mode: &str| format!(r#"{{"type":"permission-mode","permissionMode":"{mode}"}}"#);
+        let own = |mode: &str| format!(r#"{{"type":"permission-mode","permissionMode":"{mode}"}}"#);
+        let on_a_turn = |mode: &str| {
+            format!(
+                r#"{{"type":"user","permissionMode":"{mode}","message":{{"role":"user","content":"x"}}}}"#
+            )
+        };
         for (launched, reported, want) in [
             ("whip", "bypassPermissions", PermissionMode::Whip),
             ("whip", "default", PermissionMode::Ask),
             ("yolo", "bypassPermissions", PermissionMode::Yolo),
-        ] {
+            ("ask", "auto", PermissionMode::Auto),
+        ]
+        .iter()
+        .flat_map(|&(launched, reported, want)| {
+            [(launched, own(reported), want), (launched, on_a_turn(reported), want)]
+        }) {
             let (mut d, mut rx) = driver();
-            dispatch_with_transcript(&mut d, &[&line(reported)]);
+            dispatch_with_transcript(&mut d, &[&reported]);
             let sid = "abcd1234-5678-90ab-cdef-000000000000";
             d.short_by_session.insert(sid.into(), "abcd1234".into());
             d.spawn_permission_mode.lock().unwrap().insert("abcd1234".into(), launched.into());

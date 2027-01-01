@@ -95,6 +95,17 @@ it('starts on sessions started by anyone and narrows to the scheduled ones', asy
 	expect(document.querySelector('[data-tsu="Badge"]')).not.toBeNull();
 });
 
+it('leads every row with an icon and ends it with its tick', async () => {
+	const menu = setup(['live']);
+	await menu.open();
+	const rows = [...document.querySelectorAll('[role="menuitemcheckbox"]')];
+	expect(rows.length).toBeGreaterThan(SECTIONS.length);
+	for (const row of rows) {
+		expect(row.firstElementChild?.getAttribute('data-tsu'), row.textContent ?? '').toBe('Icon');
+		expect(row.lastElementChild?.classList.contains('menu-check'), row.textContent ?? '').toBe(true);
+	}
+});
+
 it('counts the enabled sections on the trigger while any section is off', () => {
 	setup(['live']);
 	expect(document.querySelector('[data-tsu="Badge"]')?.textContent?.trim()).toBe('1');

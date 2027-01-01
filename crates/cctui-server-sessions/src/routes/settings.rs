@@ -348,11 +348,33 @@ pub fn clamp_auto_resume(data: &mut Value) {
     }
 }
 
+/// Anything but `true` keeps the person's approval in the way.
+fn clamp_schedules_without_asking(data: &mut Value) {
+    let Some(obj) = data.as_object_mut() else { return };
+    if obj.get(crate::schedule_tool::SETTING_KEY).is_some_and(|v| *v != Value::Bool(true)) {
+        obj.remove(crate::schedule_tool::SETTING_KEY);
+    }
+}
+
+/// An agent can read the key of its machine, and these fields hold what a person typed as secret.
+fn without_secrets(data: &mut Value) {
+    crate::macro_seal::mask(data);
+    if let Some(data) = data.as_object_mut() {
+        data.remove("secretScrubPatterns");
+        if let Some(plugins) = data.get_mut("plugins").and_then(Value::as_object_mut) {
+            plugins.retain(|field, _| field == "enabled");
+        }
+    }
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn get_settings<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
 ) -> Result<Json<SettingsPayload>, StatusCode> {
+    let kind = kind.map_or_else(|| crate::auth::KeyKind::inferred(&ctx), |Extension(kind)| kind);
+    let person = crate::auth::human_reader(&ctx, &kind);
     let row = sqlx::query_as::<_, (i32, Value, String)>(
         "SELECT version, data, updated_at::text FROM user_settings WHERE user_id = $1",
     )
@@ -368,7 +390,11 @@ pub async fn get_settings<S: SessionsContext>(
             let mut data = migrate(data, version);
             state.migrate_sound(&mut data);
             state.plugin_host_token_strip(&mut data);
-            crate::macro_seal::open(&mut data, crate::crypto::vault_key);
+            if person {
+                crate::macro_seal::open(&mut data, crate::crypto::vault_key);
+            } else {
+                without_secrets(&mut data);
+            }
             SettingsPayload { version: CURRENT_VERSION, data, revision: Some(revision) }
         }
         None => SettingsPayload { version: CURRENT_VERSION, data: json!({}), revision: None },
@@ -386,6 +412,9 @@ async fn clamp_notifications<S: SessionsContext>(
     state.clamp_settings(&mut conn, data).await.map_err(AppError::bad_request)
 }
 
+/// What the web page of 0.36 does not know. Today's page always sends it.
+const NEWER_THAN_0_36: [&str; 1] = [crate::schedule_tool::SETTING_KEY];
+
 /// What the web page of 0.35 does not know, at the top and inside `voice`.
 const NEWER_THAN_0_35: [&str; 3] = ["coldHold", "coldHoldMinTokens", "agentAnswers"];
 const VOICE_NEWER_THAN_0_35: [&str; 8] = [
@@ -398,6 +427,15 @@ const VOICE_NEWER_THAN_0_35: [&str; 8] = [
     "phoneHeadphones",
     "voiceMute",
 ];
+
+/// Today's page always sends these, an empty list too: a save without them comes
+/// from an older page that is still open, which does not mean to clear them.
+const VOICE_ALWAYS_SENT: [&str; 5] =
+    ["bargeInMs", "bargeInLevel", "stopWords", "muteCue", "folders"];
+
+fn sent_by_an_older_page(data: &Value) -> bool {
+    data.get("voice").is_some_and(|v| VOICE_ALWAYS_SENT.iter().any(|key| v.get(key).is_none()))
+}
 
 fn sent_by_0_35(data: &Value) -> bool {
     data.get("voice").is_some_and(|v| v.get("inputMode").is_some() && v.get("mode").is_none())
@@ -413,10 +451,10 @@ fn carry(into: &mut Value, from: &Value, keys: &[&str]) {
     }
 }
 
-/// A page of 0.35 that is still open saves the whole blob under a current
+/// An older page that is still open saves the whole blob under a current
 /// revision, without what it never knew. It does not mean to clear that.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
-async fn keep_what_0_35_drops(
+async fn keep_what_older_pages_drop(
     pool: &sqlx::PgPool,
     user_id: uuid::Uuid,
     data: &mut Value,
@@ -427,9 +465,16 @@ async fn keep_what_0_35_drops(
             .fetch_optional(pool)
             .await?;
     let Some(stored) = stored else { return Ok(()) };
-    carry(data, &stored, &NEWER_THAN_0_35);
+    carry(data, &stored, &NEWER_THAN_0_36);
+    let from_0_35 = sent_by_0_35(data);
+    if from_0_35 {
+        carry(data, &stored, &NEWER_THAN_0_35);
+    }
     if let (Some(voice), Some(stored)) = (data.get_mut("voice"), stored.get("voice")) {
-        carry(voice, stored, &VOICE_NEWER_THAN_0_35);
+        if from_0_35 {
+            carry(voice, stored, &VOICE_NEWER_THAN_0_35);
+        }
+        carry(voice, stored, &VOICE_ALWAYS_SENT);
     }
     Ok(())
 }
@@ -440,8 +485,8 @@ pub async fn put_settings<S: SessionsContext>(
     Extension(ctx): Extension<AuthContext>,
     Json(mut body): Json<SettingsPayload>,
 ) -> Result<Json<SettingsPayload>, AppError> {
-    if sent_by_0_35(&body.data) {
-        keep_what_0_35_drops(state.pool(), ctx.user_id, &mut body.data).await?;
+    if sent_by_an_older_page(&body.data) {
+        keep_what_older_pages_drop(state.pool(), ctx.user_id, &mut body.data).await?;
     }
     save(&state, &ctx, body).await.map(Json)
 }
@@ -470,6 +515,7 @@ pub(super) async fn save<S: SessionsContext>(
     clamp_locale(&mut data);
     clamp_session_emoji_prefix(&mut data);
     clamp_auto_resume(&mut data);
+    clamp_schedules_without_asking(&mut data);
     state.dispatch_archive_clamp(&mut data);
     clamp_macros(&mut data);
     crate::routes::spawn_memory::clamp(&mut data);
@@ -495,13 +541,32 @@ pub(super) async fn save<S: SessionsContext>(
         (None, None) => {}
     }
     let prev = stored.map(|(data, _)| data);
+    // Another server may have installed one since.
+    state.sync_or_warn().await;
     clamp_plugins(&mut data, prev.as_ref(), |id| state.plugin_setting_keys(id));
+    let apps = state.lendable();
+    let switched = crate::lending::switched_between(&apps, prev.as_ref(), Some(&data));
     if touches_safety(&mut data, prev.as_ref())?
         && !cctui_server_kernel::auth::is_human_credential(state.pool(), ctx).await?
     {
         return Err(AppError::forbidden(
             "only a person can change the settings that keep sessions safe",
         ));
+    }
+    // An app that can be lent hands over a whole computer. Switching it off is free.
+    let on = crate::lending::switched_between(&apps, None, Some(&data));
+    let hands_over = switched.iter().any(|app| on.contains(app));
+    // Page code runs as the person: where an app can be lent, it could lend it.
+    let was_on = |id: &String| crate::lending::on_in(prev.as_ref(), id);
+    let runs_code =
+        state.page_code().iter().any(|id| crate::lending::on_in(Some(&data), id) && !was_on(id));
+    if hands_over || runs_code {
+        let otherwise =
+            if hands_over { crate::lending::NOT_THERE } else { crate::lending::PAGE_CODE };
+        let by = cctui_server_kernel::step_up::in_browser(state.pool(), ctx.key_id).await?;
+        if let Some(why) = by.refusal(otherwise) {
+            return Err(AppError::forbidden(why));
+        }
     }
     let prev_mode = prev.as_ref().map_or(DEFAULT_HARNESS_MODE, |d| harness_mode_of(d));
     let prev_scrub = prev
@@ -515,6 +580,10 @@ pub(super) async fn save<S: SessionsContext>(
     let (version, mut data, revision) =
         store(state.pool(), ctx.user_id, &data, body.revision.as_deref()).await?;
     cctui_server_kernel::execution_settings::note_scrub_settings_written(ctx.user_id);
+
+    for app in &switched {
+        crate::lending::switched(state, ctx.user_id, app, on.contains(app)).await;
+    }
 
     // Live-push a fresh Reconcile to every machine the user owns the instant the
     // harness mode changes, so connected daemons pick up the new mode without a
@@ -576,7 +645,7 @@ async fn store(
 
 /// What the user's sessions are held to. A session can reach its machine's key,
 /// so that key must not loosen any of it.
-const SAFETY_KEYS: [&str; 7] = [
+const SAFETY_KEYS: [&str; 8] = [
     "secretScrubEnabled",
     "secretScrubPatterns",
     "secretScrubOutbound",
@@ -584,6 +653,7 @@ const SAFETY_KEYS: [&str; 7] = [
     crate::child_answers::SETTING_KEY,
     crate::cold_gate::HOLD_KEY,
     crate::cold_gate::MIN_TOKENS_KEY,
+    crate::schedule_tool::SETTING_KEY,
 ];
 
 fn touches_safety(data: &mut Value, stored: Option<&Value>) -> Result<bool, AppError> {

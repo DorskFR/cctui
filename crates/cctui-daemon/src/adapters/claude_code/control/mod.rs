@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 use cctui_proto::adapter::{
-    AdapterCommand, AdapterEvent, EndReason, JobShort, RemoveInitiator, SessionMeta,
+    AdapterCommand, AdapterEvent, EndReason, JobShort, PurgeKept, PurgeOutcome, RemoveInitiator,
+    SessionMeta,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -31,25 +32,33 @@ use super::launch::{self, JobIds, LaunchArgs};
 use super::spawn_watchdog::SpawnWatchdog;
 use super::state::{StateJson, default_jobs_root};
 use super::transcript::{self, OffsetStore, default_projects_root};
-use super::{SessionMap, socket};
-use crate::adapter_runtime::{CommandOutcome, Handled, Interrupter, SessionDriver};
+use super::{SessionMap, purge, socket};
+use crate::adapter_runtime::{CommandOutcome, Handled, Interrupter, PurgeOrder, SessionDriver};
 
 mod boot_grace;
+mod conversation;
 mod delivered;
 mod deny_memory;
 mod diagnose;
+mod file_watch;
 mod hookless_turn;
 #[cfg(test)]
 mod lane_tests;
 mod lanes;
 mod liveness;
+mod open_asks;
+mod open_calls;
 mod peer_queue;
 mod removal;
 mod reply;
 mod reseed;
+mod screen_ask;
+#[cfg(test)]
+mod screen_ask_tests;
 mod settings;
 mod snapshot;
 mod spawn;
+mod start_question;
 mod stuck_turn;
 mod subagents;
 mod tail;
@@ -61,17 +70,20 @@ mod tests;
 #[cfg(test)]
 mod trust_tests;
 mod voice;
+mod waiting_replies;
 
 use peer_queue::PeerTurn;
 use settings::{BG_ISOLATION_ENV, agent_relay_config, build_session_context, with_bg_isolation};
 #[cfg(test)]
 pub(super) use settings::{ConfigRootOverride, HookSettingsError};
-pub(super) use settings::{HookPosture, with_daemon_path};
+pub(super) use settings::{HookPosture, LaunchFlags, freedom, with_daemon_path};
 pub use settings::{forget_session_file, stage_mid_chat_files};
 
 /// How often a session with a text watcher has its transcript tailed
 /// between polls.
 const WATCHED_TAIL_INTERVAL: Duration = Duration::from_millis(200);
+/// How long after a message the answer is looked for that often.
+const ANSWER_AWAITED: Duration = Duration::from_mins(5);
 
 /// Config knobs read from `adapters_enabled.config`.
 #[derive(Debug, Clone)]
@@ -90,8 +102,8 @@ pub struct DriverConfig {
     /// Optional override for the backfill cursor path. `None` uses the
     /// default `$XDG_CONFIG_HOME/cctui/backfill.json`.
     pub backfill_cursor_path: Option<PathBuf>,
-    /// Where turns from other sessions wait for their target. `None` keeps
-    /// them in memory only.
+    /// Where turns from other sessions wait for their target, and beside it the
+    /// messages a stopping daemon leaves. `None` keeps them in memory only.
     pub peer_queue_path: Option<PathBuf>,
     /// Skip the startup backfill pass. Default: false (backfill runs).
     pub skip_backfill: bool,
@@ -108,6 +120,8 @@ pub struct DriverConfig {
     /// `claude daemon run` as a direct child. Tests set false so neither the
     /// real user service manager nor a real claude process is ever reached.
     pub supervise_daemon: bool,
+    /// What was deleted here for good, see [`super::purge`].
+    pub purge_ledger: PathBuf,
 }
 
 impl Default for DriverConfig {
@@ -124,6 +138,7 @@ impl Default for DriverConfig {
             claude_bin: "claude".to_string(),
             hook_socket_path: super::resolve_legacy_socket_path(&serde_json::Value::Null),
             supervise_daemon: true,
+            purge_ledger: super::purge::default_ledger(),
         }
     }
 }
@@ -176,6 +191,9 @@ impl DriverConfig {
         if let Some(p) = v.get("backfill_cursor_path").and_then(serde_json::Value::as_str) {
             cfg.backfill_cursor_path = Some(PathBuf::from(p));
         }
+        if let Some(p) = v.get("purge_ledger").and_then(serde_json::Value::as_str) {
+            cfg.purge_ledger = PathBuf::from(p);
+        }
         if let Some(b) = v.get("skip_backfill").and_then(serde_json::Value::as_bool) {
             cfg.skip_backfill = b;
         }
@@ -213,6 +231,8 @@ struct ListResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct LiveSnapshot {
     pub short: String,
+    #[serde(default)]
+    pub pid: Option<i32>,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default, alias = "sessionId")]
@@ -261,6 +281,9 @@ pub(super) struct LiveSnapshot {
     /// Epoch milliseconds at which the supervisor (re)started this worker.
     #[serde(default, alias = "startedAt")]
     pub started_at: Option<i64>,
+    /// Counts Claude Code's own restarts of the worker, which keep `started_at`.
+    #[serde(default)]
+    pub attempt: Option<i64>,
 }
 
 impl LiveSnapshot {
@@ -293,6 +316,7 @@ impl LiveSnapshot {
             exited: self.is_dead() || self.state.as_deref() == Some("failed"),
             detail: self.detail.clone().filter(|d| !d.trim().is_empty()),
             started_at_ms: self.started_at,
+            asks: false,
         }
     }
 
@@ -430,6 +454,9 @@ async fn drop_stale_ask(
 }
 
 pub struct Driver {
+    /// Every path of a test's driver lies in here.
+    #[cfg(test)]
+    test_dir: Option<tempfile::TempDir>,
     cfg: DriverConfig,
     events: mpsc::Sender<AdapterEvent>,
     /// Inbound: commands routed from server → daemon → adapter.
@@ -437,6 +464,8 @@ pub struct Driver {
     shutdown: CancellationToken,
     roster: HashSet<String>,
     last_status: HashMap<String, StatusSnapshot>,
+    /// Workers reported as blocked by the folder-trust dialog.
+    trust_told: std::collections::HashSet<String>,
     /// Shorts re-announced on a connect edge whose next Status goes out even
     /// if unchanged: the one `last_status` remembers may have died with the
     /// previous connection.
@@ -477,6 +506,14 @@ pub struct Driver {
     /// Cache: short → (cwd, `session_id`) so we can locate the transcript
     /// without re-reading `state.json` on every tick.
     transcript_locations: HashMap<String, TranscriptLocation>,
+    /// The conversation each running worker is in, by short, as the CLI registered it. Read
+    /// once per poll.
+    registered: HashMap<String, super::session_registry::Registered>,
+    /// The worker start whose restart mode [`Self::keep_restart_mode`] last looked at.
+    mode_seen_at: HashMap<String, (Option<i64>, Option<i64>)>,
+    files: file_watch::FileWatch,
+    /// When each session last got a message: its answer is waited for.
+    spoken_to: HashMap<String, Instant>,
     /// Task-tool subagents currently tracked, keyed by `agentId`.
     /// Observe-only nested sessions discovered by scanning each parent's
     /// `subagents/` transcript directory.
@@ -507,10 +544,14 @@ pub struct Driver {
     /// emits `PermissionResolved`. Dedups so a still-pending prompt isn't
     /// re-emitted on every poll.
     pending_perms: HashMap<String, PendingPerm>,
+    /// When to say which questions of a session are open, by short.
+    open_asks_due: HashMap<String, Instant>,
     /// Transcript size per worker when it was first seen while the
     /// folder-trust dialog could still appear. Growth past it means a prompt
     /// ran, so the session is past its startup.
     trust_baseline: HashMap<String, u64>,
+    start_questions: start_question::Watch,
+    screen_asks: screen_ask::Watch,
     /// Monotonic counter minting synthesized permission `request_id`s. Claude's
     /// control socket exposes no id for an interactive prompt (the `needs`
     /// string is all we get), so we mint our own purely as a correlation token
@@ -568,6 +609,7 @@ pub struct Driver {
     /// once the form is gone so they never decline it, and turns whose worker
     /// did not start.
     deferred_peer: peer_queue::PeerQueue,
+    waiting_replies: Arc<waiting_replies::WaitingReplies>,
     /// Fingerprints of text this daemon delivered per session, so a transcript
     /// user line it wrote is never mistaken for harness-injected text.
     delivered: Arc<delivered::Delivered>,
@@ -589,6 +631,8 @@ pub struct Driver {
     /// Until when no transcript is read, unless the server's resume marks come
     /// first (see [`MARKS_GRACE`]).
     marks_awaited: Option<Instant>,
+    /// Until when the messages of the daemon before wait for a poll that succeeds.
+    left_until: Instant,
     /// Connect edges from the supervisor (see [`Self::with_connected`]).
     connected: Option<tokio::sync::broadcast::Receiver<()>>,
     /// Authenticated server client + machine key for the launch-time gateway-env
@@ -646,6 +690,8 @@ struct PendingPerm {
     request_id: String,
     /// Stable session `local_id` the request was emitted under.
     local_id: String,
+    /// The request as it went up.
+    asked: AdapterEvent,
     /// The raw `needs` string this request was emitted for. A change means a
     /// new prompt (the previous one resolved), so we re-emit.
     needs: String,
@@ -745,6 +791,7 @@ struct StatusSnapshot {
     /// native daemon revived from one that is genuinely mid-turn.
     source: Option<String>,
     started_at: Option<i64>,
+    version: Option<String>,
     /// An `AskUserQuestion` form is open on screen, read from `needs`: a
     /// hookless worker never reports it any other way.
     asking: bool,
@@ -765,6 +812,8 @@ pub(super) struct LaunchEnv {
     /// Local mirrors of the owner's enabled plugin skills, passed as
     /// `--plugin-dir` so the worker loads them without touching the repo.
     pub plugin_dirs: Vec<String>,
+    /// The tools of apps the person can lend to the session.
+    pub lent: Vec<crate::lent_tool::LentTool>,
     /// Server-resolved memory notes, staged and announced through the preamble.
     pub context: Vec<cctui_proto::api::SessionContextItem>,
     /// Whether the server answered, which re-mints the session token.
@@ -774,6 +823,11 @@ pub(super) struct LaunchEnv {
     pub hook_policy: Option<cctui_proto::hook_policy::SessionHookPolicy>,
     /// The permission mode the server has stored, `None` likewise.
     pub permission_mode: Option<cctui_proto::adapter::PermissionMode>,
+    /// The mode chosen for the session in cctui as the server has it, `None` likewise.
+    pub chosen_mode: Option<cctui_proto::adapter::PermissionMode>,
+    /// The effort and the model the server has stored, `None` likewise.
+    pub effort: Option<String>,
+    pub model: Option<String>,
 }
 
 /// Resolve a launch env into a full [`LaunchEnv`] from the server pull, shared
@@ -830,10 +884,14 @@ pub(super) async fn resolve_launch_env_for(
                 whip_phrases: resp.whip_phrases,
                 spawn_capability: resp.spawn_capability,
                 plugin_dirs,
+                lent: crate::lent_tool::find(&resp.plugins),
                 context: resp.context,
                 pulled: true,
                 hook_policy: resp.hook_policy,
                 permission_mode: resp.permission_mode,
+                chosen_mode: resp.chosen_mode,
+                effort: resp.effort,
+                model: resp.model,
             })
         }
         Err(e) => {
@@ -955,6 +1013,9 @@ impl Driver {
             .clone()
             .map_or_else(|| OffsetStore::open(None), |p| OffsetStore::open(Some(p)));
         let deferred_peer = peer_queue::PeerQueue::open(cfg.peer_queue_path.clone());
+        let beside = |path: &PathBuf| path.with_file_name(crate::replyledger::WAITING_REPLIES);
+        let waiting_replies =
+            waiting_replies::WaitingReplies::open(cfg.peer_queue_path.as_ref().map(beside));
         let kickstarter = Kickstarter::new(cfg.claude_bin.clone(), cfg.supervise_daemon);
         let version_gate = super::version_gate::VersionGate::new(cfg.claude_bin.clone());
         let attach = super::attach::AttachManager::new(cfg.discovery.clone(), shutdown.clone());
@@ -964,12 +1025,15 @@ impl Driver {
             shutdown.clone(),
         );
         Self {
+            #[cfg(test)]
+            test_dir: None,
             cfg,
             events,
             commands,
             shutdown,
             roster: HashSet::new(),
             last_status: HashMap::new(),
+            trust_told: std::collections::HashSet::new(),
             status_resend: HashSet::new(),
             hookless_turn_ends: HashMap::new(),
             transcript_reads: HashMap::new(),
@@ -981,6 +1045,10 @@ impl Driver {
             session_to_local: Arc::new(Mutex::new(HashMap::new())),
             offsets,
             transcript_locations: HashMap::new(),
+            registered: HashMap::new(),
+            mode_seen_at: HashMap::new(),
+            files: file_watch::FileWatch::default(),
+            spoken_to: HashMap::new(),
             short_by_session: super::roster::SessionRoster::default(),
             subagents: HashMap::new(),
             ended_subagents: HashSet::new(),
@@ -989,7 +1057,10 @@ impl Driver {
             version_gate,
             attach,
             pending_perms: HashMap::new(),
+            open_asks_due: HashMap::new(),
             trust_baseline: HashMap::new(),
+            start_questions: start_question::Watch::default(),
+            screen_asks: screen_ask::Watch::default(),
             perm_seq: crate::adapters::now_ms(),
             pending_asks: super::PendingAsks::default(),
             pending_perm_hooks: super::PendingPermHooks::default(),
@@ -1000,11 +1071,13 @@ impl Driver {
             spawn_model_effort: std::sync::Mutex::new(HashMap::new()),
             pending_turns: std::sync::Mutex::new(HashMap::new()),
             deferred_peer,
+            waiting_replies: Arc::new(waiting_replies),
             delivered: Arc::default(),
             voice: Arc::default(),
             fork_parent_by_short: ForkParents::default(),
             announced_meta: std::sync::Mutex::new(HashMap::new()),
             marks_awaited: None,
+            left_until: Instant::now() + Self::LEFT_WAITS,
             connected: None,
             server: None,
             machine_key: None,
@@ -1111,6 +1184,7 @@ impl Driver {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut watched_tick = tokio::time::interval(WATCHED_TAIL_INTERVAL);
         watched_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.files = file_watch::FileWatch::open();
         let events = self.events.clone();
         let mut connected = self.connected.take();
         self.marks_awaited = connected.is_some().then(|| Instant::now() + MARKS_GRACE);
@@ -1127,7 +1201,7 @@ impl Driver {
                     self.run_backfill().await;
                 }
             }
-            let watched = self.has_text_watch();
+            let watched = self.has_tail_to_hurry();
             tokio::select! {
                 // Biased: the interval's first tick is ready immediately, so an
                 // unbiased select can poll before a queued `ResumeMarks` is
@@ -1135,11 +1209,16 @@ impl Driver {
                 // byte 0 and replays the whole transcript.
                 biased;
                 () = self.shutdown.cancelled() => {
+                    self.leave_waiting().await;
                     self.flush_before_teardown().await;
                     return Ok(());
                 }
                 Some(done) = self.lanes.done_rx.recv() => self.finish_lane(&events, done).await,
-                Some(cmd) = self.commands.recv() => self.route_command(&events, cmd).await,
+                Some(cmd) = self.commands.recv() => {
+                    if let Some(cmd) = self.waiting_replies.behind(cmd) {
+                        self.route_command(&events, cmd).await;
+                    }
+                }
                 edge = next_edge(connected.as_mut()), if connected.is_some() => {
                     // Lagged is an edge like any other; Closed only retires
                     // the arm (a closed receiver is ready forever).
@@ -1149,11 +1228,14 @@ impl Driver {
                     }
                     self.reannounce_live().await;
                 }
-                _ = watched_tick.tick(), if watched => self.tail_watched().await,
+                _ = watched_tick.tick(), if watched => self.tail_hurried().await,
                 _ = tick.tick() => {
-                    if let Err(err) = self.poll_once().await {
+                    let polled = self.poll_once().await;
+                    if let Err(err) = &polled {
                         tracing::debug!(%err, "claude daemon poll failed (will retry)");
                     }
+                    self.after_poll(&events, polled.is_ok()).await;
+                    self.follow_files();
                     // Periodic reconciliation re-tail: catch up any
                     // transcript gap the forward-only tail left behind. Driven
                     // off the poll tick (rather than a second timer) so it
@@ -1162,6 +1244,10 @@ impl Driver {
                         self.reconcile_tail(false).await;
                         self.maybe_cycle_stale_daemon().await;
                     }
+                }
+                // Last: files written without a pause must not keep the poll waiting.
+                grown = self.files.grown() => {
+                    self.tail_only(|short| grown.contains(short)).await;
                 }
             }
         }
@@ -1246,25 +1332,7 @@ impl Driver {
         request_id: &str,
         allow: bool,
     ) -> anyhow::Result<()> {
-        // Preferred path: a bidirectional `PreToolUse` hook is
-        // blocked in the listener long-polling for this decision. Hand
-        // it the human's allow/deny straight back — the hook returns the
-        // decision to Claude Code, so the tool runs/skips with no attach
-        // and no keystroke at all. `take`n so a duplicate response can't
-        // double-fire on an already-resolved (and dropped) channel.
-        let key = (local_id.to_owned(), request_id.to_owned());
-        let hook = self.pending_perm_hooks.lock().ok().and_then(|mut map| map.remove(&key));
-        if let Some(tx) = hook {
-            if tx.send(allow).is_ok() {
-                tracing::info!(%local_id, %request_id, allow, "answered permission prompt via PreToolUse hook");
-                return Ok(());
-            }
-            // The hook already gave up (its wait timed out and the
-            // receiver was dropped). Fall through to the keystroke path,
-            // which handles the now-rendered native prompt.
-            tracing::debug!(%local_id, %request_id, "perm hook receiver gone; falling back to keystroke");
-        }
-        // Fallback: no hook registered (timed out, or the
+        // No hook holds it ([`Self::answer_hook`]): it timed out, or the
         // prompt surfaced only via the legacy `tempo:"blocked"`/`needs`
         // signal). The control socket's `permission-response` op is a
         // no-op stub, so answer the way a human does — attach to the PTY
@@ -1276,6 +1344,11 @@ impl Driver {
         let asked = self.pending_perms.get(&short).filter(|p| p.request_id == request_id);
         if asked.is_some_and(|p| p.answered.is_some()) {
             anyhow::bail!("permission {request_id} is answered already; no key was sent");
+        }
+        if let Some(needs) =
+            asked.map(|p| p.needs.clone()).filter(|n| n.starts_with(screen_ask::NEEDS_PREFIX))
+        {
+            return self.answer_screen(sock, &short, (local_id, request_id), &needs, allow).await;
         }
         if asked.is_some_and(|p| p.repeated) && !socket::menu_is_open(sock, &short).await {
             self.note_answered(&short, false);
@@ -1298,6 +1371,32 @@ impl Driver {
         }
         self.note_answered(&short, true);
         tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
+        Ok(())
+    }
+
+    /// Answers a question that was read off the screen, with a key only into that very question.
+    async fn answer_screen(
+        &mut self,
+        sock: &Path,
+        short: &str,
+        (local_id, request_id): (&str, &str),
+        needs: &str,
+        allow: bool,
+    ) -> anyhow::Result<()> {
+        let pressed = match self.screen_asks.still_open(short, needs) {
+            Some(ask) => screen_ask::answer(sock, short, &ask, allow).await,
+            None => Ok(false),
+        };
+        self.screen_asks.answered(short);
+        if !matches!(pressed, Ok(true)) {
+            self.forget_permission(short, local_id, request_id).await;
+            pressed?;
+            anyhow::bail!(
+                "permission {request_id} is not the prompt {short} shows now; no key was sent"
+            );
+        }
+        self.note_answered(short, true);
+        tracing::info!(%short, %request_id, allow, "answered a permission dialog on the screen");
         Ok(())
     }
 
@@ -1339,6 +1438,12 @@ impl Driver {
             .map(|(short, _)| short.clone())
     }
 
+    /// What the open trust card of `short` asked for.
+    fn asked_trust_scope(&self, short: &str) -> Option<super::trust_prompt::Scope> {
+        let needs = &self.pending_perms.get(short)?.needs;
+        super::trust_prompt::parse_needs(needs).map(|(scope, _)| scope)
+    }
+
     /// Trust moves the dialog onto its accept option and confirms, so Claude
     /// Code records the trust itself. Cancel stops the worker and clears its
     /// job the way Remove does, so no later reply can revive it. Either acts
@@ -1361,7 +1466,8 @@ impl Driver {
                 at_startup,
                 "session {short} is past its startup; not answering a folder-trust dialog"
             );
-            let screen = socket::attach_trust_dialog(&sock, &short, true).await?;
+            let agreed = self.asked_trust_scope(&short).unwrap_or_default();
+            let screen = socket::attach_trust_dialog(&sock, &short, Some(agreed)).await?;
             if screen != socket::TrustScreen::Dialog {
                 self.attach.disarm_trust(&short);
                 anyhow::bail!(
@@ -1374,7 +1480,7 @@ impl Driver {
         let (remover, events, id) = (self.remover(), self.events.clone(), local_id.to_owned());
         self.run_in_lane(local_id, None, async move {
             let confirmed = at_startup
-                && socket::attach_trust_dialog(&sock, &short, false)
+                && socket::attach_trust_dialog(&sock, &short, None)
                     .await
                     .is_ok_and(|s| s == socket::TrustScreen::Dialog);
             if !confirmed {
@@ -1440,14 +1546,89 @@ impl Driver {
         Ok(Handled::Deferred)
     }
 
-    fn enqueue_reply(&mut self, mut job: reply::ReplyJob, command_id: Option<uuid::Uuid>) {
+    /// Nothing is stopped or deleted before every look at the files and the job
+    /// says that the session may go.
+    async fn enqueue_purge(&mut self, order: PurgeOrder) -> Result<(), PurgeKept> {
+        let roots = purge::Roots::of(&self.cfg);
+        if let purge::Look::Gone(outcome) = purge::look(&roots, &order, SystemTime::now())? {
+            let (id, command) = (order.local_id, order.command_id);
+            crate::adapter_runtime::report_purge(&self.events, id, command, outcome).await;
+            return Ok(());
+        }
+        let short =
+            self.resolve_short_for_removal(&order.local_id).map_err(|_| PurgeKept::BadId)?;
+        if self.foreign_shorts.contains(&short) {
+            return Err(PurgeKept::ForeignJob);
+        }
+        purge::own_job(&self.cfg.jobs_root, &short, &order.local_id)?;
+        let sock = self.ensure_socket().await.map_err(|err| {
+            tracing::warn!(%err, "purge: no claude daemon to end the worker");
+            PurgeKept::Failed
+        })?;
+        let (remover, removals, events) =
+            (self.remover(), Arc::clone(&self.removals), self.events.clone());
+        let local_id = order.local_id.clone();
+        self.run_in_lane(&local_id, None, async move {
+            let _turn = removals.acquire().await;
+            let (id, command) = (order.local_id.clone(), order.command_id);
+            // The wait had no limit, and the session may have gone on meanwhile.
+            let settled = match purge::look_again(&roots, &order, SystemTime::now()) {
+                Ok(purge::Look::There) => None,
+                Ok(purge::Look::Gone(outcome)) => Some(outcome),
+                Err(why) => Some(PurgeOutcome::Kept { why }),
+            };
+            if let Some(outcome) = settled {
+                crate::adapter_runtime::report_purge(&events, id, command, outcome).await;
+                return Ok(()).into();
+            }
+            let workers = removal::Remover::workers(&short);
+            let job = remover
+                .remove_job(&sock, &short, &order.local_id, RemoveInitiator::Automatic)
+                .await;
+            let job = match job {
+                Ok(()) => removal::Remover::ensure_ended(&short, &workers).await,
+                Err(err) => Err(err),
+            };
+            let outcome = match job {
+                Ok(()) => {
+                    let outcome = purge::delete(&roots, &order);
+                    if matches!(outcome, PurgeOutcome::Done { .. }) {
+                        crate::configsweep::remove_session_files(&short);
+                    }
+                    outcome
+                }
+                Err(err) => {
+                    tracing::warn!(%short, %err, "purge: the job could not be removed");
+                    PurgeOutcome::Kept { why: PurgeKept::Failed }
+                }
+            };
+            crate::adapter_runtime::report_purge(&events, id, command, outcome).await;
+            Ok(()).into()
+        });
+        Ok(())
+    }
+
+    /// `reply` is the command of `job`.
+    fn enqueue_reply(&mut self, mut job: reply::ReplyJob, reply: AdapterCommand) {
+        let command_id = reply.command_id();
         let local_id = job.local_id().to_owned();
+        self.spoken_to.insert(local_id.clone(), Instant::now());
         job.patience = Some(self.lanes.patience(&local_id, &self.shutdown, command_id));
         let (voice, hop_id) = (Arc::clone(&self.voice), local_id.clone());
+        let (shutdown, waiting) = (self.shutdown.clone(), Arc::clone(&self.waiting_replies));
+        let events = self.events.clone();
         self.run_in_lane(&local_id, command_id, async move {
             let delivered = Box::pin(job.deliver()).await;
-            if delivered.is_ok() {
-                voice.hop(&hop_id, "delivered");
+            let off = delivered.as_ref().err().and_then(|e| e.downcast_ref::<lanes::CalledOff>());
+            if off.is_some_and(|off| off.untyped)
+                && shutdown.is_cancelled()
+                && let Some(result) = waiting.keep(reply, true)
+            {
+                let _ = events.send(result).await;
+            }
+            match &delivered {
+                Ok(()) => voice.hop(&hop_id, "delivered"),
+                Err(err) => job.say_undelivered(err).await,
             }
             delivered.into()
         });
@@ -1613,8 +1794,11 @@ impl Driver {
             }
         };
         self.liveness.set_host(&sock);
-        let canary_roster: Vec<_> = resp.jobs.iter().map(LiveSnapshot::canary_view).collect();
+        let mut canary_roster: Vec<_> = resp.jobs.iter().map(LiveSnapshot::canary_view).collect();
         self.apply_snapshot(resp.jobs).await;
+        for worker in &mut canary_roster {
+            worker.asks = self.asks_for_trust(&worker.short);
+        }
         self.check_canaries(&canary_roster).await;
         self.probe_liveness(&sock).await;
         let reattached = self.churned;
@@ -1847,8 +2031,26 @@ impl SessionDriver for Driver {
         let sock = self.ensure_socket().await?;
         self.voice.hop(&local_id, "control socket located");
         self.recover_auth_for_reply(&sock, &local_id, &env, false).await?;
-        let job = self.reply_job(&sock, &local_id, &text, ask_picks, env, turn_id)?;
-        self.enqueue_reply(job, command_id);
+        let reply = AdapterCommand::Reply {
+            local_id: local_id.clone(),
+            recover_auth: false,
+            text: text.clone(),
+            ask_picks: ask_picks.clone(),
+            env: std::collections::BTreeMap::new(),
+            command_id,
+            turn_id,
+            prompt_id: None,
+        };
+        let job = match self.reply_job(&sock, &local_id, &text, ask_picks, env, turn_id) {
+            Ok(job) => job,
+            Err(err) => {
+                if err.is::<reply::NotHere>() {
+                    self.emit(reply::notice(&local_id, reply::NOT_HERE_TEXT)).await;
+                }
+                return Err(err);
+            }
+        };
+        self.enqueue_reply(job, reply);
         Ok(Handled::Deferred)
     }
 
@@ -1907,6 +2109,9 @@ impl SessionDriver for Driver {
         request_id: String,
         allow: bool,
     ) -> CommandOutcome {
+        if self.answer_hook(&local_id, &request_id, allow) {
+            return Ok(Handled::Done);
+        }
         let sock = self.ensure_socket().await?;
         if let Some(short) = self.pending_trust_short(&request_id) {
             return self.answer_trust(sock, &local_id, short, allow).await;
@@ -1925,6 +2130,13 @@ impl SessionDriver for Driver {
         self.enqueue_remove(sock, &local_id, command_id, initiator)
     }
 
+    async fn purge(&mut self, order: PurgeOrder) -> Option<PurgeOutcome> {
+        match self.enqueue_purge(order).await {
+            Ok(()) => None,
+            Err(why) => Some(PurgeOutcome::Kept { why }),
+        }
+    }
+
     /// The control-socket reply can take as long as a cold worker bring-up
     /// (or never come), so it is awaited off the poll path.
     async fn spawn(
@@ -1933,7 +2145,8 @@ impl SessionDriver for Driver {
         command_id: Option<uuid::Uuid>,
         session_id: Option<uuid::Uuid>,
     ) -> CommandOutcome {
-        if let Some(refusal) = crate::machine_health::spawn_refusal() {
+        let working_dir = spec.working_dir.as_deref().unwrap_or_default();
+        if let Some(refusal) = crate::machine_health::spawn_refusal(working_dir) {
             tracing::error!(%refusal, "claude spawn: refusing on a machine with denied grants");
             anyhow::bail!("{refusal}");
         }

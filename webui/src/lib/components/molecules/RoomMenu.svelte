@@ -148,11 +148,12 @@
 					disabled={working.on}
 					aria-label={m.rooms_name_label()}
 					maxlength={60}
+					onenter={() => {
+						if (!renameTo.trim()) return;
+						void house(() => renameRoom(room.id, renameTo.trim()));
+						renaming = null;
+					}}
 					onkeydown={(e: KeyboardEvent) => {
-						if (e.key === 'Enter' && renameTo.trim()) {
-							void house(() => renameRoom(room.id, renameTo.trim()));
-							renaming = null;
-						}
 						if (e.key === 'Escape') renaming = null;
 					}}
 				/>

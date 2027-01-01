@@ -355,7 +355,7 @@ pub fn filter_matches(m: &ContextMatch, owner: Uuid, scope: &SpawnScope) -> bool
 
 /// An item naming no machine and no group runs on every machine in its reach;
 /// otherwise on the machines it names and the members of its groups.
-fn on_machine(m: &ContextMatch, machine: Option<&str>) -> bool {
+pub(crate) fn on_machine(m: &ContextMatch, machine: Option<&str>) -> bool {
     (m.machines.is_empty() && m.groups.is_empty())
         || machine.is_some_and(|id| m.machines.iter().chain(&m.group_machines).any(|v| v == id))
 }
@@ -1263,6 +1263,7 @@ pub async fn attach_memories<S: SessionsContext>(
     let file = cctui_proto::adapter::BootstrapFile {
         name: format!("context-{}.md", Utc::now().format("%Y%m%d%H%M%S")),
         content_b64: base64::engine::general_purpose::STANDARD.encode(render_memories(&picked)),
+        blob: None,
     };
     let paths =
         crate::bus::stage_files(state, session_id, vec![file]).await.map_err(staging_error)?;
@@ -1679,6 +1680,7 @@ async fn announce_attached<S: SessionsContext>(
     );
     let env = state.resume_env_for_session(session_id).await;
     let command_id = Uuid::new_v4();
+    crate::lending::others_speak(state.bus(), session_id, Some(command_id));
     let sent = crate::ws::send_tracked(
         state,
         session_id,
@@ -1691,6 +1693,7 @@ async fn announce_attached<S: SessionsContext>(
             env,
             command_id: Some(command_id),
             turn_id: None,
+            prompt_id: None,
         },
     )
     .await;

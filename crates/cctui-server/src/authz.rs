@@ -126,7 +126,7 @@ mod tests {
             } else if d.path.starts_with("/sessions/{id}") {
                 assert!(
                     matches!(
-                        d.authz,
+                        d.authz.object_policy(),
                         Authz::Resource(ResourceKind::Session, _, IdFrom::Path("id"))
                     ),
                     "{} {} must declare a Session resource policy, found {:?}",
@@ -276,6 +276,9 @@ mod tests {
             "/webhooks/{id}",
             "/webhooks/{id}/deliveries",
             "/webhooks/{id}/secret",
+            "/uploads/{id}",
+            "/uploads/{id}/finish",
+            "/uploads/{id}/parts/{part}",
             "/prompts/{id}",
             "/rooms/{id}",
             "/settings/history/{id}/restore",
@@ -290,7 +293,8 @@ mod tests {
         let mut found: Vec<&str> = descriptors()
             .iter()
             .filter(|d| {
-                matches!(d.authz, Authz::Authenticated | Authz::Write) && d.path.contains('{')
+                matches!(d.authz.object_policy(), Authz::Authenticated | Authz::Write)
+                    && d.path.contains('{')
             })
             .map(|d| d.path)
             .collect();

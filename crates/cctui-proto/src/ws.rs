@@ -79,7 +79,7 @@ pub enum DaemonFrameUp {
         update_hook: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resources: Option<crate::resources::MachineResources>,
-        /// Job shorts on disk, answered by [`DaemonFrameDown::ArchivedJobs`].
+        /// Shorts of the claude jobs on disk or running, answered by [`DaemonFrameDown::ArchivedJobs`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claude_jobs: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,6 +93,15 @@ pub enum DaemonFrameUp {
         /// Answers [`DaemonFrameDown::TranscriptAudit`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transcript_audit: Option<bool>,
+        /// Answers [`AdapterCommand::Purge`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_purge: Option<bool>,
+        /// Fetches a [`crate::adapter::BootstrapFile`] that carries a `blob`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blob_fetch: Option<bool>,
+        /// Starts a session once, however often the same start arrives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_repeats: Option<bool>,
     },
     /// Reply to [`DaemonFrameDown::StageFiles`].
     StageFilesResult {
@@ -353,6 +362,26 @@ pub enum DaemonFrameDown {
         #[serde(default)]
         off: Vec<String>,
     },
+    /// The session that has an app of this machine from now on, or none.
+    Lent {
+        app: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loan: Option<LentTicket>,
+    },
+}
+
+/// What proves to a lent app that a call comes from the session it is lent to. The daemon hands it
+/// only to a program that this session started.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LentTicket {
+    pub session_id: String,
+    pub ticket: uuid::Uuid,
+}
+
+impl std::fmt::Debug for LentTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LentTicket").field("session_id", &self.session_id).finish_non_exhaustive()
+    }
 }
 
 impl DaemonFrameDown {
@@ -384,6 +413,7 @@ impl DaemonFrameDown {
             | Self::ArchivedJobs { .. }
             | Self::RefreshCodexModels {}
             | Self::TranscriptAudit { .. }
+            | Self::Lent { .. }
             | Self::Features { .. } => &[],
         }
     }
@@ -412,7 +442,8 @@ pub const fn command_features(command: &AdapterCommand) -> &'static [Feature] {
         | AdapterCommand::SetModel { .. }
         | AdapterCommand::Diagnose { .. }
         | AdapterCommand::WatchText { .. }
-        | AdapterCommand::GuardTransition { .. } => &[],
+        | AdapterCommand::GuardTransition { .. }
+        | AdapterCommand::Purge { .. } => &[],
     }
 }
 
@@ -543,12 +574,14 @@ pub enum DispatcherFrameUp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    /// `state` is `running` / `complete` / `failed` / `gone`.
+    /// `state` is `running` / `queued` / `complete` / `failed` / `gone`.
     StatusResult {
         request_id: uuid::Uuid,
         handle: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         state: Option<String>,
+        /// Why it `failed`, or what a `queued` worker waits for
+        /// ([`crate::api::worker_jobs::RoomWait`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
         /// How the worker container ended, alongside a `failed` state.
@@ -764,6 +797,10 @@ pub enum TuiCommand {
         session_id: String,
         watch: bool,
     },
+    /// Whether somebody is at this client. One that never says counts as attended.
+    Present {
+        present: bool,
+    },
     /// `client_msg_id` requests a [`ServerEvent::MessageAck`].
     Message {
         session_id: String,
@@ -773,12 +810,18 @@ pub enum TuiCommand {
         /// 0-based option picks per question; `content` stays the text fallback.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ask_picks: Option<Vec<Vec<usize>>>,
+        /// The prompt the picks are for, as it was sent with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
         /// Client-minted `UUIDv7`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<uuid::Uuid>,
         /// The words came, at least partly, from speech-to-text.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dictated: bool,
+        /// The person typed or dictated all of it: nothing was pasted or put in.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        typed: bool,
         #[serde(default, skip_serializing_if = "crate::api::auto_followup::SendFollowup::is_auto")]
         followup: crate::api::auto_followup::SendFollowup,
     },
@@ -856,6 +899,8 @@ pub enum ServerEvent {
         /// Assistant text preceding the question in the same turn.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preamble: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     AskResolved {
         session_id: String,
@@ -865,6 +910,8 @@ pub enum ServerEvent {
         plan: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preamble: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     PlanResolved {
         session_id: String,
@@ -1027,6 +1074,14 @@ pub enum ServerEvent {
     HiddenOwnersChanged {
         user_id: uuid::Uuid,
     },
+    /// An app that can be lent runs on this machine, and this session has it, or none.
+    LendingChanged {
+        user_id: uuid::Uuid,
+        /// The id of its plugin.
+        app: String,
+        machine_id: uuid::Uuid,
+        session_id: Option<String>,
+    },
     /// The session's "needs you" list changed. Carries the whole list: a tab
     /// that missed an earlier frame must not have to reconstruct it.
     UserActions {
@@ -1071,6 +1126,11 @@ pub enum ServerEvent {
         reason: crate::thread::FollowupReason,
         instruction: String,
         error: String,
+    },
+    /// A call with this session began, ended or changed its device. Who may know
+    /// what asks for it.
+    VoiceCallsChanged {
+        session_id: String,
     },
     /// Application-level liveness tick; browsers cannot observe WS pings.
     Heartbeat {},
@@ -1489,6 +1549,9 @@ mod tests {
             mark_acks: Some(true),
             auth_recovery: Some(true),
             transcript_audit: Some(true),
+            session_purge: Some(true),
+            blob_fetch: Some(true),
+            start_repeats: Some(true),
         };
         let json = serde_json::to_string(&hb).unwrap();
         assert!(json.contains(r#""forward":900"#), "{json}");
@@ -1513,9 +1576,15 @@ mod tests {
                 mark_acks,
                 auth_recovery,
                 transcript_audit,
+                session_purge,
+                blob_fetch,
+                start_repeats,
                 ..
             } => {
                 assert!(transcript_audit.is_none(), "a legacy daemon cannot audit transcripts");
+                assert!(session_purge.is_none(), "nor delete a session");
+                assert!(blob_fetch.is_none(), "nor fetch a file");
+                assert!(start_repeats.is_none(), "nor know a start it had");
                 assert!(harness.is_none());
                 assert!(mark_acks.is_none(), "silence is not support");
                 assert!(auth_recovery.is_none(), "legacy daemons cannot recover authentication");
@@ -1774,7 +1843,9 @@ mod tests {
             ask_picks: None,
             turn_id: None,
             dictated: false,
+            typed: false,
             followup: crate::api::auto_followup::SendFollowup::Auto,
+            prompt_id: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert!(json.contains(r#""type":"message""#));
@@ -1797,7 +1868,9 @@ mod tests {
             ask_picks: None,
             turn_id: None,
             dictated: false,
+            typed: false,
             followup: crate::api::auto_followup::SendFollowup::Auto,
+            prompt_id: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert!(!json.contains("client_msg_id"), "None must be skipped: {json}");
@@ -1823,7 +1896,9 @@ mod tests {
             ask_picks: None,
             turn_id: None,
             dictated: false,
+            typed: false,
             followup: crate::api::auto_followup::SendFollowup::Auto,
+            prompt_id: None,
         };
         let json = serde_json::to_string(&cmd).unwrap();
         assert!(json.contains(r#""client_msg_id":"abc-123""#));

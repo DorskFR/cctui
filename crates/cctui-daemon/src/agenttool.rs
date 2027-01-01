@@ -26,6 +26,7 @@ use cctui_proto::api::context::{
 use cctui_proto::api::outcome::{
     DeclareOutcomeRequest, DeclareOutcomeResult, OutcomeSource, OutcomeStatus,
 };
+use cctui_proto::api::presets::ScheduleToolRequest;
 use cctui_proto::api::{
     AnswerChildRequest, ArchiveChildRequest, ArchiveChildResponse, DetachChildRequest,
     MessageChildRequest, PeerMessageRequest, RoomToolRequest, SpawnChildRequest, UserActionResult,
@@ -54,7 +55,8 @@ const SILENT_CHILD_GRACE: Duration = Duration::from_secs(90);
 
 /// How long a follow waits on a child that gives no sign any more. A follow
 /// outlives the call that started it, so a child that finishes after its caller
-/// stopped waiting still reaches the parent, however long it works.
+/// stopped waiting still reaches the parent, however long it works or waits for
+/// an answer.
 const FOLLOW_CAP: Duration = Duration::from_hours(6);
 
 /// Retries for a completion the parent's machine could not take yet: a few
@@ -122,10 +124,15 @@ enum CallKind {
     Outcome(DeclareOutcomeRequest),
     /// `CctuiTimer`: `{delay_secs, prompt, tool_use_id}`, the id minted once per call.
     Timer(Value),
+    Schedule(Box<ScheduleToolRequest>),
     Context(ContextToolRequest),
     /// `CctuiSpeak`: synthesize `text` into a voice note posted in the caller's
     /// own conversation.
     Speak(SpeakCall),
+    /// The tool of a lent app asks for the id of its session, known only after it was started.
+    WhoAmI {
+        app: Option<String>,
+    },
     /// The relay announcing that it answered `initialize`.
     RelayReady,
     /// The session's `SessionStart` hook holding the first turn until the relay
@@ -167,12 +174,13 @@ const fn call_feature(kind: &CallKind) -> Option<Feature> {
         CallKind::Context(_) => Some(Feature::Context),
         CallKind::Speak(_) => Some(Feature::Voice),
         CallKind::PreviewOpen { .. } | CallKind::PreviewClose { .. } => Some(Feature::Previews),
-        CallKind::Timer(_) => Some(Feature::Automation),
+        CallKind::Timer(_) | CallKind::Schedule(_) => Some(Feature::Automation),
         CallKind::Usage { .. }
         | CallKind::UserActionAdd(_)
         | CallKind::UserActionTick(_)
         | CallKind::Outcome(_)
         | CallKind::RelayReady
+        | CallKind::WhoAmI { .. }
         | CallKind::RelayWait => None,
     }
 }
@@ -230,6 +238,7 @@ fn parse_call(line: &str) -> Result<Call, String> {
             None => return Err("session_id is required: the child to detach".to_owned()),
         },
         Some("answer_child") => parse_answer(&args)?,
+        Some("whoami") => CallKind::WhoAmI { app: string_arg(&args, "app") },
         Some("peers") => CallKind::Peers,
         Some("speak") => parse_speak(&args)?,
         Some("send_peer") => parse_send_peer(&args)?,
@@ -239,6 +248,7 @@ fn parse_call(line: &str) -> Result<Call, String> {
         Some("user_action_tick") => parse_user_action_tick(&args)?,
         Some("outcome") => parse_outcome(&args)?,
         Some("timer") => parse_timer(&args)?,
+        Some("schedule") => parse_schedule(&args)?,
         Some("context") => parse_context(&args)?,
         Some("relay_ready") => CallKind::RelayReady,
         Some("relay_wait") => CallKind::RelayWait,
@@ -323,6 +333,19 @@ fn parse_peer_history(args: &Value) -> Result<CallKind, String> {
     Ok(CallKind::PeerHistory { query })
 }
 
+/// The options in the shape the server takes; a bare string is a label. What it
+/// refuses comes back to the model with the reason.
+fn options_of(all: &[Value]) -> Vec<Value> {
+    let option = |o: &Value| {
+        json!({
+            "label": o.as_str().or_else(|| o.get("label")?.as_str()).unwrap_or_default(),
+            "description": string_arg(o, "description"),
+            "recommended": o.get("recommended").and_then(Value::as_bool).unwrap_or(false),
+        })
+    };
+    all.iter().map(option).collect()
+}
+
 fn parse_user_action_add(args: &Value) -> CallKind {
     CallKind::UserActionAdd(json!({
         "title": args.get("title").and_then(Value::as_str).unwrap_or("").trim(),
@@ -333,6 +356,8 @@ fn parse_user_action_add(args: &Value) -> CallKind {
             _ => "action",
         },
         "blocking": args.get("blocking").and_then(Value::as_bool).unwrap_or(false),
+        "options": args.get("options").and_then(Value::as_array).map(|all| options_of(all)).unwrap_or_default(),
+        "multi": args.get("multi").and_then(Value::as_bool).unwrap_or(false),
     }))
 }
 
@@ -395,6 +420,24 @@ fn parse_timer(args: &Value) -> Result<CallKind, String> {
         "prompt": prompt,
         "tool_use_id": uuid::Uuid::new_v4().to_string(),
     })))
+}
+
+/// Nothing is left out in silence: a schedule with a field missing would run for
+/// weeks in the wrong place.
+fn parse_schedule(args: &Value) -> Result<CallKind, String> {
+    let blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+    let given: serde_json::Map<String, Value> = args
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| !blank(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut req: ScheduleToolRequest = serde_json::from_value(Value::Object(given))
+        .map_err(|e| format!("CctuiSchedule was not called: {e}"))?;
+    req.action = req.action.trim().to_ascii_lowercase();
+    req.adapter = req.adapter.as_deref().map(normalize_adapter);
+    Ok(CallKind::Schedule(Box::new(req)))
 }
 
 fn parse_spawn_agent(args: &Value) -> Result<CallKind, String> {
@@ -631,7 +674,8 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         CallKind::Attach { session_id } => {
             format!("\n\n[reattached to child {session_id} · follow window {}s]", timeout.as_secs())
         }
-        CallKind::Usage { .. }
+        CallKind::WhoAmI { .. }
+        | CallKind::Usage { .. }
         | CallKind::ArchiveChild(_)
         | CallKind::DetachChild(_)
         | CallKind::AnswerChild(_)
@@ -643,6 +687,7 @@ fn dispatch_note(kind: &CallKind, timeout: Duration) -> String {
         | CallKind::UserActionTick(_)
         | CallKind::Outcome(_)
         | CallKind::Timer(_)
+        | CallKind::Schedule(_)
         | CallKind::Context(_)
         | CallKind::Speak(_)
         | CallKind::RelayReady
@@ -1007,6 +1052,7 @@ async fn follow_child_with(
                 }
                 if now.duration_since(started) >= timeout
                     && snap.quiet_for(now.into_std()) >= timeout
+                    && snap.pending_prompt().is_none()
                 {
                     return FollowResult::Error(gone_quiet_frame(
                         timeout,
@@ -1148,6 +1194,23 @@ fn ok_frame(result: impl Into<String>) -> Value {
     json!({ "ok": true, "result": result.into() })
 }
 
+/// With the ticket of `app` only where it is lent to `me`.
+fn whoami_frame(me: &str, app: Option<&str>) -> Value {
+    let mut frame = ok_frame(me);
+    if let Some(ticket) = app.and_then(|app| crate::lent_tool::ticket(app, me)) {
+        frame["ticket"] = json!(ticket);
+    }
+    frame
+}
+
+/// A ticket goes to nobody who is only not known to be someone else.
+fn without_ticket(mut call: Call) -> Call {
+    if let CallKind::WhoAmI { app } = &mut call.kind {
+        *app = None;
+    }
+    call
+}
+
 fn error_frame(error: impl std::fmt::Display) -> Value {
     json!({ "ok": false, "error": error.to_string() })
 }
@@ -1170,7 +1233,14 @@ fn render_user_action(item: &Value) -> String {
         } else {
             ""
         };
-        format!("[ ]{blocking} {title} ({kind}, id {id})")
+        let options: Vec<&str> = item
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|all| all.iter().filter_map(|o| o.get("label")?.as_str()).collect())
+            .unwrap_or_default();
+        let choices =
+            if options.is_empty() { String::new() } else { format!(" [{}]", options.join(" | ")) };
+        format!("[ ]{blocking} {title}{choices} ({kind}, id {id})")
     } else {
         let by = item
             .get("resolved_by")
@@ -1381,6 +1451,7 @@ async fn run_unfollowed_call(
                 req.session_id,
             ))
         }
+        CallKind::WhoAmI { app } => whoami_frame(me, app.as_deref()),
         CallKind::Peers => ok_frame(render_peers(&server.peers(machine_key, me).await?)),
         CallKind::SendPeer(req) => run_send_peer(server, machine_key, me, req).await?,
         CallKind::Room(req) => {
@@ -1402,6 +1473,7 @@ async fn run_unfollowed_call(
         CallKind::Timer(body) => {
             render_timer_result(&server.timer_call(machine_key, me, body).await?)
         }
+        CallKind::Schedule(req) => ok_frame(server.schedule_call(machine_key, me, req).await?.text),
         CallKind::Context(req) => {
             let reply = server.context_call(machine_key, me, req).await?;
             ok_frame(render_context_result(&req.action, &reply))
@@ -1815,7 +1887,8 @@ async fn start_or_join(
             joined
         }
         CallKind::Attach { session_id } => attach(&ctx.parent, session_id),
-        CallKind::Usage { .. }
+        CallKind::WhoAmI { .. }
+        | CallKind::Usage { .. }
         | CallKind::ArchiveChild(_)
         | CallKind::DetachChild(_)
         | CallKind::AnswerChild(_)
@@ -1827,6 +1900,7 @@ async fn start_or_join(
         | CallKind::UserActionTick(_)
         | CallKind::Outcome(_)
         | CallKind::Timer(_)
+        | CallKind::Schedule(_)
         | CallKind::Context(_)
         | CallKind::Speak(_)
         | CallKind::RelayReady
@@ -2029,7 +2103,10 @@ async fn handle_connection(stream: UnixStream, server: ServerClient, machine_key
     let mut lines = BufReader::new(read_half).lines();
     let Ok(Some(line)) = lines.next_line().await else { return };
     let call = match parse_call(&line)
-        .and_then(|call| verify_caller(&call.session_id, peer_pid).map(|()| call))
+        .and_then(|call| {
+            let known = verify_caller(&call.session_id, peer_pid)?;
+            Ok(if known { call } else { without_ticket(call) })
+        })
         .and_then(|call| admit_call(&call.kind, crate::serverfeatures::current()).map(|()| call))
     {
         Ok(call) => call,
@@ -2110,30 +2187,30 @@ pub fn resolve_session_alias(id: &str) -> String {
         .unwrap_or_else(|| id.to_owned())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ProcStamp {
     pid: u32,
     start: u64,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const MAX_ANCESTRY: usize = 64;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static SESSION_ROOTS: LazyLock<Mutex<HashMap<String, ProcStamp>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Only callers inside `pid`'s process tree may act as `session_key`.
 pub fn bind_session_root(session_key: &str, pid: u32) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !session_key.trim().is_empty()
         && let Some((_, start)) = proc_stat(pid)
         && let Ok(mut map) = SESSION_ROOTS.lock()
     {
         map.insert(session_key.to_owned(), ProcStamp { pid, start });
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = (session_key, pid);
 }
 
@@ -2146,7 +2223,25 @@ fn proc_stat(pid: u32) -> Option<(u32, u64)> {
     Some((fields.get(1)?.parse().ok()?, fields.get(19)?.parse().ok()?))
 }
 
-#[cfg(any(target_os = "linux", test))]
+/// `(ppid, start in microseconds since 1970)`. Of another user's process macOS tells nothing.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn proc_stat(pid: u32) -> Option<(u32, u64)> {
+    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
+    let pid = i32::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    // SAFETY: the kernel writes at most `size` bytes, the size of `info`, whose fields are all
+    // integers, for which zero is a value.
+    let info = unsafe {
+        let got =
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size);
+        (got == size).then(|| info.assume_init())
+    }?;
+    let start = info.pbi_start_tvsec.checked_mul(1_000_000)?.checked_add(info.pbi_start_tvusec)?;
+    Some((info.pbi_ppid, start))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn ancestry(pid: u32, read_proc: impl Fn(u32) -> Option<(u32, u64)>) -> Vec<ProcStamp> {
     let mut chain = Vec::new();
     let mut current = pid;
@@ -2158,38 +2253,39 @@ fn ancestry(pid: u32, read_proc: impl Fn(u32) -> Option<(u32, u64)>) -> Vec<Proc
     chain
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const NOT_THIS_SESSION: &str = "refused: this call does not come from the session it names";
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 /// Whether a caller whose process ancestry is `chain` may act as `claimed`.
 /// The nearest ancestor that is a session root decides; a caller under no root
-/// may only name a session that has none.
+/// may only name a session that has none. `true`: it was started by `claimed`.
 fn caller_may_act_as(
     claimed: &str,
     chain: &[ProcStamp],
     roots: &[(String, ProcStamp)],
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let nearest = chain.iter().find_map(|node| {
         let owners: Vec<&str> =
             roots.iter().filter(|(_, root)| root == node).map(|(s, _)| s.as_str()).collect();
         (!owners.is_empty()).then_some(owners)
     });
+    let started_by_it = nearest.is_some();
     let allowed = nearest.map_or_else(
         || !roots.iter().any(|(owner, _)| owner == claimed),
         |owners| owners.contains(&claimed),
     );
-    if allowed { Ok(()) } else { Err(NOT_THIS_SESSION.to_owned()) }
+    if allowed { Ok(started_by_it) } else { Err(NOT_THIS_SESSION.to_owned()) }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn live_roots() -> Vec<(String, ProcStamp)> {
     let Ok(mut map) = SESSION_ROOTS.lock() else { return Vec::new() };
     map.retain(|_, root| proc_stat(root.pid).is_some_and(|(_, start)| start == root.start));
     map.iter().map(|(key, root)| (resolve_session_alias(key), *root)).collect()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn claude_sessions_dir() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
         return Some(PathBuf::from(dir).join("sessions"));
@@ -2197,7 +2293,7 @@ fn claude_sessions_dir() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".claude").join("sessions"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn claude_job_entry(path: &Path) -> Option<(String, ProcStamp)> {
     if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
         return None;
@@ -2210,17 +2306,36 @@ fn claude_job_entry(path: &Path) -> Option<(String, ProcStamp)> {
         .and_then(|p| u32::try_from(p).ok())
         .or_else(|| path.file_stem()?.to_str()?.parse().ok())?;
     let (_, start) = proc_stat(pid)?;
-    let recorded = v.get("procStart")?;
-    let matches = recorded
-        .as_str()
-        .map_or_else(|| recorded.as_u64() == Some(start), |s| s.parse::<u64>().ok() == Some(start));
-    matches.then_some((job, ProcStamp { pid, start }))
+    is_the_noted_process(&v, start).then_some((job, ProcStamp { pid, start }))
+}
+
+/// Whether the process that began at `start` is the one that claude's note is about, and not a
+/// later one with its number.
+#[cfg(target_os = "linux")]
+fn is_the_noted_process(note: &Value, start: u64) -> bool {
+    note.get("procStart").is_some_and(|at| {
+        at.as_str().map_or_else(|| at.as_u64(), |s| s.parse().ok()) == Some(start)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn is_the_noted_process(note: &Value, start: u64) -> bool {
+    began_before_the_note(note, start)
+}
+
+/// `procStart` has another form on macOS. `startedAt`, in milliseconds, is written by the process
+/// itself, so a process that began after it only has the number of the one before.
+#[cfg(any(target_os = "macos", test))]
+fn began_before_the_note(note: &Value, start: u64) -> bool {
+    note.get("startedAt")
+        .and_then(Value::as_u64)
+        .is_some_and(|ms| start <= ms.saturating_add(1).saturating_mul(1000))
 }
 
 /// Live claude jobs as roots. The job of `claimed` (its id's first 8 chars)
 /// is owned by `claimed`; every other job by a name no session carries. More
 /// than one live process for the claimed job is refused outright.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn claude_job_roots_in(dir: &Path, claimed: &str) -> Result<Vec<(String, ProcStamp)>, String> {
     let short = claimed.get(..8);
     let Ok(entries) = std::fs::read_dir(dir) else { return Ok(Vec::new()) };
@@ -2243,8 +2358,8 @@ fn claude_job_roots_in(dir: &Path, claimed: &str) -> Result<Vec<(String, ProcSta
     Ok(roots)
 }
 
-#[cfg(target_os = "linux")]
-fn verify_caller(claimed: &str, peer_pid: Option<i32>) -> Result<(), String> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_caller(claimed: &str, peer_pid: Option<i32>) -> Result<bool, String> {
     let chain = peer_pid
         .and_then(|pid| u32::try_from(pid).ok())
         .map_or_else(Vec::new, |pid| ancestry(pid, proc_stat));
@@ -2255,9 +2370,9 @@ fn verify_caller(claimed: &str, peer_pid: Option<i32>) -> Result<(), String> {
     caller_may_act_as(claimed, &chain, &roots)
 }
 
-#[cfg(not(target_os = "linux"))]
-const fn verify_caller(_claimed: &str, _peer_pid: Option<i32>) -> Result<(), String> {
-    Ok(())
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const fn verify_caller(_claimed: &str, _peer_pid: Option<i32>) -> Result<bool, String> {
+    Ok(false)
 }
 
 /// Path used when writing a session's MCP config, exposed for the launch path.
@@ -2400,6 +2515,36 @@ mod tests {
     }
 
     #[test]
+    fn a_schedule_call_leaves_nothing_out_in_silence() {
+        let call = |args: Value| {
+            parse_call(&json!({ "kind": "schedule", "session_id": "s1", "args": args }).to_string())
+                .map(|call| call.kind)
+        };
+        let args = json!({ "action": " Create ", "name": "n", "times": "every day at 07:17",
+                           "adapter": "Claude", "permission_mode": "auto", "machine": " " });
+        let kind = call(args).unwrap();
+        assert_eq!(call_feature(&kind), Some(Feature::Automation));
+        let CallKind::Schedule(req) = kind else { panic!("expected a schedule call") };
+        let want = ScheduleToolRequest {
+            action: "create".into(),
+            name: Some("n".into()),
+            times: Some("every day at 07:17".into()),
+            adapter: Some("claude-code".into()),
+            permission_mode: Some(cctui_proto::adapter::PermissionMode::Auto),
+            ..ScheduleToolRequest::default()
+        };
+        assert_eq!(*req, want);
+        for (args, field) in [
+            (json!({ "action": "create", "cwd": "/w" }), "cwd"),
+            (json!({ "action": "create", "permission_mode": "root" }), "root"),
+            (json!({ "name": "n" }), "action"),
+        ] {
+            let why = call(args).unwrap_err();
+            assert!(why.contains(field), "{why}");
+        }
+    }
+
+    #[test]
     fn a_timer_result_says_whether_the_session_stays_or_is_archived() {
         let refused = render_timer_result(&json!({ "error": "timer budget spent", "timer": null }));
         assert_eq!(refused["error"], "rejected: timer budget spent");
@@ -2488,6 +2633,34 @@ mod tests {
         assert_eq!(body["kind"], json!("decision"));
         assert_eq!(body["blocking"], json!(true));
         assert_eq!(body["detail"], json!("two options"));
+    }
+
+    #[test]
+    fn a_user_action_add_passes_its_options_on_and_the_list_shows_them() {
+        let line = json!({
+            "kind": "user_action_add",
+            "session_id": "s1",
+            "args": {
+                "title": "Ship it?",
+                "options": [{ "label": "Yes", "description": " today ", "recommended": true }, "No"],
+                "multi": true,
+            },
+        })
+        .to_string();
+        let CallKind::UserActionAdd(body) = parse_call(&line).unwrap().kind else {
+            panic!("expected an add")
+        };
+        assert_eq!(
+            body["options"],
+            json!([
+                { "label": "Yes", "description": "today", "recommended": true },
+                { "label": "No", "description": null, "recommended": false },
+            ])
+        );
+        assert_eq!(body["multi"], json!(true));
+        let mut item = body;
+        item["id"] = json!("a1");
+        assert_eq!(render_user_action(&item), "[ ] Ship it? [Yes | No] (action, id a1)");
     }
 
     #[test]
@@ -3320,6 +3493,7 @@ mod tests {
                 model: None,
                 effort: None,
                 permission_mode: None,
+                chosen_mode: None,
                 children: Vec::new(),
             });
         });
@@ -3388,6 +3562,37 @@ mod tests {
         assert!(early.is_err(), "given up on 5 hours after its last sign");
         let frame = follow_result_to_frame(
             tokio::time::timeout(hours(2), follow).await.expect("a silent child is given up on"),
+        );
+        assert!(frame["error"].as_str().unwrap().contains("will not be delivered"), "{frame}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_child_is_followed_for_as_long_as_it_waits_for_an_answer() {
+        use cctui_proto::adapter::AdapterEvent;
+        let watch = std::sync::Arc::new(crate::childwatch::ChildWatch::default());
+        let handle = watch.register_bound("child-1");
+        let request_id = "r1".to_owned();
+        watch.observe(&AdapterEvent::PermissionRequest {
+            local_id: "child-1".into(),
+            request_id: request_id.clone(),
+            tool: "Bash".into(),
+            input: json!({}),
+            options: Vec::new(),
+        });
+        let mut out: Vec<u8> = Vec::new();
+        let mut follow = Box::pin(follow_child_with(
+            &handle,
+            "child-1",
+            FOLLOW_CAP,
+            SILENT_CHILD_GRACE,
+            1,
+            &mut out,
+        ));
+        let given_up = tokio::time::timeout(FOLLOW_CAP * 3, &mut follow).await;
+        assert!(given_up.is_err(), "given up on while its prompt is open");
+        watch.observe(&AdapterEvent::PermissionResolved { local_id: "child-1".into(), request_id });
+        let frame = follow_result_to_frame(
+            tokio::time::timeout(Duration::from_mins(1), follow).await.expect("nothing holds it"),
         );
         assert!(frame["error"].as_str().unwrap().contains("will not be delivered"), "{frame}");
     }
@@ -3878,6 +4083,56 @@ mod tests {
         assert_eq!(human_duration(30), "30s");
         assert_eq!(human_duration(0), "now");
         assert_eq!(human_duration(-5), "now");
+    }
+
+    #[test]
+    fn whoami_names_the_real_session_of_a_launch_key() {
+        bind_session_alias("whoami-launch-key", "thread_real");
+        let line = json!({ "kind": "whoami", "session_id": "whoami-launch-key" }).to_string();
+        let call = parse_call(&line).unwrap();
+        assert_eq!(call.session_id, "thread_real");
+        assert!(matches!(call.kind, CallKind::WhoAmI { app: None }));
+        assert!(call_feature(&call.kind).is_none());
+    }
+
+    #[test]
+    fn a_caller_nobody_knows_gets_no_ticket() {
+        let line = json!({ "kind": "whoami", "session_id": "s", "args": { "app": "k" } });
+        let call = || parse_call(&line.to_string()).unwrap();
+        assert!(matches!(call().kind, CallKind::WhoAmI { app: Some(_) }));
+        assert!(matches!(without_ticket(call()).kind, CallKind::WhoAmI { app: None }));
+    }
+
+    #[test]
+    fn whoami_hands_the_ticket_only_to_the_session_that_has_the_app() {
+        let app = "whoami-app";
+        assert_eq!(whoami_frame("s-1", Some(app)), json!({ "ok": true, "result": "s-1" }));
+        let lent = |session: &str| {
+            let ticket = uuid::Uuid::new_v4();
+            let session_id = session.to_owned();
+            let loan = cctui_proto::ws::LentTicket { session_id, ticket };
+            crate::lent_tool::announce(app, Some(loan));
+            ticket
+        };
+        let first = lent("s-1");
+        assert_eq!(whoami_frame("s-1", Some(app))["ticket"], json!(first));
+        assert!(whoami_frame("s-2", Some(app)).get("ticket").is_none(), "another session");
+        assert!(whoami_frame("s-1", None).get("ticket").is_none(), "nothing asked for");
+        assert!(whoami_frame("s-1", Some("other-app")).get("ticket").is_none());
+        let second = lent("s-2");
+        assert!(whoami_frame("s-1", Some(app)).get("ticket").is_none(), "it went on");
+        assert_eq!(whoami_frame("s-2", Some(app))["ticket"], json!(second));
+        crate::lent_tool::announce(app, None);
+        assert!(whoami_frame("s-2", Some(app)).get("ticket").is_none(), "taken back");
+    }
+
+    #[test]
+    fn a_note_older_than_the_process_is_of_another_one() {
+        let note = json!({ "pid": 7, "startedAt": 1_000 });
+        assert!(began_before_the_note(&note, 999_000));
+        assert!(began_before_the_note(&note, 1_000_900), "the note has only milliseconds");
+        assert!(!began_before_the_note(&note, 1_100_000));
+        assert!(!began_before_the_note(&json!({ "pid": 7 }), 1));
     }
 
     #[test]
@@ -4771,7 +5026,7 @@ mod tests {
         let roots = [root("sess-a", 100, 10), root("sess-b", 200, 20)];
         let chain = ancestry(220, procs);
         assert_eq!(caller_may_act_as("sess-a", &chain, &roots), Err(NOT_THIS_SESSION.to_owned()));
-        assert_eq!(caller_may_act_as("sess-b", &chain, &roots), Ok(()));
+        assert_eq!(caller_may_act_as("sess-b", &chain, &roots), Ok(true));
     }
 
     #[test]
@@ -4779,7 +5034,7 @@ mod tests {
         let procs = table(&[(100, 1, 10), (150, 100, 15), (300, 150, 30), (310, 300, 31)]);
         let roots = [root("parent", 100, 10), root("child", 300, 30)];
         let chain = ancestry(310, procs);
-        assert_eq!(caller_may_act_as("child", &chain, &roots), Ok(()));
+        assert_eq!(caller_may_act_as("child", &chain, &roots), Ok(true));
         assert!(caller_may_act_as("parent", &chain, &roots).is_err());
     }
 
@@ -4796,8 +5051,8 @@ mod tests {
         let chain = ancestry(500, table(&[(500, 400, 50), (400, 1, 40)]));
         let roots = [root("sess-a", 100, 10)];
         assert!(caller_may_act_as("sess-a", &chain, &roots).is_err());
-        assert_eq!(caller_may_act_as("legacy", &chain, &roots), Ok(()));
-        assert_eq!(caller_may_act_as("legacy", &chain, &[]), Ok(()));
+        assert_eq!(caller_may_act_as("legacy", &chain, &roots), Ok(false));
+        assert_eq!(caller_may_act_as("legacy", &chain, &[]), Ok(false));
     }
 
     #[test]
@@ -4806,7 +5061,7 @@ mod tests {
         let owner = resolve_session_alias("launch-key-root-test");
         let chain = ancestry(20, table(&[(20, 10, 2), (10, 1, 1)]));
         let roots = [root(&owner, 10, 1)];
-        assert_eq!(caller_may_act_as("thread_root_test", &chain, &roots), Ok(()));
+        assert_eq!(caller_may_act_as("thread_root_test", &chain, &roots), Ok(true));
     }
 
     #[test]
@@ -4817,7 +5072,7 @@ mod tests {
         assert_eq!(ancestry(7, table(&[(7, 8, 1), (8, 7, 1)])).len(), MAX_ANCESTRY);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_bound_root_resolves_from_this_process_and_a_dead_one_is_dropped() {
         let me = std::process::id();
@@ -4825,7 +5080,7 @@ mod tests {
         let roots = live_roots();
         assert!(roots.iter().any(|(owner, r)| owner == "root-bind-test" && r.pid == me));
         let chain = ancestry(me, proc_stat);
-        assert_eq!(caller_may_act_as("root-bind-test", &chain, &roots), Ok(()));
+        assert_eq!(caller_may_act_as("root-bind-test", &chain, &roots), Ok(true));
         SESSION_ROOTS
             .lock()
             .unwrap()
@@ -4851,7 +5106,7 @@ mod tests {
         let roots = claude_job_roots_in(tmp.path(), claimed).unwrap();
         assert_eq!(roots, [root(claimed, me, my_start)]);
         let chain = ancestry(me, proc_stat);
-        assert_eq!(caller_may_act_as(claimed, &chain, &roots), Ok(()));
+        assert_eq!(caller_may_act_as(claimed, &chain, &roots), Ok(true));
         let other = "ffff0000-0000-4000-8000-000000000000";
         let as_other = claude_job_roots_in(tmp.path(), other).unwrap();
         assert!(caller_may_act_as(other, &chain, &as_other).is_err());

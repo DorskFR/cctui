@@ -1,3 +1,4 @@
+import type { VoiceOverride } from "@bindings/VoiceOverride";
 import { browser } from "$app/env";
 import { api, ApiError } from "./api";
 import { auth } from "./auth.svelte";
@@ -23,6 +24,7 @@ import {
 import { clampDockWidth } from "./dock";
 import { saveErrorMessage } from "./saveError";
 import { mergeEdits } from "./settingsMerge";
+import { DEFAULT_STOP_WORDS, stopWords } from "./voice/stopWords";
 import {
   clampFollowupWhenCold,
   resolveFollowupWhenCold,
@@ -523,6 +525,13 @@ export type VoiceMode = "mic" | "voice" | "whisper";
 export const VOICE_MODES: readonly VoiceMode[] = ["mic", "voice", "whisper"];
 export type VoiceSpokenStyle = "brief" | "normal" | "verbose";
 export type VoiceLanguage = "auto" | "en" | "fr";
+/** How loud the user must be to interrupt a reply: any voice counts, or it must
+ *  not be the reply's echo, or be clearly louder than that. */
+export type BargeInLevel = "any" | "normal" | "louder";
+export const BARGE_IN_LEVELS: readonly BargeInLevel[] = ["any", "normal", "louder"];
+
+export type MuteCue = "say" | "sound" | "none";
+export const MUTE_CUES: readonly MuteCue[] = ["say", "sound", "none"];
 
 /** A session the user talks with, under the name they call it. */
 export interface VoiceCall {
@@ -569,15 +578,24 @@ export interface VoiceSettings {
   /** A headset, media or pen button starts dictation and sends it. */
   mediaButton: boolean;
   bargeIn: boolean;
+  /** How long the user talks before that interrupts; within `BARGE_IN_RANGE`. */
+  bargeInMs: number;
+  bargeInLevel: BargeInLevel;
+  /** Said alone over a reply, one of these stops it, whatever `bargeIn` says. */
+  stopWords: string[];
   /** Live voice plays a soft sound once a message is sent, another when not. */
   sentSound: boolean;
   /** Saying "mute" in a call mutes it, "unmute" ends that. */
   voiceMute: boolean;
+  /** What the page does when the microphone goes off or on in a call. */
+  muteCue: MuteCue;
   /** The sessions the user talks with, each a bubble on every page. */
   sessions: VoiceCall[];
+  /** What was last picked in a folder, by machine and folder, newest last. */
+  folders: Record<string, VoiceOverride>;
   /** How long after the user stops talking a held live reply starts. */
   replyDelayMs: number;
-  /** Silence that ends a live voice utterance; one of `END_OF_TURN_MS`. */
+  /** Silence that ends a live voice utterance; within `END_OF_TURN_RANGE`. */
   endOfTurnMs: number;
   spokenStyle: VoiceSpokenStyle;
   /** The first tap on a line's play control reads a summary instead of the full text. */
@@ -593,17 +611,32 @@ export const DEFAULT_VOICE: VoiceSettings = {
   autoSend: false,
   mediaButton: false,
   bargeIn: false,
+  bargeInMs: 400,
+  bargeInLevel: "normal",
+  stopWords: [...DEFAULT_STOP_WORDS],
   sentSound: true,
   voiceMute: true,
+  muteCue: "say",
   sessions: [],
+  folders: {},
   replyDelayMs: 1000,
   endOfTurnMs: 2000,
   spokenStyle: "brief",
   summarizeLong: true,
 };
 
-export const MAX_REPLY_DELAY_MS = 5000;
-export const END_OF_TURN_MS: readonly number[] = [1500, 2000, 3000, 4000];
+/** What a slider offers, in ms. */
+export interface MsRange {
+  min: number;
+  max: number;
+  step: number;
+}
+export const REPLY_DELAY_RANGE: MsRange = { min: 0, max: 5000, step: 250 };
+export const END_OF_TURN_RANGE: MsRange = { min: 500, max: 6000, step: 250 };
+export const BARGE_IN_RANGE: MsRange = { min: 100, max: 2000, step: 100 };
+
+const within = (ms: number, { min, max }: MsRange) => Number.isInteger(ms) && ms >= min && ms <= max;
+const onStep = (ms: number, range: MsRange) => within(ms, range) && (ms - range.min) % range.step === 0;
 
 const playable = (speed: unknown): speed is number =>
   typeof speed === "number" && speed >= 0.25 && speed <= 4;
@@ -615,6 +648,21 @@ function mergeSpeeds(raw: unknown): Record<string, number> {
   );
 }
 
+const MAX_VOICE_FOLDERS = 50;
+
+function mergeFolders(raw: unknown): Record<string, VoiceOverride> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  return Object.fromEntries(
+    Object.entries(raw as Record<string, Partial<VoiceOverride> | null>)
+      .map(([folder, o]) => [folder, {
+        voice: typeof o?.voice === "string" && o.voice.trim() ? o.voice.trim() : null,
+        speed: playable(o?.speed) ? Number(o?.speed) : null,
+      }] as const)
+      .filter(([, o]) => o.voice || o.speed)
+      .slice(-MAX_VOICE_FOLDERS),
+  );
+}
+
 /** `whisper` is how 0.36.0 betas stored whisper mode. */
 export function mergeVoice(
   v: (Partial<VoiceSettings> & { whisper?: boolean }) | undefined,
@@ -623,6 +671,7 @@ export function mergeVoice(
   const speed = Number(raw.speed);
   const replyDelayMs = Number(raw.replyDelayMs);
   const endOfTurnMs = Number(raw.endOfTurnMs);
+  const bargeInMs = Number(raw.bargeInMs);
   const id = (v: unknown) => typeof v === "string" ? v.trim() : "";
   const voice = id(raw.voice);
   const micId = id(raw.micId);
@@ -643,14 +692,18 @@ export function mergeVoice(
     autoSend: raw.autoSend === true,
     mediaButton: raw.mediaButton === true,
     bargeIn: raw.bargeIn === true,
+    bargeInMs: onStep(bargeInMs, BARGE_IN_RANGE) ? bargeInMs : DEFAULT_VOICE.bargeInMs,
+    bargeInLevel: BARGE_IN_LEVELS.includes(raw.bargeInLevel as BargeInLevel)
+      ? (raw.bargeInLevel as BargeInLevel)
+      : DEFAULT_VOICE.bargeInLevel,
+    stopWords: raw.stopWords === undefined ? [...DEFAULT_VOICE.stopWords] : stopWords(raw.stopWords),
     sentSound: raw.sentSound !== false,
     voiceMute: raw.voiceMute !== false,
+    muteCue: MUTE_CUES.includes(raw.muteCue as MuteCue) ? (raw.muteCue as MuteCue) : DEFAULT_VOICE.muteCue,
     sessions: mergeVoiceCalls(raw.sessions),
-    replyDelayMs:
-      Number.isInteger(replyDelayMs) && replyDelayMs >= 0 && replyDelayMs <= MAX_REPLY_DELAY_MS
-        ? replyDelayMs
-        : DEFAULT_VOICE.replyDelayMs,
-    endOfTurnMs: END_OF_TURN_MS.includes(endOfTurnMs) ? endOfTurnMs : DEFAULT_VOICE.endOfTurnMs,
+    folders: mergeFolders(raw.folders),
+    replyDelayMs: within(replyDelayMs, REPLY_DELAY_RANGE) ? replyDelayMs : DEFAULT_VOICE.replyDelayMs,
+    endOfTurnMs: onStep(endOfTurnMs, END_OF_TURN_RANGE) ? endOfTurnMs : DEFAULT_VOICE.endOfTurnMs,
     spokenStyle:
       raw.spokenStyle === "normal" || raw.spokenStyle === "verbose"
         ? raw.spokenStyle
@@ -702,6 +755,8 @@ export interface SettingsState {
   coldHoldMinTokens: number;
   // Server-read: the prompts of a child session its parent may answer.
   agentAnswers: AgentAnswers;
+  /** A session's change to a schedule applies without the user's approval. */
+  schedulesWithoutAsking: boolean;
   // Server-read: what every Claude Code session is denied beside its account's rules.
   denyRules: DenyRule[];
   // Server-read: archive a dispatched session once its run ends, after the
@@ -836,6 +891,7 @@ export function mergeDefaults(
     coldHold: p.coldHold === true,
     coldHoldMinTokens: clampColdHoldMinTokens(p.coldHoldMinTokens),
     agentAnswers: clampAgentAnswers(p.agentAnswers),
+    schedulesWithoutAsking: p.schedulesWithoutAsking === true,
     denyRules: clampDenyRules(p.denyRules),
     dispatchAutoArchive: p.dispatchAutoArchive !== false,
     dispatchAutoArchiveGraceSecs: clampDispatchArchiveGrace(
@@ -944,6 +1000,8 @@ class Settings {
   /** The server's copy was read here. Until then `base` is the cached copy this
    *  page started with, and nothing is saved over a row nobody has seen. */
   private read = false;
+  /** What was sent when the server refused a value in it. */
+  private refused: Record<string, unknown> | null = null;
   private retryIn = RELOAD_FIRST_MS;
   private reload: ReturnType<typeof setTimeout> | null = null;
   // Save indicator for the Settings screen: `pending` while a debounced PUT is
@@ -1015,6 +1073,7 @@ class Settings {
     this.state = mergeDefaults(null);
     this.base = snapshot(this.state);
     this.read = false;
+    this.refused = null;
     this.revision = undefined;
     this.retryIn = RELOAD_FIRST_MS;
     this.saveStatus = "idle";
@@ -1044,7 +1103,7 @@ class Settings {
   /** A save PUTs the whole blob, so a tab still holding what it loaded earlier
    *  would write that back over another tab's changes. Coming back to a tab
    *  re-reads the server copy, unless this tab has a write of its own pending. */
-  private resync() {
+  resync() {
     if (!auth.isAuthed || !this.loading) return;
     // A change that could not be saved goes first: the server's copy lacks it.
     if (this.unsaved) this.scheduleSave();
@@ -1066,7 +1125,12 @@ class Settings {
     try {
       const payload = await api.get<SettingsPayload>("/settings");
       if (edits !== this.edits || this.saveStatus === "pending") return;
+      const same = this.read && payload.revision && payload.revision === this.revision;
+      // What the server refused is still here, and would be refused again with every save.
+      if (same && this.saveError === null) return;
       this.adopt(payload);
+      if (this.saveError !== null) this.saveStatus = "idle";
+      this.saveError = null;
     } catch {
       // 401 / offline / decode error — keep the cached or default state.
       if (auth.isAuthed) this.catchUpLater();
@@ -1108,7 +1172,26 @@ class Settings {
     this.read = true;
     this.revision = revision;
     this.base = snapshot(this.state);
+    this.refused = null;
     this.keepOpen(false);
+  }
+
+  /** The changes made since the refused save, without what was refused. */
+  private sinceRefusal(now: Record<string, unknown>): Record<string, unknown> | null {
+    if (!this.refused || !this.base) return null;
+    const newer = mergeEdits(this.refused, now, this.base) as Record<string, unknown>;
+    const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+    return same(newer, this.base) || same(newer, now) ? null : newer;
+  }
+
+  /** `sent` was saved without the refused value: the page lets go of it, unless
+   *  something was changed meanwhile. */
+  private letGoOfRefused(whole: Record<string, unknown>, sent: Record<string, unknown>) {
+    if (JSON.stringify(snapshot(this.state)) !== JSON.stringify(whole)) return;
+    this.refused = null;
+    this.state = mergeDefaults(sent as Partial<SettingsState>);
+    this.writeCache();
+    this.applyDisplay();
   }
 
   /** Another tab saved since this one read, or this one never read: put this
@@ -1146,13 +1229,16 @@ class Settings {
       });
   }
 
-  private sendSave(keepalive = false, rebased = false) {
+  /** The server refuses a save whole. `newer`: once more, without the value it
+   *  refused before. */
+  private sendSave(keepalive = false, rebased = false, newer: Record<string, unknown> | null = null) {
     if (!this.read) {
       this.saveOnServerCopy(keepalive);
       return;
     }
     const person = this.person;
-    const sent = snapshot(this.state);
+    const whole = snapshot(this.state);
+    const sent = newer ?? whole;
     const body: SettingsPayload = {
       version: CURRENT_VERSION,
       data: sent as SettingsPayload["data"],
@@ -1165,6 +1251,8 @@ class Settings {
         if (person !== this.person) return;
         this.revision = saved?.revision;
         this.base = sent;
+        if (newer) this.letGoOfRefused(whole, sent);
+        else this.refused = null;
         this.keepOpen(false);
         // A later mutation re-armed the timer: stay pending for that one.
         if (this.saveTimer) return;
@@ -1179,8 +1267,17 @@ class Settings {
           return;
         }
         if (this.saveTimer) return;
+        const why = saveErrorMessage(e);
+        if (why !== null) {
+          const only = newer ? null : this.sinceRefusal(whole);
+          this.refused = whole;
+          if (only) {
+            this.sendSave(keepalive, rebased, only);
+            return;
+          }
+        }
         this.saveStatus = "error";
-        this.saveError = saveErrorMessage(e);
+        this.saveError = why;
         if (this.saveError !== null) this.keepOpen(false);
       });
   }
@@ -1448,6 +1545,13 @@ class Settings {
   }
   setColdHoldMinTokens(tokens: number) {
     this.put("coldHoldMinTokens", clampColdHoldMinTokens(tokens));
+  }
+
+  get schedulesWithoutAsking(): boolean {
+    return this.state.schedulesWithoutAsking;
+  }
+  setSchedulesWithoutAsking(on: boolean) {
+    this.put("schedulesWithoutAsking", on);
   }
 
   get agentAnswers(): AgentAnswers {

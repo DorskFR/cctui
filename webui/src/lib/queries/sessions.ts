@@ -6,10 +6,14 @@ import type { SessionListItem } from "@bindings/SessionListItem";
 import type { SessionListResponse } from "@bindings/SessionListResponse";
 import type { SessionThreadResponse } from "@bindings/SessionThreadResponse";
 import { api } from "../api";
-import { endpoints } from "./endpoints";
+import { endpoints, usersParam } from "./endpoints";
 import { qk } from "./keys";
 import type { DailyCacheLoss } from "./types";
 import { hasFeature } from "#lib/features.svelte.ts";
+
+/** Whose usage a stats query covers; empty is everyone the caller may see. */
+type StatsUsers = () => readonly string[];
+const everyone: StatsUsers = () => [];
 
 export const useSessions = (
   archived: () => boolean,
@@ -26,10 +30,10 @@ export const useSessions = (
     enabled: enabled(),
   }));
 
-export const useSessionStats = () =>
+export const useSessionStats = (users: StatsUsers = everyone) =>
   createQuery(() => ({
-    queryKey: qk.sessionStats,
-    queryFn: () => endpoints.sessionStats(localTimeZone()),
+    queryKey: qk.sessionStats(users()),
+    queryFn: () => endpoints.sessionStats(localTimeZone(), users()),
     refetchInterval: 15_000,
   }));
 
@@ -43,29 +47,30 @@ export const useLabels = () =>
     refetchInterval: 60_000,
   }));
 
-export const useTokenStats = () =>
+export const useTokenStats = (users: StatsUsers = everyone) =>
   createQuery(() => ({
-    queryKey: qk.tokenStats,
+    queryKey: qk.tokenStats(users()),
     // Resolve the offset per fetch so it stays correct across a DST change.
-    queryFn: () => endpoints.tokenStats(new Date().getTimezoneOffset()),
+    queryFn: () => endpoints.tokenStats(new Date().getTimezoneOffset(), users()),
     refetchInterval: 15_000,
   }));
 
-export const useUsageAnalytics = (days: () => number) =>
+export const useUsageAnalytics = (days: () => number, users: StatsUsers = everyone) =>
   createQuery(() => ({
-    queryKey: qk.usageAnalytics(days()),
+    queryKey: qk.usageAnalytics(days(), users()),
     queryFn: () =>
-      endpoints.usageAnalytics(days(), new Date().getTimezoneOffset()),
+      endpoints.usageAnalytics(days(), new Date().getTimezoneOffset(), users()),
     refetchInterval: 60_000,
   }));
 
-export const useCacheLoss = (days: () => number) =>
+export const useCacheLoss = (days: () => number, users: StatsUsers = everyone) =>
   createQuery(() => ({
-    queryKey: qk.cacheLoss(days()),
+    queryKey: qk.cacheLoss(days(), users()),
     queryFn: () =>
       api.get<DailyCacheLoss[]>("/sessions/stats/cache-busts", {
         days: days(),
         tz_offset: new Date().getTimezoneOffset(),
+        users: usersParam(users()),
       }),
     refetchInterval: 300_000,
   }));

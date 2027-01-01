@@ -5,7 +5,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use rustls::ServerConfig;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -52,10 +51,7 @@ impl ServerInjector {
         let acceptor = if target.https {
             let ca = ca.ok_or_else(|| anyhow::anyhow!("an https cctui server needs the pod CA"))?;
             crate::inject::install_crypto();
-            let mut config = ServerConfig::builder()
-                .with_no_client_auth()
-                .with_cert_resolver(Arc::new(SniResolver(ca)));
-            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let config = crate::inject::server_config(Arc::new(SniResolver(ca)))?;
             Some(TlsAcceptor::from(Arc::new(config)))
         } else {
             None

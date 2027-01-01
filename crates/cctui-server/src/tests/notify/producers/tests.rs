@@ -34,6 +34,7 @@ fn request(title: &str, blocking: bool) -> AddUserActionRequest {
         detail: Some("plug it in".to_owned()),
         kind: UserActionKind::Action,
         blocking,
+        ..Default::default()
     }
 }
 

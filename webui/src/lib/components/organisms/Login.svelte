@@ -59,7 +59,7 @@
 			// `HttpOnly` auth cookie. A bad token resolves to 401 → false.
 			// Any authenticated principal (admin, user, machine) is accepted.
 			const ok = await auth.login(token.trim());
-			if (!ok) err = m.login_invalid_token();
+			if (!ok) err = auth.adminTokenDropped ? m.login_admin_token_dropped() : m.login_invalid_token();
 		} catch {
 			err = m.login_server_unreachable();
 		} finally {

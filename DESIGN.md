@@ -89,6 +89,31 @@ Check every screen against these before it ships.
   title sits 16px above its subtitle, and the title group 24px above the
   content.
 
+## The Sessions page shows sessions only
+
+Decided by the owner, more than once: **no failure lists, no cards, no notices
+above, between or below the session rows.** What a session needs stands on its
+own row (its badge and bar). Everything else goes into the bell, without a
+pop-up. Search, filter, New session and the group headings are the page's
+controls and stay; a heading carries no news either.
+A session that is starting is a row; one that failed to start is in the bell.
+
+`routes/sessions/onlySessions.guard.test.ts` and `e2e/sessions-only.spec.ts`
+fail when something else is put there. Don't widen them: ask the owner.
+
+## Stopped worker jobs
+
+One entry in the bell stands for all worker jobs that were lost (out of memory,
+evicted, killed, never started, no room for hours) or wait for room, and counts
+as one (`organisms/WorkJobs.svelte`). It opens a dense list: a row per job with
+its title, what ended it and when; only the exception is said, in the warning
+tone ("had already pushed"). "Not known" is said where the log can't tell; never
+guess. Decisions are made on the rows: a box each, one for all, and one bar with
+Run again and Dismiss, with Undo after Dismiss.
+
+A lost job is never repeated by itself. Running several again, or one that had
+acted, asks once: it starts paid work.
+
 ## Settings rows
 
 Every setting is a `SettingRow` and reads the same way, so a page can be
@@ -99,10 +124,14 @@ reason in that test.
 - **Label left, control right**, on one line. On a narrow screen the control
   drops under the label, except a summary row's "Edit →" button, which stays
   beside its label.
-- **One muted help line.** Anything longer goes behind the row's ⓘ
-  (`SettingRow`'s `info`) or a "Learn more" link, not into the row.
+- **The muted help stands there whole**, at every width: it is never cut, and
+  no ⓘ repeats it. Write it short. What says more than the help goes behind the
+  row's ⓘ (`SettingRow`'s `info`) or a "Learn more" link.
 - **Booleans are a `Switch`.** Never a `Checkbox` or a `Toggle` for an on/off
   setting.
+- **A number is a slider** with steps and the chosen value beside it
+  (`SecondsSlider`, the kit's `Slider`), saved where it is let go. Not a few
+  picked numbers side by side.
 - **Four choices or fewer: `SegmentedControl`. More: `Select`.** A select sits
   in the control column; it never spans the row under the label on a wide
   screen.
@@ -111,8 +140,9 @@ reason in that test.
 - **A complex editor is a summary row**: the current state in the help line and
   an "Edit →" button opening a sheet or sub-page. No inline tables, no
   card-in-card.
-- **Pages stay short.** A settings page fits in three phone screens (390px
-  wide). One that does not is split, or its editors move behind summary rows.
+- **Pages stay short.** A settings page fits in four phone screens (390px
+  wide), its help texts whole. One that does not is split, or its editors move
+  behind summary rows.
 
 ## Z-scale and the top layer
 

@@ -1,16 +1,24 @@
 <script lang="ts">
 	// Asked once, when a session is taken into voice: the short name it is called
-	// by, its colour and its voice.
-	import { Button, Field, IconButton, Input, Modal, Select, Swatch } from '@dorsk/tsumikit';
+	// by, its colour, its voice and its speed.
+	import { useQueryClient } from '@tanstack/svelte-query';
+	import { Button, Field, IconButton, Input, Modal, Swatch, Text } from '@dorsk/tsumikit';
+	import SpeedSelect from '#lib/components/molecules/SpeedSelect.svelte';
+	import VoiceSelect from '#lib/components/molecules/VoiceSelect.svelte';
 	import { m } from '#lib/paraglide/messages.js';
-	import { endpoints } from '#lib/queries/index.ts';
+	import { endpoints, useVoiceConfig } from '#lib/queries/index.ts';
 	import { MAX_VOICE_CALLS, settings, VOICE_COLORS } from '#lib/settings.svelte.ts';
+	import { voiceCaps } from '#lib/voice/capabilities.ts';
 	import type { LiveSession } from '#lib/voice/liveSession.svelte.ts';
+	import { saveVoice } from '#lib/voice/saveVoice.ts';
+	import { sessionVoices } from '#lib/voice/sessionVoices.svelte.ts';
 	import { speakText } from '#lib/voice/speakLine.ts';
 	import { blocks, nameHint, nameIssue, proposeName, remembered } from '#lib/voice/voiceName.ts';
 
 	let { session, id, title }: { session: LiveSession; id: string; title: string } = $props();
 
+	const qc = useQueryClient();
+	const config = useVoiceConfig();
 	const others = settings.voice.sessions;
 	const full = others.length >= MAX_VOICE_CALLS;
 	const names = others.map((c) => c.name);
@@ -20,16 +28,34 @@
 	// svelte-ignore state_referenced_locally
 	let name = $state(before?.name ?? proposeName(title, names));
 	let color = $state(before && !others.some((c) => c.color === before.color) ? before.color : Math.max(0, free));
-	let voice = $state(before?.voice ?? '');
-	let voices = $state<string[]>([]);
+	const saved = sessionVoices.resolve(id);
+	let voice = $state(saved.voice ?? before?.voice ?? null);
+	let speed = $state(saved.speed);
+	let picked = $state(false);
+	/** A voice taken only to sound different: nobody chose it. */
+	let assigned = $state(false);
+	const account = $derived(settings.voice.voice || config.data?.tts_voice || '');
+	const byDefault = (value: string) =>
+		value ? m.voice_menu_default({ value }) : m.voice_menu_default_unnamed();
+	/** Where what the sheet opened with comes from. */
+	const source = $derived.by(() => {
+		if (picked) return null;
+		if (assigned) return m.voice_name_told_apart();
+		if (saved.from === 'folder') return m.voice_name_from_folder();
+		return saved.from === 'session' || before?.voice ? m.voice_name_from_session() : null;
+	});
 
 	$effect(() => {
+		if (!others.length) return;
 		void endpoints
 			.voiceVoices()
 			.then((v) => {
-				voices = v.voices;
-				const taken = [settings.voice.voice, ...others.map((c) => c.voice)];
-				if (others.length && !voice) voice = v.voices.find((x) => !taken.includes(x)) ?? '';
+				// Two sessions are told apart by ear, unless something was chosen.
+				const inUse = others.map((c) => sessionVoices.voice(c.id) || account);
+				const chosen = saved.from === 'session' || !!before?.voice;
+				if (picked || chosen || (voice && !inUse.includes(voice))) return;
+				const free = v.voices.find((x) => x !== account && !inUse.includes(x));
+				if (free) [voice, assigned] = [free, true];
 			})
 			.catch(() => {});
 	});
@@ -43,15 +69,18 @@
 		if (full || blocks(issue)) return;
 		// Closing takes the props away.
 		const [to, called] = [id, title];
-		const call = { id: to, name: name.trim(), color, ...(voice ? { voice } : {}) };
+		const call = { id: to, name: name.trim(), color };
+		const next = { voice, speed };
 		settings.setVoice({ sessions: [...settings.voice.sessions, call] });
+		const changed = voice !== saved.voice || speed !== saved.speed;
+		if (changed || saved.from === 'folder') void saveVoice(qc, to, next, picked || !assigned);
 		close();
 		session.start(to, called);
 	}
 	const hear = () =>
 		void speakText(`voice-name:${voice}`, name.trim() || title, {
 			voice: voice || settings.voice.voice,
-			speed: settings.voice.speed,
+			speed: speed ?? settings.voice.speed,
 			speaker: settings.voice.speakerId
 		}).catch(() => {});
 </script>
@@ -78,13 +107,29 @@
 						/>
 					{/each}
 				</div>
-				<div class="voice">
-					<Select bind:value={voice} style="flex:1;min-width:0" aria-label={m.voice_name_voice()}>
-						<option value="">{m.voice_name_voice_own()}</option>
-						{#each voices as v (v)}<option value={v}>{v}</option>{/each}
-					</Select>
-					<IconButton icon="audio-lines" box="md" size={20} label={m.voice_name_hear()} title={m.voice_name_hear()} onclick={hear} />
-				</div>
+				{#if voiceCaps(config.data).tts}
+					<div class="lines">
+						<Text size="sm">{m.voice_name_voice()}</Text>
+						<div class="voice">
+							<VoiceSelect
+								config={config.data}
+								value={voice ?? undefined}
+								none={byDefault(account)}
+								label={m.voice_name_voice()}
+								onpick={(v) => ((voice = v || null), (picked = true))}
+							/>
+							<IconButton icon="audio-lines" box="md" size={20} label={m.voice_name_hear()} title={m.voice_name_hear()} onclick={hear} />
+						</div>
+						<Text size="sm">{m.voice_menu_speed()}</Text>
+						<SpeedSelect
+							value={speed}
+							none={byDefault(`${settings.voice.speed}×`)}
+							label={m.voice_menu_speed()}
+							onpick={(s) => ((speed = s), (picked = true))}
+						/>
+						{#if source}<p class="source">{source}</p>{/if}
+					</div>
+				{/if}
 			</form>
 		{/if}
 	{/snippet}
@@ -113,6 +158,18 @@
 	.colors {
 		display: flex;
 		gap: var(--sp-3);
+	}
+	.lines {
+		display: grid;
+		grid-template-columns: 6rem minmax(0, 1fr);
+		align-items: center;
+		gap: var(--sp-2);
+	}
+	.source {
+		grid-column: 2;
+		margin: 0;
+		font-size: var(--fs-xs);
+		color: var(--text-muted);
 	}
 	.voice {
 		display: flex;

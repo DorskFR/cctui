@@ -17,7 +17,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use super::composer;
+use super::{ask_dialog, composer};
 
 /// PTY read-buffer size. Heap-allocated at every call site: these buffers live
 /// across awaits, and an inline array makes the reply future large enough to
@@ -174,11 +174,11 @@ pub async fn attach_interrupt(socket: &Path, short: &str) -> Result<()> {
 /// worker returns to `tempo:"idle"`.
 pub async fn attach_permission_response(socket: &Path, short: &str, allow: bool) -> Result<()> {
     note_foreign_keys(short);
-    if allow {
-        attach_send_keys(socket, short, b"1\r").await
-    } else {
-        attach_send_keys(socket, short, b"\x1b").await
-    }
+    attach_send_keys(socket, short, permission_keys(allow)).await
+}
+
+const fn permission_keys(allow: bool) -> &'static [u8] {
+    if allow { b"1\r" } else { b"\x1b" }
 }
 
 /// A menu (a permission prompt, a question) is open in the worker's terminal,
@@ -280,12 +280,12 @@ fn landed_behind_menu(
 }
 
 /// Per worker: how many keystroke batches other than a reply's own (ESC,
-/// form answers, permission keys) reached its PTY, and whether a reply left
-/// the composer empty after the last of them.
+/// form answers, permission keys) reached its PTY, and the start (epoch ms) of
+/// the worker whose composer a reply left empty after the last of them.
 #[derive(Debug, Default, Clone, Copy)]
 struct ComposerKeys {
     epoch: u64,
-    empty: bool,
+    emptied: Option<i64>,
 }
 
 static COMPOSERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, ComposerKeys>>> =
@@ -302,8 +302,8 @@ fn composers() -> std::sync::MutexGuard<'static, HashMap<String, ComposerKeys>> 
 fn note_foreign_keys(short: &str) {
     composers()
         .entry(short.to_owned())
-        .and_modify(|k| *k = ComposerKeys { epoch: k.epoch + 1, empty: false })
-        .or_insert(ComposerKeys { epoch: 1, empty: false });
+        .and_modify(|k| *k = ComposerKeys { epoch: k.epoch + 1, emptied: None })
+        .or_insert(ComposerKeys { epoch: 1, emptied: None });
 }
 
 /// Read before a reply is delivered, handed back to [`note_composer_emptied`].
@@ -312,20 +312,26 @@ pub fn keys_epoch(short: &str) -> u64 {
     composers().get(short).map_or(0, |k| k.epoch)
 }
 
-/// A reply submitted into `short` left its composer empty, unless other keys
-/// reached it since `epoch` was read.
-pub fn note_composer_emptied(short: &str, epoch: u64) {
+/// A reply submitted into the worker of `short` that `started` then left its
+/// composer empty, unless other keys reached it since `epoch` was read.
+pub fn note_composer_emptied(short: &str, epoch: u64, started: Option<i64>) {
     composers()
         .entry(short.to_owned())
-        .and_modify(|k| k.empty |= k.epoch == epoch)
-        .or_insert(ComposerKeys { epoch: 0, empty: epoch == 0 });
+        .and_modify(|k| {
+            if k.epoch == epoch {
+                k.emptied = started;
+            }
+        })
+        .or_insert_with(|| ComposerKeys { epoch: 0, emptied: started.filter(|_| epoch == 0) });
 }
 
-/// Whether the last reply left `short`'s composer empty and nothing has typed
-/// into it since.
+/// Whether the last reply left the composer of this very worker empty and no
+/// other key of ours reached it since. Asking forgets it: a delivery that fails or
+/// is dropped halfway leaves nothing known.
 #[must_use]
-pub fn composer_known_empty(short: &str) -> bool {
-    composers().get(short).is_some_and(|k| k.empty)
+pub fn take_known_empty(short: &str, started: Option<i64>) -> bool {
+    let emptied = composers().get_mut(short).and_then(|k| k.emptied.take());
+    emptied.is_some() && emptied == started
 }
 
 /// Submit the current draft in a worker PTY. Used after multiline `reply`
@@ -661,6 +667,27 @@ async fn probe_composer(socket: &Path, short: &str) -> composer::ComposerState {
     composer::composer_state(&probe_screen(socket, short).await)
 }
 
+/// The text of the menu `short` shows, `None` for any other screen.
+pub(super) async fn menu_on_screen(socket: &Path, short: &str) -> Option<String> {
+    composer::menu_text(&probe_screen(socket, short).await)
+}
+
+/// Like [`menu_on_screen`], but `None` where no picture came in time.
+pub(super) async fn menu_in_picture(socket: &Path, short: &str) -> Option<Option<String>> {
+    let screen = probe_screen(socket, short).await;
+    (!screen.trim().is_empty()).then(|| composer::menu_text(&screen))
+}
+
+/// Like [`menu_on_screen`], but `None` where the screen shows neither a menu nor an input line.
+pub(super) async fn menu_seen(socket: &Path, short: &str) -> Option<Option<String>> {
+    let screen = probe_screen(socket, short).await;
+    match composer::composer_state(&screen) {
+        composer::ComposerState::Unknown => None,
+        composer::ComposerState::Menu => Some(composer::menu_text(&screen)),
+        composer::ComposerState::Empty | composer::ComposerState::Holding => Some(None),
+    }
+}
+
 /// A fresh full-screen repaint, empty when it cannot be had in time.
 async fn probe_screen(socket: &Path, short: &str) -> String {
     /// How long the probe collects bytes for its frame.
@@ -674,12 +701,37 @@ async fn probe_screen(socket: &Path, short: &str) -> String {
 /// Read the composer off a fresh repaint, returning once the repaint has gone
 /// quiet. Only fit for an idle worker, whose screen stops changing after the
 /// repaint; a busy one repaints its spinner and simply runs to the window.
-async fn probe_composer_settled(socket: &Path, short: &str) -> composer::ComposerState {
+///
+/// With `at_once` a whole picture of an empty composer ends the look; anything
+/// else on it is looked at until it is quiet.
+async fn probe_composer_settled(
+    socket: &Path,
+    short: &str,
+    at_once: bool,
+) -> (composer::ComposerState, bool) {
     const WINDOW: Duration = wait_ms(700);
     const QUIET: Duration = wait_ms(250);
     const TIMEOUT: Duration = wait_ms(3000);
 
-    composer::composer_state(&read_screen(socket, short, WINDOW, QUIET, TIMEOUT).await)
+    let empty = |frame: &[u8]| {
+        at_once
+            && composer::is_whole_picture(frame)
+            && composer::composer_state(&composer::strip_ansi(frame))
+                == composer::ComposerState::Empty
+    };
+    let look = async {
+        let (mut reader, _write_half) = attach_handshake(socket, short).await?;
+        let frame = read_frame_until(&mut reader, WINDOW, QUIET, empty).await?;
+        anyhow::Ok((composer::composer_state(&composer::strip_ansi(&frame)), empty(&frame)))
+    };
+    match tokio::time::timeout(TIMEOUT, look).await {
+        Ok(Ok(seen)) => seen,
+        Ok(Err(err)) => {
+            tracing::debug!(%err, %short, "composer probe failed");
+            (composer::ComposerState::Unknown, false)
+        }
+        Err(_) => (composer::ComposerState::Unknown, false),
+    }
 }
 
 async fn read_screen(
@@ -723,6 +775,16 @@ async fn read_frame(
     window: Duration,
     quiet: Duration,
 ) -> Result<Vec<u8>> {
+    read_frame_until(reader, window, quiet, |_| false).await
+}
+
+/// [`read_frame`], over as soon as `enough` says so of the bytes so far.
+async fn read_frame_until(
+    reader: &mut BufReader<OwnedReadHalf>,
+    window: Duration,
+    quiet: Duration,
+    enough: impl Fn(&[u8]) -> bool,
+) -> Result<Vec<u8>> {
     let mut frame: Vec<u8> = Vec::new();
     let mut buf = vec![0_u8; READ_BUF];
     let deadline = tokio::time::Instant::now() + window;
@@ -734,12 +796,62 @@ async fn read_frame(
         let wait = if frame.is_empty() { deadline - now } else { (deadline - now).min(quiet) };
         match tokio::time::timeout(wait, reader.read(&mut buf)).await {
             Ok(Ok(0)) => bail!("worker detached during screen probe"),
-            Ok(Ok(n)) => frame.extend_from_slice(&buf[..n]),
+            Ok(Ok(n)) => {
+                frame.extend_from_slice(&buf[..n]);
+                if enough(&frame) {
+                    break;
+                }
+            }
             Ok(Err(err)) => return Err(err.into()),
             Err(_) => break,
         }
     }
     Ok(frame)
+}
+
+/// The permission dialog on a fresh repaint, over as soon as one picture is whole.
+async fn read_ask(reader: &mut BufReader<OwnedReadHalf>) -> Result<ask_dialog::Screen> {
+    const WINDOW: Duration = wait_ms(1500);
+    let frame =
+        read_frame_until(reader, WINDOW, WINDOW, |f| ask_dialog::picture(f).is_some()).await?;
+    Ok(ask_dialog::read(&frame))
+}
+
+const ASK_BOUND: Duration = wait_ms(5000);
+
+pub(super) async fn ask_on_screen(socket: &Path, short: &str) -> ask_dialog::Screen {
+    let look = async { read_ask(&mut attach_handshake(socket, short).await?.0).await };
+    match tokio::time::timeout(ASK_BOUND, look).await {
+        Ok(Ok(screen)) => screen,
+        Ok(Err(err)) => {
+            tracing::debug!(%err, %short, "look for a permission dialog failed");
+            ask_dialog::Screen::Unreadable
+        }
+        Err(_) => ask_dialog::Screen::Unreadable,
+    }
+}
+
+/// Answer the permission dialog of `short` if it still asks what `asked` does. The look and the
+/// keys share one attach, so nothing can come up between them. `false`: no key was sent.
+pub(super) async fn answer_ask_dialog(
+    socket: &Path,
+    short: &str,
+    asked: &ask_dialog::Dialog,
+    allow: bool,
+) -> Result<bool> {
+    let answer = async {
+        let (mut reader, mut write_half) = attach_handshake(socket, short).await?;
+        match read_ask(&mut reader).await? {
+            ask_dialog::Screen::Dialog(open) if open.asks_the_same(asked) => {}
+            _ => return Ok(false),
+        }
+        note_foreign_keys(short);
+        write_paced(&mut write_half, &[permission_keys(allow).to_vec()]).await?;
+        Ok(true)
+    };
+    tokio::time::timeout(ASK_BOUND, answer)
+        .await
+        .map_err(|_| anyhow::anyhow!("the look at the permission dialog timed out"))?
 }
 
 /// What a fresh repaint showed when a folder-trust answer probed the screen.
@@ -755,8 +867,12 @@ pub enum TrustScreen {
 /// Probe the screen for Claude Code's folder-trust dialog, and with `accept`
 /// press its accept option on the same attach, so nothing the worker draws
 /// can slip in between the check and the keys. Keys only ever go to a screen
-/// whose last drawn text is that dialog.
-pub async fn attach_trust_dialog(socket: &Path, short: &str, accept: bool) -> Result<TrustScreen> {
+/// whose last drawn text is that dialog, asking for what the user agreed to.
+pub(super) async fn attach_trust_dialog(
+    socket: &Path,
+    short: &str,
+    accept: Option<super::trust_prompt::Scope>,
+) -> Result<TrustScreen> {
     const WINDOW: Duration = wait_ms(1500);
     const QUIET: Duration = wait_ms(300);
     const BOUND: Duration = wait_ms(5000);
@@ -764,10 +880,13 @@ pub async fn attach_trust_dialog(socket: &Path, short: &str, accept: bool) -> Re
     tokio::time::timeout(BOUND, async {
         let (mut reader, mut write_half) = attach_handshake(socket, short).await?;
         let frame = read_frame(&mut reader, WINDOW, QUIET).await?;
-        let Some(keys) = super::trust_prompt::accept_keys_on_screen(&frame) else {
+        let Some((scope, keys)) = super::trust_prompt::dialog_on_screen(&frame) else {
             return Ok(TrustScreen::Other);
         };
-        if accept {
+        if let Some(agreed) = accept {
+            if scope != agreed {
+                return Ok(TrustScreen::Other);
+            }
             note_foreign_keys(short);
             let chunks: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
             write_paced(&mut write_half, &chunks).await?;
@@ -904,10 +1023,14 @@ pub async fn attach_clear_composer(socket: &Path, short: &str) -> Result<()> {
 /// What the pre-reply clear did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerClear {
+    /// The first whole picture showed an empty composer, so no key was sent.
+    SeenAtOnce,
     /// A screen probe read an empty composer, so no key was sent.
     Skipped,
     /// The clear ran: the probe saw a draft or could not read the screen.
     Cleared,
+    /// What stands there stays: the message goes past it.
+    Kept,
 }
 
 impl ComposerClear {
@@ -915,8 +1038,10 @@ impl ComposerClear {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::SeenAtOnce => "empty_at_once",
             Self::Skipped => "skipped_empty_screen",
             Self::Cleared => "cleared",
+            Self::Kept => "kept",
         }
     }
 }
@@ -925,14 +1050,21 @@ impl ComposerClear {
 ///
 /// A draft or an unreadable screen gets the full [`attach_clear_composer`]; an
 /// open menu gets no key and is an error, as the reply would choose an option.
+/// `at_once`: see [`probe_composer_settled`]. With `keep` nothing is cleared.
 pub async fn attach_clear_composer_unless_empty(
     socket: &Path,
     short: &str,
+    at_once: bool,
+    keep: bool,
 ) -> Result<ComposerClear> {
-    match probe_composer_settled(socket, short).await {
-        composer::ComposerState::Empty => Ok(ComposerClear::Skipped),
-        composer::ComposerState::Menu => Err(QuestionOpen::BeforeTyping.into()),
-        composer::ComposerState::Holding | composer::ComposerState::Unknown => {
+    match probe_composer_settled(socket, short, at_once).await {
+        (composer::ComposerState::Empty, true) => Ok(ComposerClear::SeenAtOnce),
+        (composer::ComposerState::Empty, false) => Ok(ComposerClear::Skipped),
+        (composer::ComposerState::Menu, _) => Err(QuestionOpen::BeforeTyping.into()),
+        (composer::ComposerState::Holding | composer::ComposerState::Unknown, _) if keep => {
+            Ok(ComposerClear::Kept)
+        }
+        (composer::ComposerState::Holding | composer::ComposerState::Unknown, _) => {
             attach_clear_composer(socket, short).await?;
             Ok(ComposerClear::Cleared)
         }
@@ -1022,9 +1154,7 @@ mod tests {
     use super::*;
 
     fn scratch_socket(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cctui-sock-{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("d.sock")
+        crate::scratch::scratch(&format!("cctui-sock-{tag}")).join("d.sock")
     }
 
     #[tokio::test]
@@ -1289,27 +1419,34 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_reply_with_no_esc_since_leaves_the_composer_known_empty() {
+        const LIFE: Option<i64> = Some(7);
         let short = format!("k-{}", uuid::Uuid::new_v4());
-        assert!(!composer_known_empty(&short), "unknown until a reply empties it");
-        note_composer_emptied(&short, keys_epoch(&short));
-        assert!(composer_known_empty(&short));
+        assert!(!take_known_empty(&short, LIFE), "unknown until a reply empties it");
+        note_composer_emptied(&short, keys_epoch(&short), LIFE);
+        assert!(take_known_empty(&short, LIFE));
+        assert!(!take_known_empty(&short, LIFE), "asking forgets it");
+        note_composer_emptied(&short, keys_epoch(&short), LIFE);
+        assert!(!take_known_empty(&short, Some(8)), "another worker under the same name");
+        note_composer_emptied(&short, keys_epoch(&short), None);
+        assert!(!take_known_empty(&short, None), "a worker of unknown start");
 
+        note_composer_emptied(&short, keys_epoch(&short), LIFE);
         let epoch = keys_epoch(&short);
         let sock = scratch_socket("nobody");
         assert!(attach_interrupt(&sock, &short).await.is_err());
-        assert!(!composer_known_empty(&short), "an ESC that may have landed restores drafts");
-        note_composer_emptied(&short, epoch);
-        assert!(!composer_known_empty(&short), "an ESC during the reply wins");
-        note_composer_emptied(&short, keys_epoch(&short));
-        assert!(composer_known_empty(&short));
+        assert!(!take_known_empty(&short, LIFE), "an ESC that may have landed restores drafts");
+        note_composer_emptied(&short, epoch, LIFE);
+        assert!(!take_known_empty(&short, LIFE), "an ESC during the reply wins");
+        note_composer_emptied(&short, keys_epoch(&short), LIFE);
+        assert!(take_known_empty(&short, LIFE));
 
         let _ = attach_permission_response(&sock, &short, false).await;
-        assert!(!composer_known_empty(&short));
-        note_composer_emptied(&short, keys_epoch(&short));
+        assert!(!take_known_empty(&short, LIFE));
+        note_composer_emptied(&short, keys_epoch(&short), LIFE);
         let _ = attach_answer_keys(&sock, &short, &[b"1".to_vec()]).await;
-        assert!(!composer_known_empty(&short));
+        assert!(!take_known_empty(&short, LIFE));
         let other = format!("k-{}", uuid::Uuid::new_v4());
-        assert!(!composer_known_empty(&other), "per worker");
+        assert!(!take_known_empty(&other, LIFE), "per worker");
     }
 
     /// The pre-reply clear is exactly `CLEAR_COMPOSER_LINES` Ctrl+U+Backspace
@@ -1403,7 +1540,8 @@ mod tests {
         let (server, attaches, typed) = spawn_idle_worker(listener, frame);
 
         let started = tokio::time::Instant::now();
-        let outcome = attach_clear_composer_unless_empty(&sock, "aaaaaaaa").await.unwrap();
+        let outcome =
+            attach_clear_composer_unless_empty(&sock, "aaaaaaaa", false, false).await.unwrap();
         let took = started.elapsed();
         assert_eq!(outcome, ComposerClear::Skipped);
         assert!(took < wait_ms(700), "the probe must settle early, took {took:?}");
@@ -1430,7 +1568,8 @@ mod tests {
             let listener = tokio::net::UnixListener::bind(&sock).unwrap();
             let (server, attaches, typed) = spawn_idle_worker(listener, frame);
 
-            let outcome = attach_clear_composer_unless_empty(&sock, "aaaaaaaa").await.unwrap();
+            let outcome =
+                attach_clear_composer_unless_empty(&sock, "aaaaaaaa", false, false).await.unwrap();
             assert_eq!(outcome, ComposerClear::Cleared, "frame {frame:?}");
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(attaches.load(Ordering::SeqCst), 2, "probe then clear, frame {frame:?}");
@@ -1465,7 +1604,9 @@ mod tests {
                     QuestionOpen::BeforeEnter,
                 ),
                 None => (
-                    attach_clear_composer_unless_empty(&sock, "aaaaaaaa").await.map(|_| ()),
+                    attach_clear_composer_unless_empty(&sock, "aaaaaaaa", false, false)
+                        .await
+                        .map(|_| ()),
                     QuestionOpen::BeforeTyping,
                 ),
             };

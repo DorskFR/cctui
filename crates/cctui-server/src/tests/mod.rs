@@ -1,3 +1,4 @@
+mod client_key;
 mod core_schema;
 #[path = "dispatch/mod.rs"]
 mod dispatch_tests;
@@ -13,6 +14,8 @@ mod non_person_issuance;
 mod notify_tests;
 mod preset_writer_scopes;
 mod provisioning;
+mod schedule_tool;
+mod schedules_by_a_person;
 mod self_mint;
 #[path = "sessions/mod.rs"]
 mod sessions_tests;

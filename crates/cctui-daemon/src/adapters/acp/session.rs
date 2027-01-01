@@ -558,7 +558,7 @@ impl AcpSession {
             .attachments
             .iter()
             .map(String::as_str)
-            .filter(|p| !(self.init.image_prompts && crate::adapters::uploads::is_image_path(p)))
+            .filter(|p| !(self.init.image_prompts && crate::adapters::uploads::goes_as_picture(p)))
             .collect();
         let body = crate::adapters::uploads::with_file_list(
             self.params.prompt.as_deref().unwrap_or_default(),
@@ -579,7 +579,7 @@ impl AcpSession {
         self.params
             .attachments
             .iter()
-            .filter(|p| crate::adapters::uploads::is_image_path(p))
+            .filter(|p| crate::adapters::uploads::goes_as_picture(p))
             .filter_map(|p| image_block(p))
             .collect()
     }
@@ -937,6 +937,7 @@ impl AcpSession {
             question: form.message.clone(),
             questions: Some(form.questions(params)),
             preamble: (!form.message.is_empty()).then(|| form.message.clone()),
+            prompt_id: None,
         };
         self.form = Some(PendingForm { form, reply });
         self.send(event).await;

@@ -231,9 +231,7 @@
 						placeholder={m.settings_speech_key_placeholder()}
 						aria-label={m.settings_speech_key()}
 						onblur={saveKey}
-						onkeydown={(e: KeyboardEvent) => {
-							if (e.key === 'Enter') saveKey();
-						}}
+						onenter={saveKey}
 					/>
 					{#if info.has_key}
 						<Button variant="ghost" disabled={busy} onclick={() => save(true)}>
@@ -255,7 +253,7 @@
 						{:else if field === 'tts_model'}
 							<option value="">{m.settings_speech_tts_off()}</option>
 						{/if}
-						{#each options as id (id)}
+						{#each options as id, i (i)}
 							<option value={id}>{id}</option>
 						{/each}
 					</Select>
@@ -274,7 +272,7 @@
 					onchange={(e: Event) => draft && (draft.summary_model = selectValue(e))}
 				>
 					<option value="">{m.settings_speech_summary_off()}</option>
-					{#each choices(catalog.text_models, draft.summary_model) as id (id)}
+					{#each choices(catalog.text_models, draft.summary_model) as id, i (i)}
 						<option value={id}>{id}</option>
 					{/each}
 				</Select>

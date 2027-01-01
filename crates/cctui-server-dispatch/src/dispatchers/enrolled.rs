@@ -212,6 +212,67 @@ async fn dedup_check(
     }
 }
 
+/// The live worker of a dispatch nobody answered, asked by its ids alone.
+///
+/// # Errors
+/// The dispatcher could not tell: offline, silent, unable to answer the check, or it failed.
+#[tracing::instrument(
+    target = "otel",
+    skip_all,
+    fields(dispatcher_id = %dispatcher_id, dispatcher = name, session_id = session_id)
+)]
+pub async fn live_worker(
+    pool: &sqlx::PgPool,
+    bus: &Bus,
+    dispatcher_id: Uuid,
+    name: &str,
+    session_id: &str,
+    dedup_key: Option<&str>,
+    profile: Option<&str>,
+) -> Result<Option<DispatchHandle>, String> {
+    let announced: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT $2 = ANY(features) FROM dispatchers WHERE id = $1), false)",
+    )
+    .bind(dispatcher_id)
+    .bind(cctui_proto::ws::DISPATCHER_FEATURE_DEDUP_CHECK)
+    .fetch_one(pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    if !announced {
+        return Err("it does not answer the check".to_owned());
+    }
+    let spec = WireDispatchSpec {
+        session_id: session_id.to_owned(),
+        timeout_minutes: None,
+        reply_url: None,
+        dedup_key: dedup_key.map(ToOwned::to_owned),
+        profile: profile.map(ToOwned::to_owned),
+        payload: serde_json::json!({}),
+        traceparent: None,
+    };
+    let request_id = Uuid::new_v4();
+    let frame = DispatcherFrameDown::DedupCheck { request_id, spec };
+    match bus.request_dispatcher(dispatcher_id, request_id, frame).await {
+        Ok(DispatcherFrameUp::DedupCheckResult {
+            handle,
+            namespace,
+            queue_position,
+            exposure,
+            error: None,
+            ..
+        }) => Ok(handle.map(|handle| DispatchHandle {
+            handle,
+            namespace,
+            status: None,
+            queue_position,
+            exposure,
+        })),
+        Ok(DispatcherFrameUp::DedupCheckResult { error: Some(err), .. }) => Err(err),
+        Ok(other) => Err(format!("unexpected reply: {other:?}")),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// Hub-level round-trip, factored out of [`EnrolledDispatcher`] so it depends
 /// only on the [`Bus`] (not the full `AppState`) and is unit-testable against a
 /// fake dispatcher. The correlated send/await (parked oneshot, timeout) lives
@@ -348,7 +409,16 @@ async fn dispatch_held_with(
             "dispatcher unreachable ({err}); holding dispatch and retrying in {}s",
             backoff.as_secs()
         );
-        tokio::time::sleep_until((now + backoff).min(deadline)).await;
+        tokio::select! {
+            () = tokio::time::sleep_until((now + backoff).min(deadline)) => {}
+            // The hold outlasts the drain: the process would exit with the caller unanswered.
+            () = bus.streams_close() => {
+                return Err(DispatchError::Backend(format!(
+                    "cctui is restarting and dispatcher '{name}' is away: nothing was started, \
+                     dispatch it again"
+                )));
+            }
+        }
         attempt = attempt.saturating_add(1);
     }
 }
@@ -427,7 +497,7 @@ impl Dispatcher for EnrolledDispatcher {
                     }
                     Some(ReportedState::Failed) => Ok((HandleStatus::Failed(error), worker_exit)),
                     Some(ReportedState::Gone) => Ok((HandleStatus::Gone, None)),
-                    Some(ReportedState::Queued) => Ok((HandleStatus::Queued, None)),
+                    Some(ReportedState::Queued) => Ok((HandleStatus::Queued(error), None)),
                     Some(ReportedState::Running | ReportedState::Unknown) => {
                         Ok((HandleStatus::Running, None))
                     }

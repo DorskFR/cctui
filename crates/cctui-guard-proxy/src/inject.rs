@@ -11,6 +11,8 @@
 
 #![allow(clippy::large_futures)]
 
+mod default_branch;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -385,6 +387,55 @@ pub fn install_crypto() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+pub fn server_config(certs: Arc<dyn ResolvesServerCert>) -> Result<ServerConfig, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(certs);
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+fn client_config(roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    Ok(ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
+/// Buffers as much of the body as the human gate needs, without consuming it,
+/// so an allowed request is relayed byte for byte.
+async fn review_request<C>(
+    gate: &GatePolicy,
+    client: &mut C,
+    host: &str,
+    head: &[u8],
+    cbuf: &mut HttpBuf,
+) -> anyhow::Result<Option<String>>
+where
+    C: AsyncRead + Unpin,
+{
+    let mut review = gate.review_head(host, head);
+    let framing = body_framing(head, false);
+    while review == Review::NeedBody {
+        review = {
+            let (body, complete) = gate::body_prefix(cbuf.buffered(), framing);
+            gate.review_body(host, head, &body, complete)
+        };
+        if review == Review::NeedBody
+            && (cbuf.buffered().len() > gate::MAX_REVIEW_BYTES || !cbuf.fill(client).await?)
+        {
+            review = Review::Refuse(UNREVIEWABLE_BODY.to_owned());
+        }
+    }
+    Ok(match review {
+        Review::Refuse(reason) => Some(reason),
+        Review::Allow | Review::NeedBody => None,
+    })
+}
+
 /// TLS-terminating credential injector for the configured host set.
 pub struct Injector {
     acceptor: TlsAcceptor,
@@ -397,6 +448,8 @@ pub struct Injector {
     /// Built only when a `SigV4` rule signs with ambient credentials.
     ambient: Option<Arc<AmbientAws>>,
     gate: Arc<GatePolicy>,
+    /// Default branches found out so far, by host and repository.
+    defaults: Mutex<HashMap<String, String>>,
 }
 
 impl Injector {
@@ -407,11 +460,7 @@ impl Injector {
         ghapp: Option<Arc<GhAppMinter>>,
     ) -> anyhow::Result<Self> {
         install_crypto();
-        let mut server_config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SniResolver(ca)));
-        server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let acceptor = TlsAcceptor::from(Arc::new(server_config(Arc::new(SniResolver(ca)))?));
         let connector = Self::build_connector(Vec::new())?;
         let ambient = policy
             .rules
@@ -421,7 +470,16 @@ impl Injector {
             .transpose()?
             .map(Arc::new);
         let gate = Arc::new(GatePolicy::default());
-        Ok(Self { acceptor, connector, secrets, policy, ghapp, ambient, gate })
+        Ok(Self {
+            acceptor,
+            connector,
+            secrets,
+            policy,
+            ghapp,
+            ambient,
+            gate,
+            defaults: Mutex::default(),
+        })
     }
 
     #[must_use]
@@ -443,8 +501,7 @@ impl Injector {
                 )
             })?;
         }
-        let mut config =
-            ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let mut config = client_config(roots)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(TlsConnector::from(Arc::new(config)))
     }
@@ -527,7 +584,7 @@ impl Injector {
             refuse_request(client, "Host is not the intercepted host").await?;
             return Ok(Step::Close);
         }
-        if let Some(reason) = self.gate_refusal(client, dialer.host, head, cbuf).await? {
+        if let Some(reason) = self.gate_refusal(client, dialer, rules, head, cbuf).await? {
             tracing::warn!(
                 "REFUSE {} {}: {reason}",
                 dialer.host,
@@ -559,35 +616,28 @@ impl Injector {
         Ok(Step::KeepAlive(Box::new(conn)))
     }
 
-    /// Buffers as much of the body as the human gate needs, without consuming
-    /// it, so an allowed request is relayed byte for byte.
+    /// The configured list decides first, so what it refuses costs no lookup.
     async fn gate_refusal<C>(
         &self,
         client: &mut C,
-        host: &str,
+        dialer: &Dialer<'_>,
+        rules: &[InjectionRule],
         head: &[u8],
         cbuf: &mut HttpBuf,
     ) -> anyhow::Result<Option<String>>
     where
         C: AsyncRead + Unpin,
     {
-        let mut review = self.gate.review_head(host, head);
-        let framing = body_framing(head, false);
-        while review == Review::NeedBody {
-            review = {
-                let (body, complete) = gate::body_prefix(cbuf.buffered(), framing);
-                self.gate.review_body(host, head, &body, complete)
-            };
-            if review == Review::NeedBody
-                && (cbuf.buffered().len() > gate::MAX_REVIEW_BYTES || !cbuf.fill(client).await?)
-            {
-                review = Review::Refuse(UNREVIEWABLE_BODY.to_owned());
-            }
+        let refusal = review_request(&self.gate, client, dialer.host, head, cbuf).await?;
+        if refusal.is_some() {
+            return Ok(refusal);
         }
-        Ok(match review {
-            Review::Refuse(reason) => Some(reason),
-            Review::Allow | Review::NeedBody => None,
-        })
+        let Some(query) = self.gate.default_branch_query(dialer.host, head) else {
+            return Ok(None);
+        };
+        let default = self.default_branch(dialer, rules, &query).await;
+        let gate = self.gate.with_default_branch(default);
+        review_request(&gate, client, dialer.host, head, cbuf).await
     }
 
     async fn send_request<C, U>(
@@ -2089,7 +2139,7 @@ mod tests {
         let sent = body.clone();
         tokio::spawn(async move { w.write_all(&sent).await.unwrap() });
         let mut cbuf = HttpBuf::default();
-        let refusal = inj.gate_refusal(&mut client, "github.com", &head, &mut cbuf).await;
+        let refusal = review_request(&inj.gate, &mut client, "github.com", &head, &mut cbuf).await;
         assert_eq!(refusal.unwrap(), None);
         assert!(cbuf.buffered().len() < body.len(), "only the command list is buffered");
         let mut relayed = Vec::new();
@@ -2106,13 +2156,14 @@ mod tests {
             let _ = w.write_all(&body).await;
         });
         let mut cbuf = HttpBuf::default();
-        let refusal = inj.gate_refusal(&mut client, "github.com", &head, &mut cbuf).await;
+        let refusal = review_request(&inj.gate, &mut client, "github.com", &head, &mut cbuf).await;
         assert!(refusal.unwrap().is_some_and(|r| r.contains("`main`")));
 
         let no_push = gated_injector(crate::gate::HumanGate::NoPush);
         let mut empty = HttpBuf::default();
         let (_w, mut idle) = tokio::io::duplex(64);
-        let refusal = no_push.gate_refusal(&mut idle, "github.com", &head, &mut empty).await;
+        let refusal =
+            review_request(&no_push.gate, &mut idle, "github.com", &head, &mut empty).await;
         assert!(refusal.unwrap().is_some(), "noPush refuses from the head alone");
     }
 
@@ -2126,7 +2177,8 @@ mod tests {
                 let _ = w.write_all(&body).await;
             });
             let mut cbuf = HttpBuf::default();
-            let refusal = inj.gate_refusal(&mut client, "api.github.com", &head, &mut cbuf).await;
+            let refusal =
+                review_request(&inj.gate, &mut client, "api.github.com", &head, &mut cbuf).await;
             assert!(refusal.unwrap().is_some_and(|r| r.contains("Host header")), "{gate:?}");
         }
     }
@@ -2145,7 +2197,8 @@ mod tests {
         });
         let mut cbuf = HttpBuf::default();
         let refusal =
-            inj.gate_refusal(&mut client, "api.github.com", head.as_bytes(), &mut cbuf).await;
+            review_request(&inj.gate, &mut client, "api.github.com", head.as_bytes(), &mut cbuf)
+                .await;
         assert_eq!(refusal.unwrap().as_deref(), Some(UNREVIEWABLE_BODY));
     }
 
@@ -2239,22 +2292,33 @@ mod tests {
     }
 
     async fn spawn_upstream_with(echo_body: bool) -> Upstream {
+        spawn_upstream_answering(move |head, req_body| {
+            let mut body = header_value(head, "authorization").unwrap_or_default().to_vec();
+            if echo_body {
+                body.push(b'|');
+                body.extend_from_slice(req_body);
+            }
+            (200, body)
+        })
+        .await
+    }
+
+    async fn spawn_upstream_answering(
+        answer: impl Fn(&[u8], &[u8]) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    ) -> Upstream {
         install_crypto();
         let ca = Arc::new(PerPodCa::generate().unwrap());
-        let mut cfg = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SniResolver(ca.clone())));
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let cfg = server_config(Arc::new(SniResolver(ca.clone()))).unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(cfg));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let rc = requests.clone();
+        let answer = Arc::new(answer);
         tokio::spawn(async move {
             loop {
                 let Ok((sock, _)) = listener.accept().await else { return };
-                let acceptor = acceptor.clone();
-                let rc = rc.clone();
+                let (acceptor, rc, answer) = (acceptor.clone(), rc.clone(), answer.clone());
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(sock).await else { return };
                     let mut buf = HttpBuf::default();
@@ -2264,16 +2328,9 @@ mod tests {
                         let _ = buf
                             .relay_body(&mut tls, &mut req_body, body_framing(&reqhead, false))
                             .await;
-                        let auth = header_value(&reqhead, "authorization")
-                            .map(|v| String::from_utf8_lossy(v).into_owned())
-                            .unwrap_or_default();
-                        let mut body = auth.into_bytes();
-                        if echo_body {
-                            body.push(b'|');
-                            body.extend_from_slice(&req_body);
-                        }
+                        let (status, body) = answer(&reqhead, &req_body);
                         let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         );
                         let _ = tls.write_all(resp.as_bytes()).await;
@@ -2381,7 +2438,7 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add(client_ca.ca_der().clone()).unwrap();
-        let cfg = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let cfg = client_config(roots).unwrap();
         let connector = TlsConnector::from(Arc::new(cfg));
         let sock = TcpStream::connect(addr).await.unwrap();
         let name = ServerName::try_from("localhost").unwrap();
@@ -2401,6 +2458,64 @@ mod tests {
         let mut body = Vec::new();
         buf.relay_body(tls, &mut body, response_framing(&resp, Some(&method))).await.unwrap();
         (resp, String::from_utf8(body).unwrap())
+    }
+
+    /// An injector for a git host whose repositories answer `refs` to a ref
+    /// listing asked with the injected credential, and `pushed` to a push.
+    async fn forge(refs: (u16, &'static str)) -> (Upstream, Arc<Injector>, Arc<PerPodCa>) {
+        let up = spawn_upstream_answering(move |head, _| {
+            let auth = header_value(head, "authorization").unwrap_or_default();
+            match request_path(head).as_deref() {
+                Some("/o/r.git/info/refs") if auth.starts_with(b"Basic ") => {
+                    (refs.0, refs.1.as_bytes().to_vec())
+                }
+                Some("/o/r.git/git-receive-pack") => (200, b"pushed".to_vec()),
+                _ => (404, Vec::new()),
+            }
+        })
+        .await;
+        let shape = AuthShape::Basic { username: "x".to_owned() };
+        let (inj, ca) = injector_for(&up, MockBackend(Ok("real")), shape);
+        let rules = r#"{"gates":{"g":{"protectedBranches":["main"],"hosts":{
+            "localhost":{"kind":"git","push":"unprotectedBranches"}}}}}"#;
+        let book = crate::gate_rules::RuleBook::with_file(rules).unwrap();
+        let gate = GatePolicy::from_rules(Some("g"), Some(&book), &[]);
+        (up, Arc::new(inj.with_gate(Arc::new(gate))), ca)
+    }
+
+    async fn push(
+        (up, inj, ca): &(Upstream, Arc<Injector>, Arc<PerPodCa>),
+        branch: &str,
+        old: char,
+    ) -> String {
+        let old = old.to_string().repeat(40);
+        let command = format!("{old} {} refs/heads/{branch}\0report-status\n", "2".repeat(40));
+        let body = format!("{:04x}{command}0000", command.len() + 4);
+        let request = format!(
+            "POST /o/r.git/git-receive-pack HTTP/1.1\r\nHost: localhost\r\n\
+             Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        roundtrip_raw(inj.clone(), ca, up.addr.port(), &request).await
+    }
+
+    #[tokio::test]
+    async fn a_push_to_the_real_default_branch_is_refused_and_asked_for_once() {
+        let listing = "001e# service=git-upload-pack\n00000050x HEAD\0symref=HEAD:refs/heads/develop agent=git\n";
+        let forge = forge((200, listing)).await;
+        assert!(push(&forge, "main", '1').await.contains("protected branch `main`"));
+        assert_eq!(forge.0.requests.load(Ordering::SeqCst), 0, "the list needs no lookup");
+        assert!(push(&forge, "develop", '1').await.contains("default branch"));
+        assert_eq!(push(&forge, "feature", '1').await, "pushed");
+        assert_eq!(push(&forge, "feature", '1').await, "pushed");
+        assert_eq!(forge.0.requests.load(Ordering::SeqCst), 3, "one lookup, two pushes");
+    }
+
+    #[tokio::test]
+    async fn without_an_answer_only_a_new_branch_is_pushed() {
+        let forge = forge((500, "")).await;
+        assert!(push(&forge, "develop", '1').await.contains("could not be found out"));
+        assert_eq!(push(&forge, "feature", '0').await, "pushed");
     }
 
     #[test]
@@ -2626,10 +2741,7 @@ mod tests {
     async fn spawn_scripted_upstream(plan: fn(usize) -> (usize, bool)) -> ScriptedUpstream {
         install_crypto();
         let ca = Arc::new(PerPodCa::generate().unwrap());
-        let mut cfg = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SniResolver(ca.clone())));
-        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let cfg = server_config(Arc::new(SniResolver(ca.clone()))).unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(cfg));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

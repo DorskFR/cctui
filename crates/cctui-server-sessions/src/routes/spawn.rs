@@ -29,7 +29,9 @@ use cctui_proto::api::{
 };
 use uuid::Uuid;
 
-use cctui_server_kernel::dispatch_types::spawn_ids;
+use crate::inbox::queued::Standing;
+use cctui_server_kernel::bus::{ANSWER_TIMEOUT, PATIENT_ANSWER_TIMEOUT};
+use cctui_server_kernel::dispatch_types::{LaunchError, spawn_ids};
 use cctui_telemetry::db::traced;
 use tracing::Instrument;
 
@@ -38,8 +40,9 @@ use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::registry::MachineCommand;
 use crate::store::sessions::SessionRowStatus;
-use crate::uploads::parse_upload_multipart;
+use crate::uploads::{Namer, parse_upload_multipart};
 
+pub mod client;
 pub mod sharing;
 
 /// `POST /api/v1/sessions/spawn` — `multipart/form-data`.
@@ -47,9 +50,10 @@ pub mod sharing;
 /// Parts:
 ///   * `request` — the JSON [`SpawnRequest`] (machine, cwd, prompt, env, …).
 ///   * any part with a `filename` — a file to stage for the worker.
+///   * `uploaded` — one that was sent ahead through `/uploads`.
 ///
-/// Files are base64-encoded into `SessionSpec.bootstrap` (the WS leg is JSON);
-/// the daemon decodes + writes them to `/tmp/cctui-uploads/<session-id>/` and
+/// Small files are base64-encoded into `SessionSpec.bootstrap` (the WS leg is
+/// JSON), large ones named there for the daemon to fetch; it writes them to `/tmp/cctui-uploads/<session-id>/` and
 /// references their paths in the prompt. `env` secrets ride on `SessionSpec.env`
 /// (never logged; a draft or queued row keeps them sealed) and the daemon
 /// injects them into the worker process.
@@ -61,20 +65,28 @@ pub async fn spawn_session<S: SessionsContext>(
     headers: axum::http::HeaderMap,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
-    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps())
+    let program = kind.as_deref().and_then(crate::auth::KeyKind::client).is_some();
+    let who = Namer { pool: state.pool(), user: (!program).then_some(ctx.user_id) };
+    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps(), who)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     let uploads = parsed.files;
-    let req: SpawnRequest = parsed
+    let raw_request = parsed
         .request_json
-        .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "missing `request` part"))
-        .and_then(|raw| {
-            serde_json::from_str(&raw).map_err(|e| {
-                AppError::new(StatusCode::BAD_REQUEST, format!("invalid SpawnRequest JSON: {e}"))
-            })
-        })?;
+        .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "missing `request` part"));
+    if let Some(grant) = kind.as_deref().and_then(crate::auth::KeyKind::client) {
+        let started =
+            client::spawn(&state, &ctx, grant, &raw_request?, uploads, parsed.raw).await?;
+        return Ok(started);
+    }
+    let req: SpawnRequest = raw_request.and_then(|raw| {
+        serde_json::from_str(&raw).map_err(|e| {
+            AppError::new(StatusCode::BAD_REQUEST, format!("invalid SpawnRequest JSON: {e}"))
+        })
+    })?;
 
     log_start("spawn", kind.as_deref(), &ctx, req.permission_mode);
+    refuse_wider(kind.as_deref(), &ctx, req.permission_mode)?;
     // Draft: stage the spawn payload as a `draft` session row and stop
     // — no env minted, no daemon dispatch, no model turn. Launched later via
     // `POST /sessions/{id}/launch`, which re-reads the files from the blob store.
@@ -97,7 +109,7 @@ pub async fn spawn_session<S: SessionsContext>(
         return Err(AppError::new(code, error));
     };
     let (req, raw) = queueable;
-    queue_spawn(&state, &ctx, target, &req, &raw).await.map_err(|e| {
+    queue_spawn(&state, &ctx, target, &req, &raw, failure.sent.as_deref()).await.map_err(|e| {
         tracing::warn!(machine = %req.machine_id, "queueing the undelivered spawn: {e}");
         AppError::new(code, error)
     })
@@ -111,26 +123,60 @@ pub(crate) fn log_start(
     ctx: &AuthContext,
     mode: Option<cctui_proto::adapter::PermissionMode>,
 ) {
+    let key_kind = key_kind(kind, ctx);
+    tracing::info!(route, key_kind, ?mode, "session start asked for");
+}
+
+fn key_kind(kind: Option<&crate::auth::KeyKind>, ctx: &AuthContext) -> &'static str {
     use crate::auth::KeyKind;
     let inferred = KeyKind::inferred(ctx);
-    let key_kind = match kind.unwrap_or(&inferred) {
+    match kind.unwrap_or(&inferred) {
         KeyKind::Human => "human",
         KeyKind::Machine => "machine",
         KeyKind::Dispatcher => "dispatcher",
         KeyKind::Worker => "worker",
         KeyKind::Plugin(_) => "plugin",
-    };
-    tracing::info!(route, key_kind, ?mode, "session start asked for");
+        KeyKind::Client(_) => "client",
+    }
+}
+
+/// An agent can read the key of the machine it runs on, and the key does not say
+/// in which session that agent runs. So it starts none that is freer than the
+/// strictest: else an agent that has to ask could start one that does not.
+/// A start that names no mode would get a default that may be freer.
+pub(crate) fn refuse_wider(
+    kind: Option<&crate::auth::KeyKind>,
+    ctx: &AuthContext,
+    mode: Option<cctui_proto::adapter::PermissionMode>,
+) -> Result<(), AppError> {
+    use crate::auth::KeyKind;
+    use cctui_proto::adapter::PermissionMode;
+    let inferred = KeyKind::inferred(ctx);
+    let machine = *kind.unwrap_or(&inferred) == KeyKind::Machine;
+    if !machine || mode.is_some_and(|mode| mode.within(PermissionMode::Ask)) {
+        return Ok(());
+    }
+    Err(AppError::forbidden(
+        "a machine's key starts sessions in ask mode only; name that mode, or use a key of your own",
+    ))
+}
+
+#[tracing::instrument(target = "otel", skip_all)]
+async fn draft_mode(
+    pool: &sqlx::PgPool,
+    draft: &str,
+) -> sqlx::Result<Option<cctui_proto::adapter::PermissionMode>> {
+    let mode: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT metadata->'draft'->>'permission_mode' FROM sessions WHERE id = $1",
+    )
+    .bind(draft)
+    .fetch_optional(pool)
+    .await?;
+    Ok(mode.flatten().as_deref().and_then(cctui_proto::adapter::PermissionMode::from_session_label))
 }
 
 pub fn copy_uploads(raw: &[crate::uploads::RawUpload]) -> Vec<crate::uploads::RawUpload> {
-    raw.iter()
-        .map(|u| crate::uploads::RawUpload {
-            name: u.name.clone(),
-            bytes: u.bytes.clone(),
-            content_type: u.content_type.clone(),
-        })
-        .collect()
+    raw.to_vec()
 }
 
 /// Where an undelivered spawn may be queued.
@@ -140,14 +186,37 @@ pub struct QueueTarget {
     pub owner: Uuid,
 }
 
-/// A failed spawn. `queue` is set only when nothing reached the daemon, the
-/// one failure that is safe to retry.
+/// A failed spawn. `queue` is set only when it can wait for its machine: nothing reached the
+/// daemon, or `sent` went out and may not have arrived.
 pub struct SpawnFailure {
     pub response: (StatusCode, Json<ApiError>),
     pub queue: Option<QueueTarget>,
+    /// What a repeat has to go out under, so that the daemon starts it once.
+    pub sent: Option<Box<SpawnResponse>>,
+}
+
+type Dispatched = Result<(StatusCode, Json<SpawnResponse>), SpawnFailure>;
+
+/// For a caller that keeps no start waiting: one that went out counts as launched, and the launch
+/// deadline says so if its daemon never answers.
+pub fn or_sent(dispatched: Dispatched) -> Dispatched {
+    match dispatched {
+        Err(SpawnFailure { sent: Some(sent), .. }) => Ok((StatusCode::ACCEPTED, Json(*sent))),
+        dispatched => dispatched,
+    }
 }
 
 impl SpawnFailure {
+    /// The machine has not said yet how it takes the files.
+    fn not_known_yet(target: QueueTarget) -> Self {
+        let error = crate::upload_wire::NOT_KNOWN_YET.to_owned();
+        Self {
+            response: (StatusCode::SERVICE_UNAVAILABLE, Json(ApiError { error })),
+            queue: Some(target),
+            sent: None,
+        }
+    }
+
     #[must_use]
     pub fn message(&self) -> &str {
         &self.response.1.error
@@ -156,7 +225,7 @@ impl SpawnFailure {
 
 impl From<(StatusCode, Json<ApiError>)> for SpawnFailure {
     fn from(response: (StatusCode, Json<ApiError>)) -> Self {
-        Self { response, queue: None }
+        Self { response, queue: None, sent: None }
     }
 }
 
@@ -166,15 +235,16 @@ impl From<AppError> for SpawnFailure {
     }
 }
 
-/// Whether `error` proves the spawn never reached a daemon.
+/// Whether the start can wait for its machine.
 #[must_use]
 pub const fn queues_on(error: &cctui_server_kernel::dispatch_types::LaunchError) -> bool {
     use crate::bus::BusError;
+    use cctui_server_kernel::dispatch_types::LaunchError;
     matches!(
         error,
-        cctui_server_kernel::dispatch_types::LaunchError::Delivery(
-            BusError::NoDaemon(_) | BusError::Closed
-        )
+        LaunchError::NoAnswer
+            | LaunchError::Unconfirmed
+            | LaunchError::Delivery(BusError::NoDaemon(_) | BusError::Closed)
     )
 }
 
@@ -187,9 +257,13 @@ pub async fn queue_spawn<S: SessionsContext>(
     target: QueueTarget,
     req: &SpawnRequest,
     uploads: &[crate::uploads::RawUpload],
+    sent: Option<&SpawnResponse>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let queued_id =
         store_spawn_row(state, req, target.machine_uuid, uploads, SessionRowStatus::Queued).await?;
+    if let Some(sent) = sent {
+        crate::inbox::queued::note_sent(state.pool(), &queued_id.to_string(), sent).await?;
+    }
     enqueue_spawn(state, ctx, target, req, queued_id).await
 }
 
@@ -227,11 +301,16 @@ pub async fn enqueue_spawn<S: SessionsContext>(
 pub async fn dispatch_spawn<S: SessionsContext>(
     state: &S,
     ctx: &AuthContext,
-    req: SpawnRequest,
+    mut req: SpawnRequest,
     uploads: Vec<cctui_proto::adapter::BootstrapFile>,
     raw_uploads: Vec<crate::uploads::RawUpload>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), (StatusCode, Json<ApiError>)> {
-    try_dispatch_spawn(state, ctx, req, uploads, raw_uploads).await.map_err(|f| f.response)
+    crate::followup_op::keep_limits(state.pool(), &mut req)
+        .await
+        .map_err(|e| AppError::from(e).into_parts())?;
+    let ids = Ids::patient(Uuid::new_v4());
+    or_sent(try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, ids).await)
+        .map_err(|f| f.response)
 }
 
 /// [`dispatch_spawn`], telling an undelivered spawn apart from every other failure.
@@ -247,7 +326,7 @@ pub async fn try_dispatch_spawn<S: SessionsContext>(
     try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, Uuid::new_v4()).await
 }
 
-/// [`try_dispatch_spawn`] under a caller-chosen `command_id`, the key its
+/// [`try_dispatch_spawn`] under a caller-chosen command id, the key its
 /// `machine_launches` row is recorded under.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn try_dispatch_spawn_as<S: SessionsContext>(
@@ -256,10 +335,50 @@ pub async fn try_dispatch_spawn_as<S: SessionsContext>(
     req: SpawnRequest,
     uploads: Vec<cctui_proto::adapter::BootstrapFile>,
     raw_uploads: Vec<crate::uploads::RawUpload>,
-    command_id: Uuid,
+    ids: impl Into<Ids>,
+) -> Result<(StatusCode, Json<SpawnResponse>), SpawnFailure> {
+    Box::pin(dispatch_as(state, ctx, req, uploads, raw_uploads, ids.into(), None)).await
+}
+
+/// What a start goes out under. `session` is set for one that went out before.
+#[derive(Debug, Clone, Copy)]
+pub struct Ids {
+    command: Uuid,
+    session: Option<Uuid>,
+    answer_within: std::time::Duration,
+}
+
+impl From<Uuid> for Ids {
+    fn from(command: Uuid) -> Self {
+        Self { command, session: None, answer_within: ANSWER_TIMEOUT }
+    }
+}
+
+impl Ids {
+    /// For a start that nobody waits for or that can't be queued: a slow link gets it too.
+    #[must_use]
+    pub fn patient(command: Uuid) -> Self {
+        Self { answer_within: PATIENT_ANSWER_TIMEOUT, ..command.into() }
+    }
+}
+
+/// `client`: the client key the session is started with.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+async fn dispatch_as<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    req: SpawnRequest,
+    uploads: Vec<cctui_proto::adapter::BootstrapFile>,
+    raw_uploads: Vec<crate::uploads::RawUpload>,
+    ids: Ids,
+    client: Option<Uuid>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), SpawnFailure> {
     require_spawn(ctx)?;
-    let target = validate_spawn(state, ctx, &req, command_id).await?;
+    let target = validate_spawn_as(state, ctx, &req, ids).await?;
+    if let Some(key_id) = client {
+        let first = spawn_prompt(&req, &target.context).unwrap_or_default();
+        client::remember(state.pool(), key_id, &target.token_session_id, &first).await?;
+    }
     let bound = resolve_spawn_account(state, &target, &req).await?;
     execute_spawn(state, target, bound, &req, uploads, raw_uploads).await
 }
@@ -299,6 +418,7 @@ pub struct SpawnTarget {
     pub uid: Uuid,
     pub adapter_id: String,
     pub command_id: Uuid,
+    pub answer_within: std::time::Duration,
     /// For claude-code the session id is pre-minted here and handed to the
     /// worker as `--session-id` (mirroring the fork path), so the gateway token
     /// can be bound to the *real* session id the worker registers as. Only
@@ -324,17 +444,41 @@ pub async fn validate_spawn<S: SessionsContext>(
     req: &SpawnRequest,
     command_id: Uuid,
 ) -> Result<SpawnTarget, (StatusCode, Json<ApiError>)> {
+    validate_spawn_as(state, ctx, req, command_id.into()).await
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+async fn validate_spawn_as<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    req: &SpawnRequest,
+    Ids { command: command_id, session, answer_within }: Ids,
+) -> Result<SpawnTarget, (StatusCode, Json<ApiError>)> {
     state.validate_env(req)?;
 
     let (machine_uuid, owner) = state.resolve_spawn_machine(ctx, &req.machine_id).await?;
     authorize_source(state.pool(), ctx, req).await?;
-    refuse_missing_cwd(state, machine_uuid, &req.working_dir).await?;
+    // A dead connection would keep the listing waiting, and the person with it.
+    if state.bus().daemon_answers(machine_uuid, None, answer_within).await.is_ok() {
+        refuse_missing_cwd(state, machine_uuid, &req.working_dir).await?;
+    }
 
-    let adapter_id = state.spawn_adapter_on(machine_uuid, req.adapter_id.as_deref()).await?;
+    let adapter_id =
+        state.spawn_adapter_on(machine_uuid, req.adapter_id.as_deref(), &req.working_dir).await?;
     sharing::refuse_unconfirmed(state.pool(), ctx.user_id, machine_uuid, owner, &adapter_id)
         .await?;
-    let (pre_session_id, token_key) = spawn_ids(&adapter_id, command_id);
+    let (pre_session_id, token_key) =
+        session.map_or_else(|| spawn_ids(&adapter_id, command_id), |id| (Some(id), id));
     let token_session_id = token_key.to_string();
+    if crate::followup::parent_of(req).is_some() {
+        cctui_server_kernel::store::client_keys::follow(
+            state.pool(),
+            &token_session_id,
+            command_id,
+            machine_uuid,
+        )
+        .await;
+    }
     // Every intent is written before this returns: a fast daemon's
     // `SessionStarted` consumes them as soon as the spawn is delivered.
     let key = token_session_id.as_str();
@@ -383,6 +527,7 @@ pub async fn validate_spawn<S: SessionsContext>(
         uid,
         adapter_id,
         command_id,
+        answer_within,
         pre_session_id,
         token_key,
         token_session_id,
@@ -564,24 +709,18 @@ async fn profile_pins<S: SessionsContext>(state: &S, req: &SpawnRequest, uid: Uu
     pinned.unwrap_or_default().iter().map(Uuid::to_string).collect()
 }
 
+/// The files as the start carries them, and their rows.
+type Staged = (serde_json::Value, Vec<Uuid>);
+
+/// `None` when the machine has yet to say how it takes them.
 #[tracing::instrument(target = "otel", skip_all)]
 async fn stage_uploads<S: SessionsContext>(
     state: &S,
+    machine: Uuid,
     token_session_id: &str,
     uploads: Vec<cctui_proto::adapter::BootstrapFile>,
     raw_uploads: Vec<crate::uploads::RawUpload>,
-) -> Result<(serde_json::Value, Vec<Uuid>), (StatusCode, Json<ApiError>)> {
-    let bootstrap = if uploads.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::to_value(BootstrapUploads { uploads }).map_err(|e| {
-            tracing::error!("serializing bootstrap uploads: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError { error: "could not encode uploads".into() }),
-            )
-        })?
-    };
+) -> Result<Option<Staged>, (StatusCode, Json<ApiError>)> {
     // Must precede dispatch: nothing is staged yet, so a blob-store failure can
     // still fail the request instead of producing a session whose first message
     // references files the conversation can never re-read. Staged names are the
@@ -604,7 +743,28 @@ async fn stage_uploads<S: SessionsContext>(
             )
         })?
     };
-    Ok((bootstrap, recorded.iter().map(|a| a.id).collect()))
+    let recorded_ids: Vec<Uuid> = recorded.iter().map(|a| a.id).collect();
+    if uploads.is_empty() {
+        return Ok(Some((serde_json::Value::Null, recorded_ids)));
+    }
+    let encoded = crate::upload_wire::for_machine::<S>(state.pool(), machine, uploads, &recorded)
+        .await
+        .and_then(|uploads| {
+            let Some(uploads) = uploads else { return Ok(None) };
+            serde_json::to_value(BootstrapUploads { uploads }).map(Some).map_err(|e| {
+                tracing::error!("serializing bootstrap uploads: {e}");
+                AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "could not encode uploads")
+            })
+        });
+    if let Ok(Some(bootstrap)) = encoded {
+        return Ok(Some((bootstrap, recorded_ids)));
+    }
+    if let Err(e) =
+        crate::routes::attachments::delete_attachments(state.pool(), &recorded_ids).await
+    {
+        tracing::warn!(session = %token_session_id, "undoing bootstrap attachments: {e}");
+    }
+    encoded.map(|_| None).map_err(AppError::into_parts)
 }
 
 #[tracing::instrument(target = "otel", skip_all)]
@@ -702,6 +862,7 @@ async fn execute_spawn<S: SessionsContext>(
         owner,
         adapter_id,
         command_id,
+        answer_within,
         pre_session_id,
         token_key,
         token_session_id,
@@ -709,8 +870,11 @@ async fn execute_spawn<S: SessionsContext>(
         ..
     } = target;
     let BoundAccount { env, model, effort, permission_mode, account_choice } = bound;
-    let (bootstrap, recorded_ids) =
-        stage_uploads(state, &token_session_id, uploads, raw_uploads).await?;
+    let staged =
+        stage_uploads(state, machine_uuid, &token_session_id, uploads, raw_uploads).await?;
+    let Some((bootstrap, recorded_ids)) = staged else {
+        return Err(SpawnFailure::not_known_yet(QueueTarget { machine_uuid, owner }));
+    };
 
     let service_tier = spawn_service_tier(state, &adapter_id, req, &token_session_id).await;
     let spec_model = model.clone();
@@ -736,7 +900,7 @@ async fn execute_spawn<S: SessionsContext>(
     {
         tracing::warn!(session = %token_session_id, "recording the spawn cwd: {e}");
     }
-    let launched = state
+    let outcome = state
         .launch_durable(
             acting_user_id,
             cctui_server_kernel::dispatch_types::MachineSpawn {
@@ -755,6 +919,7 @@ async fn execute_spawn<S: SessionsContext>(
                     effort: spec_effort,
                 },
                 route_session: None,
+                answer_within,
             },
         )
         .instrument(tracing::info_span!(
@@ -763,11 +928,16 @@ async fn execute_spawn<S: SessionsContext>(
             code.function.name = "launch_durable"
         ))
         .await;
-    if let Err(error) = launched {
+    let launched = SpawnResponse {
+        command_id,
+        status: "dispatched".into(),
+        account: account_choice,
+        session_id: pre_session_id,
+    };
+    if let Err(error) = outcome {
         if matches!(
             error,
-            cctui_server_kernel::dispatch_types::LaunchError::Delivery(_)
-                | cctui_server_kernel::dispatch_types::LaunchError::Policy(_)
+            LaunchError::Delivery(_) | LaunchError::NoAnswer | LaunchError::Policy(_)
         ) && let Err(e) =
             crate::routes::attachments::delete_attachments(state.pool(), &recorded_ids).await
         {
@@ -775,20 +945,13 @@ async fn execute_spawn<S: SessionsContext>(
         }
         tracing::warn!(machine = %req.machine_id, %command_id, %adapter_id, %error, "spawn not launched");
         let queue = queues_on(&error).then_some(QueueTarget { machine_uuid, owner });
+        let sent = matches!(error, LaunchError::Unconfirmed).then(|| Box::new(launched));
         let no_daemon = no_daemon_wording(state, machine_uuid, &error).await;
-        return Err(SpawnFailure { response: launch_failure(error, no_daemon), queue });
+        return Err(SpawnFailure { response: launch_failure(error, no_daemon), queue, sent });
     }
 
     tracing::info!(machine = %req.machine_id, %command_id, %adapter_id, "spawn dispatched");
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(SpawnResponse {
-            command_id,
-            status: "dispatched".into(),
-            account: account_choice,
-            session_id: pre_session_id,
-        }),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(launched)))
 }
 
 /// The no-daemon wording for `machine`, read only when `error` needs it.
@@ -818,6 +981,9 @@ fn launch_failure(
             Json(ApiError { error: crate::error::DB_ERROR.into() }),
         ),
         LaunchError::Delivery(err) => dispatch_error(&err, no_daemon),
+        error @ (LaunchError::NoAnswer | LaunchError::Unconfirmed) => {
+            (StatusCode::SERVICE_UNAVAILABLE, Json(ApiError { error: error.to_string() }))
+        }
         LaunchError::Policy(detail) => {
             (StatusCode::BAD_REQUEST, Json(ApiError { error: format!("hook policy: {detail}") }))
         }
@@ -1086,18 +1252,29 @@ pub fn unseal_draft_prompt(
 /// Promote a draft to a live
 /// spawn: read the stored payload, lay the launch env over its sealed env, dispatch the
 /// real spawn (minting account gateway env), then delete the draft row. The
-/// live session appears via the daemon's normal registration.
+/// live session appears via the daemon's normal registration. When its machine does not
+/// confirm the start, the draft becomes the `queued` session that waits for it.
 #[tracing::instrument(skip_all, fields(session_id = %session_id))]
 pub async fn launch_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     headers: axum::http::HeaderMap,
     Json(launch): Json<LaunchRequest>,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
+    refuse_wider(kind.as_deref(), &ctx, draft_mode(state.pool(), &session_id).await?)?;
     let confirmed_machine =
         headers.get(sharing::SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
-    launch_draft_confirmed(&state, &ctx, &session_id, launch.env, confirmed_machine).await
+    let start = DraftStart::New(Uuid::new_v4());
+    launch_draft_confirmed(&state, &ctx, &session_id, launch.env, confirmed_machine, start).await
+}
+
+/// What a draft goes out under.
+pub enum DraftStart {
+    New(Uuid),
+    /// It went out before, and nobody knows whether it arrived.
+    Sent(QueueTarget, SpawnResponse),
 }
 
 /// Shared with the scheduled-launch sweep: a due draft must go out through the
@@ -1107,8 +1284,9 @@ pub async fn launch_stored_draft<S: SessionsContext>(
     ctx: &AuthContext,
     session_id: &str,
     env: std::collections::BTreeMap<String, String>,
+    start: DraftStart,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
-    launch_draft_confirmed(state, ctx, session_id, env, None).await
+    launch_draft_confirmed(state, ctx, session_id, env, None, start).await
 }
 
 /// [`launch_stored_draft`], recording the sharing confirmation
@@ -1120,6 +1298,7 @@ pub async fn launch_draft_confirmed<S: SessionsContext>(
     session_id: &str,
     env: std::collections::BTreeMap<String, String>,
     confirmed_machine: Option<&str>,
+    start: DraftStart,
 ) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
     let (mut req, uploads, raw_uploads) =
         stored_spawn(state, session_id, SessionRowStatus::Draft).await?;
@@ -1136,9 +1315,22 @@ pub async fn launch_draft_confirmed<S: SessionsContext>(
         }
     }
 
-    let outcome = dispatch_spawn(state, ctx, req, uploads, raw_uploads)
-        .await
-        .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
+    let command_id = match start {
+        DraftStart::New(command_id) => command_id,
+        DraftStart::Sent(target, sent) => {
+            return queue_draft(state, ctx, session_id, target, req, Some(&sent)).await;
+        }
+    };
+    let queueable = req.clone();
+    crate::followup_op::keep_limits(state.pool(), &mut req).await?;
+    let sent = try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, command_id).await;
+    let outcome = match sent {
+        Ok(outcome) => outcome,
+        Err(SpawnFailure { response: (code, Json(e)), queue, sent }) => {
+            let Some(target) = queue else { return Err(AppError::new(code, e.error)) };
+            return queue_draft(state, ctx, session_id, target, queueable, sent.as_deref()).await;
+        }
+    };
 
     // Drop the draft only after a successful dispatch; the live session is born
     // from the daemon's registration with its own id. The `sessions` delete
@@ -1165,6 +1357,44 @@ pub async fn launch_draft_confirmed<S: SessionsContext>(
         })),
     );
     Ok(outcome)
+}
+
+/// Turns the draft into the `queued` session that its machine's inbox lane launches.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
+async fn queue_draft<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    session_id: &str,
+    target: QueueTarget,
+    req: SpawnRequest,
+    sent: Option<&SpawnResponse>,
+) -> Result<(StatusCode, Json<SpawnResponse>), AppError> {
+    let id = Uuid::parse_str(session_id)
+        .map_err(|_| AppError::new(StatusCode::BAD_REQUEST, "not a draft id"))?;
+    let metadata = draft_metadata(req.clone(), crate::crypto::vault_key)?;
+    // The queue's 24 hours count from `registered_at`.
+    let queued = traced(
+        "UPDATE sessions SET status = 'queued', registered_at = now(), \
+             metadata = (metadata - $3::text - $4::text) || $2 \
+         WHERE id = $1 AND status = 'draft'",
+        |sql| {
+            sqlx::query(sql)
+                .bind(session_id)
+                .bind(&metadata)
+                .bind(DRAFT_SEALED_PROMPT)
+                .bind(DRAFT_SEALED_ENV)
+                .execute(state.pool())
+        },
+    )
+    .await?;
+    if queued.rows_affected() == 0 {
+        return Err(AppError::new(StatusCode::CONFLICT, "the draft was launched or discarded"));
+    }
+    if let Some(sent) = sent {
+        crate::inbox::queued::note_sent(state.pool(), session_id, sent).await?;
+    }
+    crate::scheduled_spawns::superseded(state.pool(), session_id).await?;
+    enqueue_spawn(state, ctx, target, &req, id).await
 }
 
 type StoredSpawn =
@@ -1220,10 +1450,38 @@ pub async fn launch_queued<S: SessionsContext>(
     let (mut req, uploads, raw_uploads) =
         stored_spawn(state, session_id, SessionRowStatus::Queued).await?;
     crate::followup_op::keep_limits(state.pool(), &mut req).await.map_err(AppError::from)?;
-    let followup =
-        crate::followup_op::dequeue(state.pool(), session_id).await.map_err(AppError::from)?;
-    let command_id = followup.as_ref().map_or_else(Uuid::new_v4, |op| op.command_id);
-    let dispatched = try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, command_id).await;
+    let before = crate::inbox::queued::sent_before(state, session_id).await?;
+    let sent = before.as_ref().map(|(sent, _)| sent.clone());
+    let followup = crate::followup_op::dequeue(
+        state.pool(),
+        session_id,
+        sent.as_ref().map(|sent| sent.command_id),
+    )
+    .await
+    .map_err(AppError::from)?;
+    let dispatched = match before {
+        Some((sent, Standing::Arrived)) => Ok((StatusCode::ACCEPTED, Json(sent))),
+        Some((sent, Standing::Repeat)) => {
+            // Recorded anew with the start.
+            sqlx::query("DELETE FROM session_attachments WHERE session_id = $1")
+                .bind(sent.session_id.unwrap_or(sent.command_id).to_string())
+                .execute(state.pool())
+                .await
+                .map_err(AppError::from)?;
+            let ids = Ids { session: sent.session_id, ..Ids::patient(sent.command_id) };
+            Box::pin(dispatch_as(state, ctx, req, uploads, raw_uploads, ids, None)).await
+        }
+        None => {
+            let command_id = followup.as_ref().map_or_else(Uuid::new_v4, |op| op.command_id);
+            try_dispatch_spawn_as(state, ctx, req, uploads, raw_uploads, Ids::patient(command_id))
+                .await
+        }
+    };
+    if let Err(SpawnFailure { sent: Some(sent), .. }) = &dispatched {
+        crate::inbox::queued::note_sent(state.pool(), session_id, sent)
+            .await
+            .map_err(AppError::from)?;
+    }
     if let Some(op) = &followup {
         crate::followup_op::queued_dispatched(
             state,
@@ -1275,6 +1533,16 @@ pub async fn load_draft_uploads<B: SessionsBlobs>(
     let mut uploads = Vec::with_capacity(rows.len());
     let mut raw = Vec::with_capacity(rows.len());
     for row in rows {
+        if let Some(stored) = crate::routes::attachments::left_stored(&row) {
+            uploads.push(crate::uploads::stored_file(&row.name, &stored));
+            raw.push(crate::uploads::RawUpload {
+                name: row.name,
+                bytes: axum::body::Bytes::new(),
+                content_type: row.content_type,
+                stored: Some(stored),
+            });
+            continue;
+        }
         let Some((_, bytes)) = B::fetch_session_blob(pool, draft_id, &row.hash).await? else {
             return Err(AppError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1287,11 +1555,13 @@ pub async fn load_draft_uploads<B: SessionsBlobs>(
         uploads.push(cctui_proto::adapter::BootstrapFile {
             name: row.name.clone(),
             content_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            blob: None,
         });
         raw.push(crate::uploads::RawUpload {
             name: row.name,
             bytes: bytes.into(),
             content_type: row.content_type,
+            stored: None,
         });
     }
     Ok((uploads, raw))
@@ -1310,7 +1580,8 @@ pub async fn put_draft_attachments<S: SessionsContext>(
     Path(session_id): Path<String>,
     multipart: Multipart,
 ) -> Result<Json<Vec<crate::routes::attachments::SessionAttachment>>, AppError> {
-    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps())
+    let who = Namer { pool: state.pool(), user: Some(ctx.user_id) };
+    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps(), who)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     let status: Option<String> = traced("SELECT status FROM sessions WHERE id = $1", |sql| {
@@ -1360,9 +1631,11 @@ pub async fn replace_draft_attachments<B: SessionsBlobs>(
 pub async fn schedule_draft_launch<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Json(body): Json<ScheduleLaunchRequest>,
 ) -> Result<StatusCode, AppError> {
+    refuse_wider(kind.as_deref(), &ctx, draft_mode(state.pool(), &session_id).await?)?;
     require_spawn(&ctx).map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     let at = crate::scheduled_messages::parse_deliver_at(&body.launch_at, chrono::Utc::now())
         .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -1440,10 +1713,12 @@ pub async fn discard_draft<S: SessionsContext>(
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn stage_session_files<S: SessionsContext>(
     State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
     Path(session_id): Path<String>,
     multipart: Multipart,
 ) -> Result<Json<cctui_proto::api::StageFilesResponse>, AppError> {
-    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps())
+    let who = Namer { pool: state.pool(), user: Some(ctx.user_id) };
+    let parsed = parse_upload_multipart(multipart, state.cached_upload_caps(), who)
         .await
         .map_err(|(code, Json(e))| AppError::new(code, e.error))?;
     if parsed.files.is_empty() {
@@ -1465,7 +1740,34 @@ pub async fn stage_session_files<S: SessionsContext>(
     })?;
     let recorded_ids: Vec<Uuid> = recorded.iter().map(|a| a.id).collect();
 
-    let staged = crate::bus::stage_files(&state, &session_id, parsed.files).await;
+    let files = match crate::bus::resolve_session(state.pool(), &session_id).await {
+        Ok((_, machine)) => {
+            crate::upload_wire::for_machine::<S>(state.pool(), machine, parsed.files, &recorded)
+                .await
+                .and_then(|files| {
+                    files.ok_or_else(|| {
+                        AppError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            crate::upload_wire::NOT_KNOWN_YET,
+                        )
+                    })
+                })
+        }
+        // Said below, by the attempt itself.
+        Err(_) => Ok(parsed.files),
+    };
+    let files = match files {
+        Ok(files) => files,
+        Err(refused) => {
+            if let Err(e) =
+                crate::routes::attachments::delete_attachments(state.pool(), &recorded_ids).await
+            {
+                tracing::warn!(%session_id, "undoing mid-chat attachments: {e}");
+            }
+            return Err(refused);
+        }
+    };
+    let staged = crate::bus::stage_files(&state, &session_id, files).await;
     if staged.is_err()
         && let Err(e) =
             crate::routes::attachments::delete_attachments(state.pool(), &recorded_ids).await
@@ -1541,6 +1843,29 @@ pub async fn get_machine_commands<S: SessionsContext>(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machines_key_starts_nothing_freer_than_ask() {
+        use crate::auth::KeyKind;
+        use cctui_proto::adapter::PermissionMode;
+        let ctx = |machine_id| AuthContext {
+            user_id: Uuid::nil(),
+            key_id: Uuid::nil(),
+            machine_id,
+            scopes: crate::auth::Scope::all().into_iter().collect(),
+            expires_at: None,
+        };
+        let modes = || PermissionMode::ALL.into_iter().map(Some).chain([None]);
+        let allowed = |kind: Option<KeyKind>, machine| -> Vec<Option<PermissionMode>> {
+            let ctx = ctx(machine);
+            modes().filter(|mode| refuse_wider(kind.as_ref(), &ctx, *mode).is_ok()).collect()
+        };
+        let machine = Some(Uuid::nil());
+        assert_eq!(allowed(Some(KeyKind::Machine), machine), [Some(PermissionMode::Ask)]);
+        assert_eq!(allowed(None, machine), [Some(PermissionMode::Ask)]);
+        assert_eq!(allowed(Some(KeyKind::Human), None), modes().collect::<Vec<_>>());
+    }
     use uuid::Uuid;
 
     use crate::auth::{AuthContext, Scope};

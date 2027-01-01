@@ -1,5 +1,6 @@
 use super::*;
 use base64::Engine as _;
+use cctui_crypto::redact::HELD_ITEMS;
 use cctui_proto::adapter::{EndReason, SessionMeta};
 use serde_json::{Value, json};
 

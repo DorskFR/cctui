@@ -851,7 +851,8 @@ pub fn window_utilization(tokens: i64, budget: i64) -> f64 {
 
 /// An account's usage rows of the last `$2`: what it served itself, a
 /// session's later move to another account notwithstanding, rows without a
-/// recorded provider of the sessions bound to it, and its service tokens' calls.
+/// recorded provider of the sessions bound to it, its service tokens' calls, and
+/// what sessions deleted since had used of it.
 const ACCOUNT_USAGE: &str = "\
     SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, \
            created_at \
@@ -867,7 +868,12 @@ const ACCOUNT_USAGE: &str = "\
     SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, \
            created_at \
       FROM service_token_usage \
-     WHERE provider_id = $1 AND created_at >= now() - $2::interval";
+     WHERE provider_id = $1 AND created_at >= now() - $2::interval \
+    UNION ALL \
+    SELECT NULLIF(model, ''), input_tokens, output_tokens, cache_read_tokens, \
+           cache_creation_tokens, used_at \
+      FROM purged_usage \
+     WHERE $1 = ANY (charged) AND used_at >= now() - $2::interval";
 
 /// One rolling window's `{utilization, resets_at}` from `ACCOUNT_USAGE`.
 #[tracing::instrument(

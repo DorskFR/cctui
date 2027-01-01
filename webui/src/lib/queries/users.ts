@@ -4,6 +4,7 @@ import { endpoints } from "./endpoints";
 import { qk } from "./keys";
 import { hasFeature } from "#lib/features.svelte.ts";
 import { path } from "@bindings/routes";
+import type { ClientKeySpec } from "@bindings/ClientKeySpec";
 import type { CreateUserResponse } from "@bindings/CreateUserResponse";
 import type { MintTokenResponse } from "@bindings/MintTokenResponse";
 import type { MintKeyResponse } from "@bindings/MintKeyResponse";
@@ -61,6 +62,13 @@ export const useTokens = (userId: () => string, enabled: () => boolean) =>
     queryKey: qk.tokens(userId()),
     queryFn: () => endpoints.tokens(userId()),
     enabled: enabled(),
+  }));
+
+/** What a program key's deletion would take now, and what stays and why. */
+export const useClientKeyPurge = (userId: () => string, keyId: () => string) =>
+  createQuery(() => ({
+    queryKey: qk.clientKeyPurge(userId(), keyId()),
+    queryFn: () => endpoints.clientKeyPurge(userId(), keyId()),
   }));
 
 /** Another user's passkeys (admin only). */
@@ -145,10 +153,12 @@ export function useUserActions() {
       id: string,
       displayName: string | null,
       hue: number | null,
+      isolated: boolean,
     ) => {
       await api.patch<void>(`/admin/machines/${id}`, {
         display_name: displayName,
         hue,
+        isolated,
       });
       invalUser(userId);
     },
@@ -188,6 +198,32 @@ export function useUserActions() {
       });
       invalUser(userId);
       return r;
+    },
+    /** A program's key: its rights come with its kind, bound to `client`. */
+    mintClientKey: async (
+      userId: string,
+      label: string,
+      client: ClientKeySpec,
+      expires: Date,
+    ): Promise<MintKeyResponse> => {
+      const r = await api.post<MintKeyResponse>(`/users/${userId}/keys`, {
+        label,
+        scopes: [],
+        expires_at: expires.toISOString(),
+        client,
+      });
+      invalUser(userId);
+      return r;
+    },
+    /** `null` for never. A change takes the confirmation back. */
+    setClientKeyPurge: async (userId: string, keyId: string, hours: number | null) => {
+      await api.put<void>(`/users/${userId}/keys/${keyId}/purge`, { delete_after_hours: hours });
+      invalUser(userId);
+    },
+    /** Confirms exactly `hours`: refused once somebody has changed them. */
+    confirmClientKeyPurge: async (userId: string, keyId: string, hours: number) => {
+      await api.post<void>(`/users/${userId}/keys/${keyId}/purge/confirm`, { delete_after_hours: hours });
+      invalUser(userId);
     },
     // Edit a key's granted scopes IN PLACE — the secret is untouched, so the
     // token keeps working. Takes effect immediately (cache purge).

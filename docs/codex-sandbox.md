@@ -55,7 +55,7 @@ shows as a badge on the machine in **Settings → harness auto-update**.
 
 Refusing `auto` is the default because the alternative — silently running with
 no sandbox — is a security downgrade. Operators who want it can opt in per
-machine: Settings › Instance › Machines & harnesses › Machine adapters, **Edit
+machine: Settings › Instance › Machines & harnesses › Agents on each machine, **Edit
 config** of Codex:
 
 ```json

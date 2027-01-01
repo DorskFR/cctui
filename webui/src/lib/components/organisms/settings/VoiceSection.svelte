@@ -1,24 +1,28 @@
 <script lang="ts">
-	import { SegmentedControl, Select, Switch } from '@dorsk/tsumikit';
+	import { SegmentedControl, Select, Switch, Textarea } from '@dorsk/tsumikit';
 	import DeviceSelect from '#lib/components/molecules/DeviceSelect.svelte';
+	import SecondsSlider from '#lib/components/molecules/SecondsSlider.svelte';
 	import SpeedSelect from '#lib/components/molecules/SpeedSelect.svelte';
 	import VoiceSelect from '#lib/components/molecules/VoiceSelect.svelte';
 	import SettingGroup from '#lib/components/molecules/SettingGroup.svelte';
 	import SettingRow from '#lib/components/molecules/SettingRow.svelte';
 	import SettingSection from '#lib/components/molecules/SettingSection.svelte';
 	import {
-		END_OF_TURN_MS,
+		BARGE_IN_RANGE,
+		type BargeInLevel,
+		type MuteCue,
+		END_OF_TURN_RANGE,
+		REPLY_DELAY_RANGE,
 		settings,
 		type VoiceLanguage,
 		type VoiceSpokenStyle
 	} from '#lib/settings.svelte.ts';
 	import { canPickSpeaker, micBindsSpeaker } from '#lib/voice/devices.ts';
 	import { echo } from '#lib/voice/echo.svelte.ts';
+	import { stopWords } from '#lib/voice/stopWords.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import { useVoiceConfig } from '#lib/queries/index.ts';
 	import { voiceCaps } from '#lib/voice/capabilities.ts';
-
-	const REPLY_DELAYS = [0, 500, 1000, 2000, 3000, 5000];
 
 	const voiceConfig = useVoiceConfig();
 	const caps = $derived(voiceCaps(voiceConfig.data));
@@ -36,8 +40,24 @@
 		{ value: 'mic', label: m.settings_voice_phone_speaker_auto() },
 		{ value: 'media', label: m.settings_voice_phone_speaker_media() }
 	];
-	const END_OF_TURN = END_OF_TURN_MS.map((ms) => ({ value: String(ms), label: `${ms / 1000} s` }));
+	const LEVELS = $derived(
+		[
+			{ value: 'any', label: m.settings_voice_bargein_level_any() },
+			{ value: 'normal', label: m.settings_voice_bargein_level_normal() },
+			{ value: 'louder', label: m.settings_voice_bargein_level_louder() }
+		].map((level) => ({ ...level, disabled: !settings.voice.bargeIn }))
+	);
+	const CUES = [
+		{ value: 'say', label: m.settings_voice_mute_cue_say() },
+		{ value: 'sound', label: m.settings_voice_mute_cue_sound() },
+		{ value: 'none', label: m.settings_voice_mute_cue_none() }
+	];
 	const pick = (e: Event) => (e.currentTarget as HTMLSelectElement).value;
+	function onStopWords(e: Event) {
+		const el = e.currentTarget as HTMLTextAreaElement;
+		settings.setVoice({ stopWords: stopWords(el.value) });
+		el.value = settings.voice.stopWords.join(', ');
+	}
 </script>
 
 {#if caps.stt || caps.tts}
@@ -151,6 +171,13 @@
 						label={m.settings_voice_mute_label()}
 					/>
 				</SettingRow>
+				<SettingRow label={m.settings_voice_mute_cue_label()} help={m.settings_voice_mute_cue_help()} selfLabelled>
+					<SegmentedControl
+						options={CUES}
+						label={m.settings_voice_mute_cue_label()}
+						bind:value={() => settings.voice.muteCue, (v) => settings.setVoice({ muteCue: v as MuteCue })}
+					/>
+				</SettingRow>
 				<SettingRow label={m.settings_voice_bargein_label()} help={m.settings_voice_bargein_help()}>
 					<Switch
 						bind:checked={() => settings.voice.bargeIn, (v) => settings.setVoice({ bargeIn: v })}
@@ -158,32 +185,68 @@
 					/>
 				</SettingRow>
 				<SettingRow
+					label={m.settings_voice_bargein_ms_label()}
+					help={m.settings_voice_bargein_ms_help()}
+					disabled={!settings.voice.bargeIn}
+					selfLabelled
+				>
+					<SecondsSlider
+						value={settings.voice.bargeInMs}
+						range={BARGE_IN_RANGE}
+						label={m.settings_voice_bargein_ms_label()}
+						disabled={!settings.voice.bargeIn}
+						onpick={(bargeInMs) => settings.setVoice({ bargeInMs })}
+					/>
+				</SettingRow>
+				<SettingRow
+					label={m.settings_voice_bargein_level_label()}
+					help={m.settings_voice_bargein_level_help()}
+					disabled={!settings.voice.bargeIn}
+					selfLabelled
+				>
+					<SegmentedControl
+						options={LEVELS}
+						label={m.settings_voice_bargein_level_label()}
+						bind:value={
+							() => settings.voice.bargeInLevel,
+							(v) => settings.setVoice({ bargeInLevel: v as BargeInLevel })
+						}
+					/>
+				</SettingRow>
+				<SettingRow label={m.settings_voice_stop_words_label()} help={m.settings_voice_stop_words_help()} wide>
+					<Textarea
+						block
+						autoresize
+						rows={1}
+						resize="none"
+						value={settings.voice.stopWords.join(', ')}
+						autocomplete="off"
+						onchange={onStopWords}
+						aria-label={m.settings_voice_stop_words_label()}
+					/>
+				</SettingRow>
+				<SettingRow
 					label={m.settings_voice_reply_delay_label()}
 					help={m.settings_voice_reply_delay_help()}
+					selfLabelled
 				>
-					<Select
-						value={String(settings.voice.replyDelayMs)}
-						style="width:100%"
-						aria-label={m.settings_voice_reply_delay_label()}
-						onchange={(e: Event) => settings.setVoice({ replyDelayMs: Number(pick(e)) })}
-					>
-						{#each REPLY_DELAYS as ms (ms)}
-							<option value={String(ms)}>{ms / 1000} s</option>
-						{/each}
-					</Select>
+					<SecondsSlider
+						value={settings.voice.replyDelayMs}
+						range={REPLY_DELAY_RANGE}
+						label={m.settings_voice_reply_delay_label()}
+						onpick={(replyDelayMs) => settings.setVoice({ replyDelayMs })}
+					/>
 				</SettingRow>
 				<SettingRow
 					label={m.settings_voice_end_of_turn_label()}
 					help={m.settings_voice_end_of_turn_help()}
 					selfLabelled
 				>
-					<SegmentedControl
-						options={END_OF_TURN}
+					<SecondsSlider
+						value={settings.voice.endOfTurnMs}
+						range={END_OF_TURN_RANGE}
 						label={m.settings_voice_end_of_turn_label()}
-						bind:value={
-							() => String(settings.voice.endOfTurnMs),
-							(v) => settings.setVoice({ endOfTurnMs: Number(v) })
-						}
+						onpick={(endOfTurnMs) => settings.setVoice({ endOfTurnMs })}
 					/>
 				</SettingRow>
 				<SettingRow label={m.settings_voice_style_label()} help={m.settings_voice_style_help()} selfLabelled>

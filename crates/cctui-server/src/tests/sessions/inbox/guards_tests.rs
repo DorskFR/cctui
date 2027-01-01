@@ -98,6 +98,17 @@ async fn a_stuck_lane_notifies_once_per_spell() {
     add_overdue(&pool, lane, uid, 5).await;
     assert!(flag_stuck(&pool, Some(lane)).await.unwrap().is_empty(), "five minutes is not stuck");
 
+    let answer = add_overdue(&pool, lane, uid, 45).await;
+    sqlx::query(
+        "UPDATE inbox_events SET source = 'human', payload = '{\"origin\": \"user_action\"}' \
+         WHERE id = $1",
+    )
+    .bind(answer)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(flag_stuck(&pool, Some(lane)).await.unwrap().is_empty(), "the user knows of it");
+
     let old = add_overdue(&pool, lane, uid, 45).await;
     let notices = flag_stuck(&pool, Some(lane)).await.unwrap();
     assert_eq!(notices.len(), 1);

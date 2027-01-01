@@ -77,7 +77,7 @@ pub fn new_session_params(cwd: &Path, relay: Option<&AgentMcp>) -> Value {
 }
 
 fn mcp_servers(relay: Option<&AgentMcp>) -> Value {
-    Value::Array(relay.map(AgentMcp::acp_server).into_iter().collect())
+    Value::Array(relay.map(AgentMcp::acp_servers).unwrap_or_default())
 }
 
 /// `session/resume` or `session/load`: same body, re-declaring what

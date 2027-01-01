@@ -134,7 +134,7 @@ case, never a _no-`SESSION_ID`_ case.
 | `CONTEXT_PACK_TOKEN_FROM`      | —                                                                    | Name of an env var holding the pack-clone token, when it differs from the task identity's (e.g. the task identity can't read the pack repo). Resolved before the `GITHUB_TOKEN` fallbacks; keeps a specific identity name out of the image.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `GUARD_RULES_FILE`             | `/opt/context/guard-rules.md`                                        | Guard rules path; defaults into the fetched pack (the override/extend layer).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `GUARD_RULES_BASE`             | —                                                                    | Operator base guard-rules parsed **before** `GUARD_RULES_FILE`. When a pack ships `guard-rules.md`, the entrypoint moves any prior `GUARD_RULES_FILE` here so the pack reuses/extends/overrides it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `CCTUI_GUARD_CLAUDE` | off | Reserved like `CCTUI_GUARD_EXEC`: a dispatch env can't set it. `enforce` refuses Claude's tool calls that a step forbids; anything else only logs them (default) |
+| `CCTUI_GUARD_CLAUDE` | off | Reserved like `CCTUI_GUARD_EXEC`: a dispatch env can't set it. `enforce` refuses Claude's tool calls that a step forbids; anything else only logs them (default) The entrypoint writes it to `/var/run/workflow-guard/claude-mode`, which the agent can only read and the hook reads for each call: `watch` or `enforce` written there from outside the sandbox (`kubectl exec`) changes a running job at once |
 | `CCTUI_GUARD_EXEC`             | off                                                                  | `1` (exactly) makes `cctui-guard` authorise every `execve`/`execveat` of the agent tree (see "Exec interception" below). Any other value or unset: off, and the worker runs exactly as without it. Reserved: a dispatch env cannot set it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `CCTUI_LANDLOCK_STRICT`        | strict                                                               | `0` (exactly) lets the supervisor start when the kernel does not enforce Landlock, logging a `WARNING` from both the entrypoint and the supervisor; the agent then runs with seccomp + capability drop but **no filesystem confinement**. Any other value or unset: a kernel without Landlock refuses to start. Per profile or per docker dispatcher (`landlock_strict = false`). Reserved: a dispatch env cannot set it.                                                                                                                                                                                                                                                                                                       |
 | `CCTUI_PREFLIGHT_MODE`         | `enforce`, except `warn` under an explicit `WORKER_NET_MODE=forward` | Pre-flight isolation check mode: `enforce`, `warn` or `off` (see below). An unknown value enforces. Set by the kube dispatcher from `spec.preflight.mode`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
@@ -233,8 +233,9 @@ the worker container.
    `POST /api/v1/dispatch/redeem`. The server verifies the JWT itself against
    the issuer's JWKS (RS256 or ES256), then the audience, expiry, a lifetime of
    at most an hour, the namespace, and that the pod is `<job>-<5 chars>`, a pod
-   of the registered Job. One redeem per dispatch: a replay, or a pod of another
-   Job, is refused. The proxy keeps the machine key in memory.
+   of the registered Job. One pod per dispatch: any other pod is refused. The
+   same pod may ask again for two minutes, in case the answer was lost, but not
+   once the env below was read. The proxy keeps the machine key in memory.
 3. **Inject.** On connections to the server host the proxy replaces
    `Authorization: Bearer cctui-dispatch-placeholder-key` with the real key
    (other credentials, such as gateway session tokens, pass untouched), swaps
@@ -318,9 +319,14 @@ transitions) up to the server on registration and on every change; the webui
 header shows it and can request a move, which the server relays back down as
 a `POST /transition`. Beside the step stands what the guard does about the session's tools, going by the
 calls that reach it (`GET /calls`): *enforced*, *watched*, or *unchecked* when the session ran commands or
-changed files and the guard was not asked, or is no longer asked. Until the first such call it is *not known*. What was only watched is counted per step, tool and rule, and written into the
-transcript as a hidden `cctui/guard-watched` marker, without the calls themselves. The guard stays the only authority: cctui mirrors and
-asks, it never decides a step.
+changed files and the guard was not asked, or is no longer asked. Until the first such call it is *not known*. The calls are counted per step, and what a step
+refuses, or would refuse while it is only watched, also by the command's or tool's name, with the word its
+`[allowed]` list lacks. These counts go up with the step (`calls`) and are written into the transcript as a
+hidden `cctui/guard-watched` marker, from which `GET /sessions/{id}/guard` answers once the session is over;
+arguments are never kept. The same call refused three times in one step is said on the session's row and in
+the bell. The guard stays the only authority: cctui mirrors and
+asks, it never decides a step. If the guard ends before the job is done, the entrypoint stops the job and
+says so in its end reason.
 
 ### Exec interception (`CCTUI_GUARD_EXEC=1`)
 
@@ -371,7 +377,11 @@ Environment and flags:
 
 The guard runs as root outside the filtered tree (it is started before
 `cctui-supervisor`), so its own `[gate]` and `[llmjudge]` commands are not
-intercepted. Workspace binaries are withheld by Landlock, which grants no
+intercepted. They run the code of the task, so the guard starts them behind the
+agent's own sandbox (`--gate-wrapper`): uid 1000, no capabilities, the same
+Landlock paths (`CCTUI_WORKER_EXTRA_RO`/`_RW` included) and seccomp list, with the
+environment and the network of the step. A gate can therefore use what the agent
+can use, and nothing only root can. Workspace binaries are withheld by Landlock, which grants no
 `EXECUTE` access on the RW paths: there is no `noexec` mount and no mount or
 user namespace is needed. The guard needs the same pid namespace as the agent
 tree, because it reads `/proc/<pid>/mem` and duplicates the target's fd 2.
@@ -1174,7 +1184,8 @@ Synthesized failure (no valid `RESULT_FILE`):
 When the daemon wrote the `dispatch_done` marker (the session ended its turn) but no
 valid `RESULT_FILE` exists, the synthesized failure carries
 `"cause": "idle-without-result"` and `"error": "session ended its turn without writing a
-result"`. The work may be done, so callers check for its artifacts (a PR) before
+result"`, followed by `: worker exited (code N) without a valid result` when the guard had
+reported its exit. The work may be done, so callers check for its artifacts (a PR) before
 reporting nothing happened.
 
 Flows add their own fields on top (e.g. `review-pr` adds `review_id`, `verdicts`,
@@ -1278,7 +1289,9 @@ use a key of a user account.
 The first declared outcome of a dispatch is the one delivered; later
 declarations still update the session row. A worker lost before declaring one
 still gets the failure body `{ task_id, status: "failed", error }` from the
-death detector.
+death detector. A dispatch with neither `notify_url` nor `reply_url` tells its
+caller nothing: a lost worker shows only on its session and in the failed
+dispatches.
 
 A dispatch with a `reply_url` and no `notify_url` arms the death detector on
 `reply_url`: a worker lost before its exit trap (OOM kill, eviction, a pod that
@@ -1289,7 +1302,9 @@ delivery, since the worker may already have consumed it. Like `notify_url`, it
 must pass the outbound URL guard (`https`, public address); a `reply_url` that
 fails the guard leaves the dispatch with the worker's trap only. An operator
 opens single internal targets with `CCTUI_WEBHOOK_ALLOWED_HOSTS`, a
-comma-separated list of exact `host:port` entries, empty by default. In the UI, only a session whose newest outcome is `result`
+comma-separated list of exact `host:port` entries, empty by default. A public
+name that resolves to a private address inside the network needs an entry too;
+without one the server logs `refusing completion webhook` for each dispatch. In the UI, only a session whose newest outcome is `result`
 sits in Completed, and the headline shows on its row and in its drawer.
 
 ## Session timer (`CctuiTimer`)
@@ -1313,6 +1328,9 @@ models; each minus a two-minute margin):
 | ------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | under the TTL | `tick`  | the same session gets `[cctui keep-alive timer <at>] <prompt>` as its next turn at the due time. One pending tick per session: a new one replaces it.                                                                                                                                                                                                         |
 | past the TTL  | `event` | the prompt is queued as an inbox event (`source: timer`, `not_before` the due time) on the session's lane, or on its preset lane when a preset launched it, and the session is archived ten seconds later unless pinned. At the due time the lane delivers it like any inbox event: an archived session gets a follow-up session that inherits a brief of it. |
+
+When a person or another session archives a session, the wakes it set itself are
+cancelled with it, once the archive can no longer be undone.
 
 A session is not archived, neither for a timer nor for silence nor by "archive
 when done", while a scheduled message, another event of its own lane or a tick
@@ -1338,6 +1356,26 @@ person goes on with), and is told which
 running subagents it takes over; one that a preset
 launched keeps the limits and has the preset's settings, whatever `on_stale`
 says about the preset's next run.
+
+## Schedules (`CctuiSchedule`)
+
+`POST /api/v1/daemon/sessions/{id}/schedule` with a `ScheduleToolRequest`,
+answered with `{ text, item? }`; a refusal is an HTTP error. The tool belongs to
+the `automation` feature. The parameters are in the tool reference of the site.
+
+- A dispatched worker, a child (detached or not), a session started with a client
+  key, and a fork or follow-up of one of these may `list` and `show`, without
+  prompts. Anything else is a `403`.
+- `create`, `update`, `pause`, `resume` and `delete` write a row of
+  `schedule_proposals` that hangs on a "needs you" item. The answer route marks it
+  approved, for a person's plain "Approve" only. The delivery of that answer
+  applies it, once, whatever became of the session, and adds the result to the
+  message and to the item's note.
+- The permission mode, the hook rules and the auto mode rules of the session are
+  checked for the proposal and again when it applies. A schedule without a
+  permission mode counts as `yolo`.
+- `run_now` and `once` reserve a slot and a budget as `CctuiAgent` does. The slot
+  is free again when the session they started has ended.
 
 ## Inbox events
 
@@ -1374,6 +1412,9 @@ within the 30-day retention answers `deduplicated` with the first event's id
 and queues nothing. Other sources may omit it. The server mints its own for
 the events it writes: `<session>:<tool_use_id>` for timers, `<session>:outcome`
 for chains, the notification id for approvals.
+
+**Whose key.** `human` and `approval` stand for a person, so only a person's key
+may send them (`403`). A machine's key reaches only presets that run in `ask`.
 
 **`payload`.** Stored with the event and returned by `GET`, not shown to the
 agent: the agent reads `body`. A key named `env`, `secret(s)`, `token`,
@@ -1466,6 +1507,11 @@ named after its preset, so `label:<preset name>` lists the preset's history;
 `GET /inbox/events?lane=preset:<id>:default` lists its runs. Deleting a preset
 deletes its lanes and events and leaves the sessions it launched alone.
 
+Only a person's key writes presets and webhooks: a sign-in or the person's own
+API key. The keys of machines, dispatchers, workers, plugins and clients get a
+`403` there and keep reading and running presets as far as their scopes go. An
+agent proposes a schedule with [`CctuiSchedule`](#schedules-cctuischedule).
+
 ### Signed webhooks
 
 `POST /api/v1/hooks/{id}` takes a delivery from a third party (GitHub, n8n, a
@@ -1474,7 +1520,7 @@ so the URL and the secret can be pasted into another product's webhook form.
 
 A webhook is bound to a preset that has `external_sources` on, and is managed
 with `GET|POST /webhooks`, `GET|PUT|DELETE /webhooks/{id}` (`dispatch` scope
-to write). `POST /webhooks` and `POST /webhooks/{id}/secret` reply with the
+and a person's key to write). `POST /webhooks` and `POST /webhooks/{id}/secret` reply with the
 signing secret, once; it is stored sealed with the vault key.
 
 ```jsonc
@@ -1584,6 +1630,12 @@ still suspended, `deduplicated` carries
 `queue_position` too. `queue_position` counts the profile's suspended Jobs
 oldest first, the order they are resumed in.
 
+A worker whose pod no node has room for (the scheduler names memory, cpu or
+disk) waits the same way: its pod stays at the scheduler, its status is
+`queued` with what it waits for and since when, and the wait is not taken from
+its `timeout`. After 4 hours it fails with `no room for …` and its Job is
+deleted. A pod that is `Pending` for another reason fails after 300 s.
+
 A `409` means the `session_id` belongs to a session of another user.
 
 A `502` means nothing was placed: the dispatcher was offline or refused the
@@ -1592,6 +1644,14 @@ spec. A `504` means the dispatcher took the dispatch but did not answer within
 counted against the dispatch policy caps, and the dispatch record stays
 `pending`. Retry with the same `session_id`, which joins that run if it
 started (`deduplicated`) and starts it otherwise.
+
+A server that stops while it holds a dispatch for an absent dispatcher answers
+`502` at once: nothing was started. A dispatch still unanswered after 3 minutes,
+because the server or the dispatcher was replaced in between, is settled by
+asking the dispatcher: a worker it runs is followed like any other, one it does
+not run is recorded as failed, announced, and reported to the callback. Should its
+worker start after all, it is followed too: repeat a lost dispatch with the same
+`session_id`, and it joins that run.
 
 A dispatcher configured with `CCTUI_HTTP_DISPATCHERS` gets the key of the run in
 the `X-CCTUI-Dedup-Key` header: a hash, equal for every dispatch sent with the
@@ -1768,6 +1828,7 @@ Two parts, surfaced for the daemon to attach as session metadata:
     "seccomp_blocked": ["ptrace", "..."],
     "caps_dropped": true,
     "uid": 1000,
+    "signals_kept_inside": true,
     "ro_paths": ["/usr", "..."],
     "rw_paths": ["/tmp", "..."],
     "command": ["cctui-daemon", "run", "--no-auto-update"]
@@ -1776,7 +1837,9 @@ Two parts, surfaced for the daemon to attach as session metadata:
 
   `landlock` is `"unavailable"` when the kernel does not enforce the ruleset,
   which only happens under `CCTUI_LANDLOCK_STRICT=0`: `landlock_strict` records
-  whether an unenforced ruleset was fatal. `seccomp_blocked` lists the denied
+  whether an unenforced ruleset was fatal. `signals_kept_inside` needs Linux 6.12:
+  below it the supervisor warns, and refuses to start a non-root worker with
+  `CCTUI_GUARD_CLAUDE=enforce`. `seccomp_blocked` lists the denied
   syscalls: process debugging (`ptrace`, `process_vm_readv`/`writev`), uid/gid
   changes (a no-op to the worker id is allowed), mounts and root changes,
   kernel/module loading, namespaces (`unshare`, `setns`, `clone` with a
@@ -1892,7 +1955,7 @@ steps, each with a log line:
 | `WARM_REPO_DIR`                                    | overlayfs, else rsync                      | rsync                                                                                                                                                                                                       |
 | Context pack                                       | `/opt/context` re-created, `chown 0:0`     | emptied in place, stays worker-owned: only Landlock keeps it read-only                                                                                                                                      |
 | Pack home bind mounts (`/overlay`)                 | bind-mounted                               | skipped                                                                                                                                                                                                     |
-| `cctui-guard`                                      | runs as root                               | runs as uid 1000, the agent's uid                                                                                                                                                                           |
+| `cctui-guard`                                      | runs as root                               | runs as uid 1000, the agent's uid; Landlock keeps the agent's signals and writes away from it                                                                                                                                                                           |
 | Repo clone, pack clone, pre-flight probes          | dropped to uid 1000                        | run directly as uid 1000                                                                                                                                                                                    |
 
 ### Entrypoint internals
@@ -1911,7 +1974,10 @@ steps, each with a log line:
   registered once (crashed). A boot deadline fails the pod when the session
   never registers (e.g. `claude daemon run` crash-looping behind a network
   deny), and a result grace ends the wait when `RESULT_FILE` is valid but the
-  guard exit never arrives. The EXIT trap then POSTs the callback.
+  guard exit never arrives. After the guard's exit the pod stays until Claude Code has ended
+  its turn, so that its closing report arrives, for `WORKER_EXIT_GRACE_SECS` (default 60) at
+  most; other harnesses mark no end of a turn and are not waited for. The EXIT trap then POSTs
+  the callback.
 - **Liveness probe.** It lists `GET /api/v1/sessions` (scoped to the key's
   owner; a session-bound worker key sees only its own session) rather than
   `GET /sessions/{id}`, whose owner check rejects a machine-key principal. Full
@@ -2496,7 +2562,7 @@ writable by the session:
   ceiling, 16 children, 3 generations below the root and a $400 budget across
   the whole tree. A session launched on the user's own machine is trusted to
   spawn there; send an explicit capability to narrow it. An admin tunes the
-  last three in Settings > Instance > CctuiAgent limits, seeded by
+  last three in Settings > Instance > Sessions that start others, seeded by
   `CCTUI_SPAWN_MAX_CHILDREN`, `CCTUI_SPAWN_MAX_DEPTH` and
   `CCTUI_SPAWN_MAX_TREE_BUDGET_USD` (a saved value wins over env, env over the
   built-in default).

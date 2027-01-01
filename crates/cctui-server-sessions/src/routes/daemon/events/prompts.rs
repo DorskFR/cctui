@@ -1,9 +1,9 @@
-use cctui_proto::adapter::{AdapterEvent, WORKSPACE_TRUST_TOOL};
+use cctui_proto::adapter::{AdapterCommand, AdapterEvent, WORKSPACE_TRUST_TOOL};
 use cctui_proto::features::Feature;
 use cctui_proto::ws::ServerEvent;
 
 use crate::context::SessionsContext;
-use crate::open_prompts::{raise, settle};
+use crate::open_prompts::{raise, settle, settle_all_but};
 use crate::routes::daemon::bumps::Bumps;
 
 /// auto-approve is scoped to tool-use permissions. `ExitPlanMode` and
@@ -37,6 +37,42 @@ pub async fn auto_approve_on<S: SessionsContext>(state: &S, session_id: &str) ->
     }
 }
 
+/// Whether accepting the dialog covers the named folder and nothing beyond it:
+/// all a client key's owner agreed to. A repository counts when the daemon says
+/// that the folder is its root.
+///
+/// A daemon that does not say what it covers is of a time when it recognised
+/// only the question about a single folder.
+fn covers_no_more(input: &serde_json::Value) -> bool {
+    let Some(covers) = input.get("covers") else { return true };
+    match covers.as_str() {
+        Some("folder") => true,
+        Some("repository") => input.get("root").and_then(serde_json::Value::as_bool) == Some(true),
+        _ => false,
+    }
+}
+
+/// Whether the trust dialog of `session_id` asks for the very folder the client
+/// key that started it is bound to: its owner trusted that one by making the
+/// key. Not readable counts as no, so a person is asked.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+async fn client_folder<S: SessionsContext>(
+    state: &S,
+    session_id: &str,
+    input: &serde_json::Value,
+) -> bool {
+    let Some(folder) = input.get("cwd").and_then(serde_json::Value::as_str) else { return false };
+    if !covers_no_more(input) {
+        return false;
+    }
+    cctui_server_kernel::store::client_keys::trusts_folder(state.pool(), session_id, folder)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(%session_id, error = %e, "the client key's folder is not readable");
+            false
+        })
+}
+
 /// Permission, question and plan prompts: parked for clients and broadcast live.
 pub(super) async fn on_prompt_event<S: SessionsContext>(
     state: &S,
@@ -62,7 +98,10 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
             .await;
             bumps.heartbeat(&local_id);
         }
-        AdapterEvent::AskQuestion { local_id, question, questions, preamble } => {
+        AdapterEvent::HookAsks { local_id, request_ids } => {
+            settle_all_but(state, &local_id, &request_ids).await;
+        }
+        AdapterEvent::AskQuestion { local_id, question, questions, preamble, prompt_id } => {
             // Live AskUserQuestion: broadcast the pending question so
             // clients render an inline prompt immediately. Ephemeral — not
             // persisted as a stream_event; the full structured tool call still
@@ -73,21 +112,24 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
             // broadcast still learns the open prompt — the broadcast alone was
             // lost forever if nobody was listening at that instant.
             let session_id = local_id.clone();
-            raise(state, ServerEvent::AskQuestion { session_id, question, questions, preamble })
-                .await;
+            raise(
+                state,
+                ServerEvent::AskQuestion { session_id, question, questions, preamble, prompt_id },
+            )
+            .await;
             bumps.heartbeat(&local_id);
         }
         AdapterEvent::AskResolved { local_id } => {
             settle(state, ServerEvent::AskResolved { session_id: local_id.clone() }).await;
             bumps.heartbeat(&local_id);
         }
-        AdapterEvent::PlanRequest { local_id, plan, preamble } => {
+        AdapterEvent::PlanRequest { local_id, plan, preamble, prompt_id } => {
             // Live ExitPlanMode plan-approval prompt: park it
             // authoritatively (so a (re)subscribing client still learns it) and
             // broadcast so clients render the live Plan card. Mirrors the
             // AskQuestion path; ephemeral, not persisted as a stream_event.
             let session_id = local_id.clone();
-            raise(state, ServerEvent::PlanRequest { session_id, plan, preamble }).await;
+            raise(state, ServerEvent::PlanRequest { session_id, plan, preamble, prompt_id }).await;
             bumps.heartbeat(&local_id);
         }
         AdapterEvent::PlanResolved { local_id } => {
@@ -136,6 +178,24 @@ pub async fn on_permission_request<S: SessionsContext>(
             "skipping auto-approve for plan/ask/trust decision prompt"
         );
     }
+    if tool == WORKSPACE_TRUST_TOOL && client_folder(state, &local_id, &input).await {
+        let answered = crate::bus::dispatch(
+            state,
+            &local_id,
+            AdapterCommand::PermissionResponse {
+                local_id: local_id.clone(),
+                request_id: request_id.clone(),
+                allow: true,
+                option_id: None,
+            },
+        )
+        .await;
+        if answered.is_ok() {
+            tracing::info!(session_id = %local_id, "the folder of a client key is trusted");
+            bumps.heartbeat(&local_id);
+            return;
+        }
+    }
     if should_auto_approve(&tool, auto_approve_enabled) {
         tracing::info!(
             session_id = %local_id,
@@ -146,7 +206,7 @@ pub async fn on_permission_request<S: SessionsContext>(
         let _ = crate::bus::dispatch(
             state,
             &local_id,
-            cctui_proto::adapter::AdapterCommand::PermissionResponse {
+            AdapterCommand::PermissionResponse {
                 local_id: local_id.clone(),
                 request_id: request_id.clone(),
                 allow: true,

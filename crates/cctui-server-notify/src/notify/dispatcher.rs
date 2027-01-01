@@ -1,3 +1,4 @@
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use cctui_proto::backoff::Backoff;
@@ -13,6 +14,7 @@ use super::prompts::{PromptAnswer, PromptPush, headline};
 use super::store::{Edge, UPDATE_THROTTLE_SECS, priority_for_severity, transition};
 use super::tokens;
 use cctui_server_kernel::config::Config;
+use cctui_server_kernel::crypto::redact::{self, CompiledPatterns};
 
 const CLAIM_LEASE_SECS: i64 = 300;
 const SWEEP_LIMIT: usize = 50;
@@ -49,9 +51,13 @@ const CLAIM_SQL: &str = "\
            c.provider_ref, c.next_attempt_at AS lease, c.claim_token, n.title, n.body, \
            n.kind, n.severity, n.tags, n.actions, n.session_id, n.repeat_count, n.subject_kind, \
            n.subject_id, n.anchor_seq, \
-           e.config AS endpoint_config, e.enabled AS endpoint_enabled \
+           e.config AS endpoint_config, e.enabled AS endpoint_enabled, \
+           COALESCE(NULLIF(s.session_name, ''), \
+                    NULLIF(regexp_replace(rtrim(s.working_dir, '/'), '^.*/', ''), ''), \
+                    left(s.id, 8)) AS session_label \
     FROM claimed c \
     JOIN notifications n ON n.id = c.notification_id \
+    LEFT JOIN sessions s ON s.id = n.session_id \
     LEFT JOIN notification_endpoints e ON e.id = c.endpoint_id";
 
 #[derive(Debug, sqlx::FromRow)]
@@ -79,14 +85,29 @@ struct Due {
     anchor_seq: Option<i64>,
     endpoint_config: Option<serde_json::Value>,
     endpoint_enabled: Option<bool>,
+    session_label: Option<String>,
 }
 
 impl Due {
+    /// A notice that asks for the user, on the server's own ntfy topic. Whoever else has a login
+    /// for that topic reads along: no text of an agent there, and no button that acts.
+    fn in_brief(&self) -> bool {
+        use super::kind::{APPROVAL, NEEDS_INPUT, USER_ACTION};
+        self.channel == super::ntfy_channel::ID
+            && [APPROVAL, NEEDS_INPUT, USER_ACTION].contains(&self.kind.as_str())
+            && self.endpoint_config.as_ref().is_some_and(|c| c["source"] == "env")
+    }
+
     fn rendered(&self) -> Rendered {
+        let brief = self.in_brief();
         Rendered {
             delivery_id: self.id,
-            title: self.title.clone(),
-            body: self.body.clone(),
+            title: if brief { without_secrets(&self.title) } else { self.title.clone() },
+            body: if brief {
+                Some(where_to(self.session_label.as_deref()))
+            } else {
+                self.body.clone()
+            },
             priority: priority_for_severity(&self.severity),
             tags: self.tags.clone(),
             link: None,
@@ -129,6 +150,25 @@ impl Due {
     fn provider_ref(&self) -> Option<ProviderRef> {
         self.provider_ref.clone().map(ProviderRef)
     }
+}
+
+/// The second line of a brief notice: a phone cuts the title after a few words. Never empty,
+/// ntfy would write "triggered".
+fn where_to(session: Option<&str>) -> String {
+    session.map_or_else(
+        || "Tap to open cctui.".to_owned(),
+        |name| format!("{}\nTap to open the session.", without_secrets(name)),
+    )
+}
+
+/// A title may hold what an agent wrote.
+fn without_secrets(title: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    static PATTERNS: LazyLock<CompiledPatterns> =
+        LazyLock::new(|| redact::compile(true, &[], &cctui_server_kernel::crypto::vault_key()));
+    let mut text = serde_json::Value::String(redact::mask_user_spans(title).into_owned());
+    redact::redact_json(&mut text, &PATTERNS);
+    text.as_str().unwrap_or_default().chars().take(MAX_CHARS).collect()
 }
 
 #[derive(Debug)]
@@ -281,7 +321,7 @@ async fn render(pool: &PgPool, config: &Config, caps: Capabilities, row: &Due) -
     if !links_only {
         n.buttons.push(Button { label: "Open".into(), url: link, press: Press::Open });
     }
-    if !caps.needs_token {
+    if !caps.needs_token || row.in_brief() {
         return n;
     }
     let lifetime = chrono::Duration::hours(tokens::MAX_LIFETIME_HOURS.into());

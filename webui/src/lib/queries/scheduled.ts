@@ -68,8 +68,8 @@ export const useScheduledActions = (sessionId: () => string) => {
     }
   };
   return {
-    schedule: (content: string, at: Date) =>
-      run(scheduledEndpoints.schedule(sessionId(), content, at)),
+    schedule: (content: string, at: Date, to = sessionId()) =>
+      run(scheduledEndpoints.schedule(to, content, at)),
     update: (id: string, patch: { body?: string; deliver_at?: string }) =>
       run(scheduledEndpoints.update(sessionId(), id, patch)),
     cancel: (id: string) => run(scheduledEndpoints.cancel(sessionId(), id)),

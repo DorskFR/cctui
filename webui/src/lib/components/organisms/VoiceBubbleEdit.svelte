@@ -40,8 +40,9 @@
 	let head = $state<HTMLElement>();
 	const others = $derived(settings.voice.sessions.filter((s) => s.id !== id).map((s) => s.name));
 	const issue = $derived(name.trim() === call.name ? null : nameIssue(name, others));
-	const own = $derived(sessionVoices.own(id));
-	const speed = $derived(sessionVoices.override(id)?.speed ?? null);
+	const spoken = $derived(sessionVoices.resolve(id));
+	const own = $derived(spoken.voice ?? undefined);
+	const speed = $derived(spoken.speed);
 	const account = $derived(settings.voice.voice || config.data?.tts_voice || '');
 
 	function save() {

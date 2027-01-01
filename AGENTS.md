@@ -5,6 +5,53 @@ Guidance for agents and contributors working in this repository.
 See [DESIGN.md](./DESIGN.md) for the webui design conventions (Svelte 5,
 Tsumikit, atomic design).
 
+## Decisions of the owner
+
+These hold until the owner says otherwise. A ticket that asks for the opposite is
+wrong: say so and ask, don't build it.
+
+- **The Sessions page shows sessions only.** No failure lists, no cards, no
+  notices above, between or below them; what a session needs stands on its own
+  row, everything else goes into the bell. See DESIGN.md, "The Sessions page
+  shows sessions only". (CCT-1958, CCT-2379, CCT-2654)
+- **Look at what exists first.** No new tabs or segmented switchers, no labelled
+  buttons for rare things. (CCT-2380)
+- **Lists have low rows**: title on one line, text on one line, actions as text
+  links or small icons and only where they apply. (CCT-2380)
+- **A compact session row stays one row.** Short of room, the less important goes
+  first: context, tokens, model. (CCT-1951)
+- **No room badge** in the title line, the session list or the phone's second
+  line. (CCT-2441)
+- **The dotted underline of times stays as it is.** (CCT-2086)
+- **Message actions show on hover, not behind a menu.** (CCT-2086)
+- **The header keeps the theme and font pickers and the bell**; Settings are in
+  the user menu. (CCT-2086, CCT-2089, CCT-2375)
+- **The header of an open session keeps only Stop and Archive**: no font size and no
+  search button. (CCT-2086)
+- **Section controls of the session list are always visible**, not only on hover.
+  (CCT-2087)
+- **Sessions come as List or Cards.** Tiles stay removed. (CCT-2374)
+- **A new version is an arrow on the logo**, not a pill. (CCT-2392)
+- **The voice menu stays one plain block**, without headings or explanations, and
+  without an echo-cancelling row. (CCT-2421)
+- **The help of a setting is never cut.** All of it stands under the label, on every
+  settings page and at every width. (CCT-2698)
+- **A number is set on a slider with steps**, its value beside it, not on a few
+  buttons to choose from. (CCT-2698)
+- **During a call the message field stays one line, and typing and pasting always
+  work.** (CCT-2596, CCT-2626)
+- **What works keeps its look.** No part of a page is restyled unless the owner
+  asked for it or it is broken, not in a design pass, an audit or a kit update
+  either. A touch area may grow, the drawn size stays. A change that makes
+  something look different that nobody complained about needs a before and after
+  picture before the merge.
+- **The worker guard only watches Claude; every other agent it refuses.** Strict
+  for Claude stays opt-in, switched on per profile. The others (Codex, OpenCode
+  and the ACP agents) have no watch mode. (CCT-2608)
+
+A decision heard in a ticket or a conversation is added here in the same change
+that follows it.
+
 If a command fails with `Permission denied`, run `cctui-guard why` to see the
 reason, the current workflow step and the capabilities it grants. Do not retry
 the command another way: move to the step that grants the capability, or report
@@ -190,7 +237,9 @@ bumps for a separate follow-up — they belong in the same change as the code.
 - Code changes go through a **branch → PR**, and the **version bump lives in the
   same PR** as the change — not a separate one.
 - Keep PRs focused; reference the relevant ticket in the title where applicable.
-- Let the pre-commit hooks (lefthook) run fmt / check / clippy / lint.
+- The git hooks are listed in `kihon.toml` and run by
+  [kihon](https://github.com/DorskFR/kihon): formats, lint, private names, migrations.
+  Clippy and tests run in CI. `kihon check` runs the push checks without a push.
 - Test fixtures use neutral names such as acme/widgets and /home/alice; a local
   pre-commit check rejects known private names.
 

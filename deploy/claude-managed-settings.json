@@ -1,0 +1,24 @@
+{
+  "disableAllHooks": false,
+  "env": {
+    "BASH_ENV": "",
+    "CLAUDE_CODE_SHELL_PREFIX": "",
+    "ENV": "",
+    "LD_LIBRARY_PATH": "",
+    "LD_PRELOAD": ""
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/share/cctui/guard-shims/claude/pretool.sh managed",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -116,9 +116,10 @@ fn install_error(e: InstallError) -> ApiErr {
         InstallError::Archive(ArchiveError::TooLarge | ArchiveError::ExtractedTooLarge) => {
             err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string())
         }
-        InstallError::Archive(_) | InstallError::Url(_) | InstallError::Fetch(_) => {
-            err(StatusCode::BAD_REQUEST, e.to_string())
-        }
+        InstallError::Archive(_)
+        | InstallError::Url(_)
+        | InstallError::Fetch(_)
+        | InstallError::BecomesLent(_) => err(StatusCode::BAD_REQUEST, e.to_string()),
         InstallError::Db(e) => db_err(&e),
     }
 }
@@ -159,6 +160,29 @@ async fn archive_bytes(state: &impl ExtrasContext, req: Request) -> Result<Vec<u
     }
 }
 
+const PAGE_CODE: &str = "an app on a computer can be lent here, and this plugin runs code in the page of \
+     the person who lends it: sign in to cctui in the browser with your passkey and do it there. \
+     A key alone is not enough";
+const LENDS: &str = "with this plugin the rules go that keep a lent computer safe: sign in to cctui in the \
+     browser with your passkey and do it there. Switching it off is free";
+
+/// Whether `id` is the plugin of an app that can be lent, switched on or not.
+fn lends(state: &impl ExtrasContext, id: &str) -> bool {
+    let all = state.plugins().all_admin();
+    all.iter().any(|p| p.manifest.id == id && p.manifest.lend.is_some())
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+async fn only_in_a_browser(
+    state: &impl ExtrasContext,
+    ctx: &AuthContext,
+    otherwise: &str,
+) -> Result<(), ApiErr> {
+    let by = cctui_server_kernel::step_up::in_browser(state.pool(), ctx.key_id).await;
+    let why = by.map_err(|e| db_err(&e))?.refusal(otherwise);
+    why.map_or(Ok(()), |why| Err(err(StatusCode::FORBIDDEN, why)))
+}
+
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
 pub async fn install<S: ExtrasContext>(
     State(state): State<S>,
@@ -167,11 +191,22 @@ pub async fn install<S: ExtrasContext>(
 ) -> Result<Json<AdminPluginInfo>, ApiErr> {
     ctx.requires(Scope::Admin).map_err(|s| err(s, "admin only"))?;
     let bytes = archive_bytes(&state, req).await?;
+    plugin_store::sync_or_warn(state.pool(), state.plugins(), &state).await;
+    if state.plugins().lends() {
+        let read = crate::plugin_archive::load_archive(&bytes, false);
+        let new = read.map_err(|e| install_error(e.into()))?.manifest;
+        if new.lend.is_none() && lends(&state, &new.id) {
+            only_in_a_browser(&state, &ctx, LENDS).await?;
+        } else if new.runs_code() {
+            only_in_a_browser(&state, &ctx, PAGE_CODE).await?;
+        }
+    }
     let plugin =
         plugin_store::install(state.pool(), state.plugins(), &bytes, Some(ctx.user_id), &state)
             .await
             .map_err(install_error)?;
     tracing::info!(id = %plugin.manifest.id, version = %plugin.manifest.version, "plugin installed");
+    state.plugin_changed(&plugin.manifest.id);
     crate::plugin_host_token::reconcile_plugin(
         state.pool(),
         state.auth_config(),
@@ -199,9 +234,16 @@ pub async fn set_enabled<S: ExtrasContext>(
     Json(body): Json<PluginEnableRequest>,
 ) -> Result<Json<AdminPluginInfo>, ApiErr> {
     ctx.requires(Scope::Admin).map_err(|s| err(s, "admin only"))?;
+    if body.enabled {
+        plugin_store::sync_or_warn(state.pool(), state.plugins(), &state).await;
+        if state.plugins().page_code().contains(&id) {
+            only_in_a_browser(&state, &ctx, PAGE_CODE).await?;
+        }
+    }
     let known = plugin_store::set_enabled(state.pool(), state.plugins(), &id, body.enabled)
         .await
         .map_err(|e| db_err(&e))?;
+    state.plugin_changed(&id);
     if known && !body.enabled {
         crate::plugin_host_token::revoke_for_all(state.pool(), state.auth_config(), &id)
             .await
@@ -231,10 +273,15 @@ pub async fn uninstall<S: ExtrasContext>(
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiErr> {
     ctx.requires(Scope::Admin).map_err(|s| err(s, "admin only"))?;
+    plugin_store::sync_or_warn(state.pool(), state.plugins(), &state).await;
+    if lends(&state, &id) {
+        only_in_a_browser(&state, &ctx, LENDS).await?;
+    }
     if plugin_store::uninstall(state.pool(), state.plugins(), &id, &state)
         .await
         .map_err(|e| db_err(&e))?
     {
+        state.plugin_changed(&id);
         crate::plugin_host_token::revoke_for_all(state.pool(), state.auth_config(), &id)
             .await
             .map_err(|e| db_err(&e))?;
@@ -294,6 +341,10 @@ pub async fn put_settings<S: ExtrasContext>(
 ) -> Result<Json<PluginInstanceSettings>, ApiErr> {
     ctx.requires(Scope::Admin).map_err(|s| err(s, "admin only"))?;
     let plugin = plugin_by_id(&state, &id).await?;
+    // Another server behind it is as good as other code.
+    if state.plugins().page_code().contains(&id) && plugin.manifest.backend.is_some() {
+        only_in_a_browser(&state, &ctx, PAGE_CODE).await?;
+    }
     plugin_settings::write(state.pool(), &plugin.manifest, &body.values).await.map_err(
         |e| match e {
             plugin_settings::SettingsError::Db(e) => db_err(&e),

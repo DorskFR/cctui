@@ -92,6 +92,48 @@ describe('GuardStepChip', () => {
 		expect(exited.querySelector('.tools')).toBeNull();
 	});
 
+	it('opens the list of refused calls, and is unchanged without any', () => {
+		const onrefusals = vi.fn();
+		const plain = open({ step: step({ tools: 'watches' }), onrefusals });
+		expect(plain.querySelector('button')).toBeNull();
+		expect(text(plain.querySelector('.tools')!)).toBe('watched');
+		unmount(comp!);
+		document.body.innerHTML = '';
+
+		const counts = (binds: boolean, refused: number) => ({
+			calls: { binds, steps: [{ step: 1, title: '', allowed: '', judged: 30, refused }], refused: [] }
+		});
+		expect(text(open({ step: step(counts(true, 0)), onrefusals }))).toBe('⛨ Step 2 · Implement');
+		unmount(comp!);
+		document.body.innerHTML = '';
+		const watched = open({ step: step(counts(false, 21)), onrefusals });
+		expect(text(watched.querySelector('.tools')!)).toBe('21 would be refused');
+		watched.querySelector('button')!.click();
+		expect(onrefusals).toHaveBeenCalledOnce();
+		unmount(comp!);
+		document.body.innerHTML = '';
+		const ended = open({ step: step({ step: -1, ...counts(true, 2) }), onrefusals });
+		expect(text(ended.querySelector('.tools')!)).toBe('2 refused');
+	});
+
+	it('is short where there is no room, and always opens the rest', () => {
+		const onrefusals = vi.fn();
+		const props = { compact: true, ontransition: vi.fn(), onrefusals };
+		const root = open({ step: step({ tools: 'watches' }), ...props });
+		expect(text(root)).toBe('⛨ 2');
+		expect(root.querySelector('select')).toBeNull();
+		root.querySelector('button')!.click();
+		expect(onrefusals).toHaveBeenCalledOnce();
+		unmount(comp!);
+		document.body.innerHTML = '';
+		const calls = { binds: false, steps: [{ step: 1, title: '', allowed: '', judged: 30, refused: 21 }], refused: [] };
+		const counted = open({ step: step({ tools: 'watches', calls }), ...props });
+		expect(text(counted)).toBe('⛨ 2 21');
+		expect(counted.querySelector('button')?.getAttribute('aria-label')).toBe(
+			'Step 2 · Implement, watched, 21 would be refused'
+		);
+	});
+
 	it('names an untitled step by number alone', () => {
 		const root = open({ step: step({ title: '' }) });
 		expect(text(root.querySelector('.label')!)).toBe('⛨ Step 2');

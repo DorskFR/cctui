@@ -53,8 +53,9 @@ pub enum DispatchError {
 #[derive(Debug, Clone)]
 pub enum HandleStatus {
     Running,
-    /// Created but held back by the dispatcher's concurrency cap.
-    Queued,
+    /// Created but held back: by the dispatcher's concurrency cap, or for what
+    /// the text names.
+    Queued(Option<String>),
     Complete,
     /// Carries the dispatcher's human reason, surfaced in the webhook `error`.
     Failed(Option<String>),

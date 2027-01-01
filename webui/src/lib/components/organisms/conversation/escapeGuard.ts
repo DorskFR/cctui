@@ -10,3 +10,9 @@ export function guardEscape(e: KeyboardEvent): void {
 		e.preventDefault();
 	}
 }
+
+/** Escape closes the open menu and nothing behind it. The backdrop goes by the
+ *  focus, which stays on the menu's button. The browser closes the menu. */
+export function keepForMenu(e: KeyboardEvent): void {
+	if (e.key === 'Escape' && document.querySelector('[popover]:not([popover="manual"]):popover-open')) e.stopPropagation();
+}

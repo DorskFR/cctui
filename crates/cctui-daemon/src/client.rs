@@ -87,6 +87,23 @@ impl std::fmt::Display for LimitsUnavailable {
 
 impl std::error::Error for LimitsUnavailable {}
 
+/// Longest silence in the middle of a file before it counts as broken off.
+const FILE_SILENCE: std::time::Duration = std::time::Duration::from_mins(1);
+/// Longest a single file may take however steadily it arrives.
+const FILE_TIMEOUT: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// The server does not hand out a file, and asking again changes nothing.
+#[derive(Debug)]
+pub struct FileRefused(pub reqwest::StatusCode);
+
+impl std::fmt::Display for FileRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server refused it ({})", self.0)
+    }
+}
+
+impl std::error::Error for FileRefused {}
+
 /// Bounds every server call so a stalled server or network fails the call
 /// instead of parking its caller forever (a launch would never be accepted or
 /// refused).
@@ -497,6 +514,18 @@ impl ServerClient {
         answer(resp, "timer not set").await
     }
 
+    /// Relay one `CctuiSchedule` call; the server acts as the session's owner.
+    pub async fn schedule_call(
+        &self,
+        machine_key: &str,
+        session_id: &str,
+        req: &cctui_proto::api::presets::ScheduleToolRequest,
+    ) -> anyhow::Result<cctui_proto::api::presets::ScheduleToolResponse> {
+        let url = self.session_url(session_id, "schedule");
+        let resp = self.http.post(&url).bearer_auth(machine_key).json(req).send().await?;
+        answer(resp, "schedules unavailable").await
+    }
+
     /// A refused declaration is `DeclareOutcomeResult::error`, not an HTTP failure.
     pub async fn outcome_call(
         &self,
@@ -591,6 +620,50 @@ impl ServerClient {
         let resp = req.send().await?;
         accepted(resp, "put_blob failed").await?;
         self.counters.add(Subsystem::BlobPut, len);
+        Ok(())
+    }
+
+    /// Writes a stored file of a session to `path` while it arrives, and checks
+    /// it against its hash.
+    pub async fn fetch_file(
+        &self,
+        machine_key: &str,
+        blob: &cctui_proto::adapter::BlobRef,
+        path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        use sha2::Digest as _;
+        use tokio::io::AsyncWriteExt as _;
+        let base = self.base_url();
+        let url = format!("{base}/api/v1/daemon/sessions/{}/blobs/{}", blob.session, blob.hash);
+        let mut resp =
+            self.http.get(&url).bearer_auth(machine_key).timeout(FILE_TIMEOUT).send().await?;
+        let status = resp.status();
+        if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(FileRefused(status).into());
+        }
+        anyhow::ensure!(status.is_success(), "the server answered {status}");
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(path).await?;
+        let mut hash = sha2::Sha256::new();
+        let mut arrived = 0;
+        while let Some(chunk) = tokio::time::timeout(FILE_SILENCE, resp.chunk())
+            .await
+            .map_err(|_| anyhow::anyhow!("nothing arrived for {} s", FILE_SILENCE.as_secs()))??
+        {
+            arrived += chunk.len() as u64;
+            anyhow::ensure!(arrived <= blob.size, "it is larger than announced");
+            hash.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        file.sync_all().await?;
+        anyhow::ensure!(
+            arrived == blob.size && hex::encode(hash.finalize()) == blob.hash,
+            "it arrived damaged ({arrived} of {} bytes)",
+            blob.size
+        );
         Ok(())
     }
 
@@ -778,6 +851,32 @@ mod tests {
         drop(dead);
         assert!(race_connect(vec![refused], std::time::Duration::from_millis(10)).await.is_err());
         assert!(race_connect(Vec::new(), std::time::Duration::from_millis(10)).await.is_err());
+    }
+
+    /// What the server may put into one frame. The connection of a machine ends
+    /// with a larger one, for all its sessions.
+    #[tokio::test]
+    async fn a_frame_over_sixteen_mib_ends_the_connection() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        const MB: usize = 1024 * 1024;
+        let in_base64 = |files: usize| files.div_ceil(3) * 4;
+        let passes = async |bytes: usize| {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+                let _ = ws.send(Message::Text("x".repeat(bytes).into())).await;
+                let _ = ws.next().await;
+            });
+            let mut ws = connect_ws(daemon_ws_request(&url, "k").unwrap()).await.unwrap();
+            ws.next().await.unwrap().is_ok()
+        };
+        assert!(passes(in_base64(11 * MB) + MB).await, "11 MB of files beside 1 MB of text");
+        assert!(passes(in_base64(12_058_624) + 600_000).await, "11.5 MB and 0.6 MB of text");
+        assert!(!passes(in_base64(12_058_624) + 700_000).await, "11.5 MB and 0.7 MB of text");
+        assert!(!passes(in_base64(20 * MB)).await, "20 MB of files");
     }
 
     async fn serve_put(status: &'static str) -> String {

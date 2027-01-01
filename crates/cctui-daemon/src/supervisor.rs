@@ -66,6 +66,10 @@ const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 /// compresses far better. Heartbeats and control frames bypass it.
 const BATCH_WINDOW: Duration = Duration::from_millis(250);
 
+/// The same with words of the conversation in it, which somebody waits for: long enough for what
+/// was read together.
+const WORDS_WINDOW: Duration = Duration::from_millis(10);
+
 /// Flush the batch early once the buffered (uncompressed) bytes reach this, so a
 /// burst doesn't grow the pre-compression buffer unbounded.
 const BATCH_MAX_BYTES: usize = 1024 * 1024;
@@ -135,7 +139,32 @@ fn reject_command(
     answer_command(adapter_id, command_id, Some(error), event_tx, frame_up_tx);
 }
 
-/// The answer to a reply that was here before; its result may have been lost
+fn not_fetched(
+    frame: DaemonFrameDown,
+    error: String,
+    event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+    frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+) {
+    match frame {
+        DaemonFrameDown::StageFiles { request_id, .. } => send_reply(
+            frame_up_tx,
+            DaemonFrameUp::StageFilesResult {
+                request_id,
+                ok: false,
+                paths: Vec::new(),
+                error: Some(error),
+            },
+        ),
+        DaemonFrameDown::Command { adapter_id, command, .. } => {
+            if let Some(command_id) = command.command_id() {
+                reject_command(adapter_id, command_id, error, event_tx, frame_up_tx);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The answer to a reply or a start that was here before; its result may have been lost
 /// with the link.
 fn answer_repeat(
     adapter_id: String,
@@ -145,7 +174,7 @@ fn answer_repeat(
     frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
 ) {
     use crate::replyledger::Repeat;
-    tracing::info!(%adapter_id, %command_id, ?repeat, "reply was here before; not given again");
+    tracing::info!(%adapter_id, %command_id, ?repeat, "command was here before; not given again");
     let error = match repeat {
         Repeat::Working => {
             if let Some(held) = crate::replyledger::still_held(command_id) {
@@ -350,11 +379,16 @@ impl EventBatch {
 
     fn push_event(&mut self, adapter_id: String, event: AdapterEvent) -> serde_json::Result<()> {
         let content = is_content(&event);
+        let words = matches!(event, AdapterEvent::Message { .. });
         if let Some(frame) = encode_event(adapter_id, event, harness_models_supported())? {
             if content {
                 self.content.push(frame.clone());
             }
             self.push(frame);
+            if words {
+                let soon = tokio::time::Instant::now() + WORDS_WINDOW;
+                self.deadline = self.deadline.map(|due| due.min(soon));
+            }
         }
         Ok(())
     }
@@ -395,6 +429,10 @@ pub struct Supervisor {
     /// Per-content-hash give-up tracker: size/attempts caps + tombstones so a
     /// poison transfer can't wedge the pipeline.
     guard: std::sync::Mutex<SendGuard>,
+    /// Frames whose files have been fetched, back on their way. They outlive the
+    /// connection that brought them.
+    fetched_tx: mpsc::UnboundedSender<DaemonFrameDown>,
+    fetched_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<DaemonFrameDown>>,
     /// Per-subsystem byte counters, shared with the HTTP client.
     counters: BandwidthCounters,
     /// Host CPU / memory / disk sampler for the heartbeat's `resources` block.
@@ -476,7 +514,10 @@ impl Supervisor {
         factories: Vec<Box<dyn AdapterFactory>>,
     ) -> Self {
         let counters = client.counters();
+        let (fetched_tx, fetched_rx) = mpsc::unbounded_channel();
         Self {
+            fetched_tx,
+            fetched_rx: tokio::sync::Mutex::new(fetched_rx),
             client,
             machine_key,
             factories,
@@ -516,6 +557,7 @@ impl Supervisor {
                 }
             });
         }
+        crate::adapters::uploads::fetch::clear_incoming();
         crate::configsweep::spawn_loop(shutdown.clone());
         crate::toolblock_followup::start(
             self.client.clone(),
@@ -595,8 +637,8 @@ impl Supervisor {
 
         let mut ping = tokio::time::interval(self.ping_interval);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Discard the immediate first tick — we just connected.
-        ping.tick().await;
+        // The first tick is due at once: the server learns what this daemon can do, and forgets
+        // what the one before it could.
         let mut report_changes = crate::harness_update::changes();
 
         // Last time we heard *anything* from the server (text frame or the
@@ -639,6 +681,10 @@ impl Supervisor {
                                 self.handle_frames(frames, running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
                             }
                         }
+                    }
+                    Some(frame) = self.next_fetched() => {
+                        // Not through `handle_frames`: it would be its own repeat there.
+                        self.handle_frame(frame, running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
                     }
                     () = wait_deadline(hold.deadline()) => {
                         self.handle_frames(hold.release(), running, event_tx, &frame_up_tx, &mut scrub, &shutdown).await;
@@ -710,6 +756,51 @@ impl Supervisor {
         batch.restore(unconfirmed);
         self.park_connection(active, batch);
         outcome
+    }
+
+    async fn next_fetched(&self) -> Option<DaemonFrameDown> {
+        self.fetched_rx.lock().await.recv().await
+    }
+
+    /// `frame`, unless it names files this machine has to fetch first. Then it
+    /// comes back through [`Self::next_fetched`], or its sender is told why not.
+    fn unless_fetching(
+        &self,
+        frame: DaemonFrameDown,
+        running: &HashMap<String, AdapterRunning>,
+        event_tx: &mpsc::Sender<(String, AdapterEvent)>,
+        frame_up_tx: &mpsc::Sender<DaemonFrameUp>,
+    ) -> Option<DaemonFrameDown> {
+        use crate::adapters::uploads::fetch;
+        let missing = fetch::missing(&frame);
+        // What nobody here will take is refused at once, without its files.
+        let taken = match &frame {
+            DaemonFrameDown::Command { adapter_id, .. } => {
+                running.contains_key(adapter_id)
+                    && crate::adapter_probe::spawn_refusal(adapter_id).is_none()
+            }
+            _ => true,
+        };
+        if missing.is_empty() || !taken {
+            return Some(frame);
+        }
+        let (client, machine_key) = (self.client.clone(), self.machine_key.clone());
+        let (fetched_tx, event_tx, frame_up_tx) =
+            (self.fetched_tx.clone(), event_tx.clone(), frame_up_tx.clone());
+        tokio::spawn(async move {
+            tracing::info!(files = missing.len(), "fetching attached files");
+            match fetch::fetch(&client, &machine_key, &missing).await {
+                Ok(()) => {
+                    let _ = fetched_tx.send(frame);
+                }
+                Err(err) => {
+                    let error = format!("{err:#}");
+                    tracing::warn!(%error, "attached files not fetched");
+                    not_fetched(frame, error, &event_tx, &frame_up_tx);
+                }
+            }
+        });
+        None
     }
 
     /// Each connection signals its adapters once, on its first `Reconcile`.
@@ -913,11 +1004,14 @@ impl Supervisor {
             // Sampled per heartbeat; `None` until the second
             // ping (CPU needs an interval) or off-Linux.
             resources: self.resources.lock().map_or(None, |mut s| s.sample()),
-            claude_jobs: claude_jobs_root(running).map(|root| jobs_on_disk(&root)),
+            claude_jobs: claude_jobs_root(running).map(|root| known_jobs(&root)),
             harness: Some(crate::harness_update::report()),
             mark_acks: Some(true),
             auth_recovery: Some(true),
             transcript_audit: Some(true),
+            session_purge: Some(true),
+            blob_fetch: Some(true),
+            start_repeats: Some(true),
         };
         let payload = serde_json::to_string(&hb)?;
         self.counters.add(Subsystem::Heartbeat, payload.len() as u64);
@@ -966,6 +1060,14 @@ impl Supervisor {
         shutdown: &CancellationToken,
     ) {
         for frame in frames {
+            // Before its files are fetched, or a second copy fetches them again.
+            if let DaemonFrameDown::Command { adapter_id, command, .. } = &frame
+                && let AdapterCommand::Spawn { command_id: Some(id), .. } = command.as_ref()
+                && let Some(repeat) = crate::replyledger::start_repeated(*id)
+            {
+                answer_repeat(adapter_id.clone(), *id, repeat, event_tx, frame_up_tx);
+                continue;
+            }
             let reconciled = matches!(frame, DaemonFrameDown::Reconcile { .. });
             self.handle_frame(frame, running, event_tx, frame_up_tx, scrub, shutdown).await;
             // Announce the edge once the connection's first reconcile has built
@@ -994,8 +1096,12 @@ impl Supervisor {
             send_refusal(refusal, event_tx, frame_up_tx);
             return;
         }
+        let Some(frame) = self.unless_fetching(frame, running, event_tx, frame_up_tx) else {
+            return;
+        };
         match frame {
             DaemonFrameDown::Features { off } => crate::serverfeatures::announce(&off),
+            DaemonFrameDown::Lent { app, loan } => crate::lent_tool::announce(&app, loan),
             DaemonFrameDown::Reconcile { adapters, secret_scrub } => {
                 crate::transcript_scrub::configure(&secret_scrub);
                 *scrub = compile_scrub(&secret_scrub);
@@ -1058,6 +1164,19 @@ impl Supervisor {
                     && let Some(repeat) = crate::replyledger::repeated(*id)
                 {
                     answer_repeat(adapter_id, *id, repeat, event_tx, frame_up_tx);
+                    return;
+                }
+                if let AdapterCommand::Reply {
+                    local_id,
+                    command_id: Some(id),
+                    prompt_id: Some(prompt),
+                    ..
+                } = command.as_ref()
+                    && !crate::promptids::may_be_open(local_id, prompt)
+                {
+                    tracing::info!(%adapter_id, %local_id, "answer to a question that is not open; refused");
+                    let why = cctui_proto::adapter::ANSWERED_ALREADY.to_owned();
+                    reject_command(adapter_id, *id, why, event_tx, frame_up_tx);
                     return;
                 }
                 if let AdapterCommand::Reply { local_id, text, command_id, .. } = command.as_ref()
@@ -1666,6 +1785,25 @@ fn jobs_on_disk(jobs_root: &std::path::Path) -> Vec<String> {
     shorts
 }
 
+/// Shorts with a job directory or a living `claude`, sorted: the CLI keeps no
+/// directory for most of its background sessions.
+fn known_jobs(jobs_root: &std::path::Path) -> Vec<String> {
+    let mut shorts = jobs_on_disk(jobs_root);
+    shorts.extend(running_jobs(jobs_root));
+    shorts.sort();
+    shorts.dedup();
+    shorts
+}
+
+/// The CLI's session registry lies beside its jobs.
+fn running_jobs(jobs_root: &std::path::Path) -> Vec<String> {
+    let Some(claude_dir) = jobs_root.parent() else { return Vec::new() };
+    crate::adapters::claude_code::session_registry::live_jobs(&claude_dir.join("sessions"))
+        .into_iter()
+        .filter(|job| crate::configsweep::short_of(job).as_deref() == Some(job))
+        .collect()
+}
+
 /// Whether every adapter task has returned: the drivers ran their teardown
 /// flush and the pumps forwarded every event the adapters emitted.
 fn adapters_stopped(running: &HashMap<String, AdapterRunning>) -> bool {
@@ -1892,10 +2030,15 @@ fn spawn_observer(
 ) -> mpsc::Receiver<(String, AdapterEvent)> {
     let (tx, rx) = mpsc::channel(UPLOAD_QUEUE);
     tokio::spawn(async move {
-        while let Some((adapter_id, event)) = events.recv().await {
+        let mut early = crate::early_prompts::EarlyPrompts::default();
+        while let Some((adapter_id, mut event)) = events.recv().await {
+            crate::promptids::name(&mut event);
             observe_event(&adapter_id, &event);
-            if tx.send((adapter_id, event)).await.is_err() {
-                break;
+            let again = early.observe(&event);
+            for event in std::iter::once(event).chain(again) {
+                if tx.send((adapter_id.clone(), event)).await.is_err() {
+                    return;
+                }
             }
         }
     });
@@ -2131,7 +2274,7 @@ async fn purge_leaked_jobs(
     let total = leaked.len();
     let mut sent = 0usize;
     for local_id in leaked {
-        if !still_there(&jobs_root, &local_id) {
+        if !still_there(&known_jobs(&jobs_root), &local_id) {
             continue;
         }
         let command = AdapterCommand::Remove {
@@ -2158,15 +2301,15 @@ async fn purge_leaked_jobs(
 
 /// Archived session ids that are [`still_there`].
 fn leaked_jobs(jobs_root: &std::path::Path, archived: &[String]) -> Vec<String> {
-    archived.iter().filter(|id| still_there(jobs_root, id)).cloned().collect()
+    let known = known_jobs(jobs_root);
+    archived.iter().filter(|id| still_there(&known, id)).cloned().collect()
 }
 
-/// Whether the job directory of a claude session is on disk, or its `claude`
-/// runs as a child of this daemon, which leaves none.
-fn still_there(jobs_root: &std::path::Path, local_id: &str) -> bool {
+/// Whether a claude session is among the [`known_jobs`], or its `claude` runs
+/// as a child of this daemon, which is not.
+fn still_there(known: &[String], local_id: &str) -> bool {
     crate::ownchild::runs(local_id)
-        || crate::configsweep::short_of(local_id)
-            .is_some_and(|short| jobs_root.join(short).is_dir())
+        || crate::configsweep::short_of(local_id).is_some_and(|short| known.contains(&short))
 }
 
 /// A frame this build has no variant for is skipped, never fatal: a newer
@@ -2502,6 +2645,7 @@ mod tests {
             question: "which one?".to_owned(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         };
         tx.send(("claude-code".to_owned(), ask)).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2769,6 +2913,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 command_id: Some(command_id),
                 turn_id: None,
+                prompt_id: None,
             }),
             trace: None,
         };
@@ -2793,6 +2938,156 @@ mod tests {
             event_rx.try_recv(),
             Ok((_, AdapterEvent::CommandResult { command_id: got, ok: true, .. })) if got == command_id
         ));
+    }
+
+    #[tokio::test]
+    async fn a_start_that_arrives_twice_starts_one_session() {
+        let supervisor = Supervisor::new(
+            ServerClient::new("http://localhost"),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let shutdown = CancellationToken::new();
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let (frame_up_tx, _frame_up_rx) = mpsc::channel(8);
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        running.insert(
+            "claude-code".to_owned(),
+            AdapterRunning {
+                shutdown: CancellationToken::new(),
+                config: serde_json::json!({}),
+                commands_tx,
+                maintenance: None,
+                pty_watch_tx: None,
+                interrupts: None,
+                tasks: Vec::new(),
+            },
+        );
+        let mut scrub = cctui_crypto::redact::CompiledPatterns::disabled();
+        let command_id = uuid::Uuid::new_v4();
+        let start = || cctui_proto::ws::DaemonFrameDown::Command {
+            adapter_id: "claude-code".to_owned(),
+            command: Box::new(AdapterCommand::Spawn {
+                spec: serde_json::from_value(serde_json::json!({ "adapter_id": "claude-code" }))
+                    .unwrap(),
+                command_id: Some(command_id),
+                session_id: Some(uuid::Uuid::new_v4()),
+            }),
+            trace: None,
+        };
+        for _ in 0..2 {
+            supervisor
+                .handle_frames(
+                    vec![start()],
+                    &mut running,
+                    &event_tx,
+                    &frame_up_tx,
+                    &mut scrub,
+                    &shutdown,
+                )
+                .await;
+        }
+        assert!(matches!(commands_rx.try_recv(), Ok(AdapterCommand::Spawn { .. })));
+        assert!(commands_rx.try_recv().is_err(), "once");
+        assert!(event_rx.try_recv().is_err(), "its own result is still to come");
+
+        super::observe_event(
+            "claude-code",
+            &AdapterEvent::CommandResult { command_id, ok: true, error: None },
+        );
+        supervisor
+            .handle_frames(
+                vec![start()],
+                &mut running,
+                &event_tx,
+                &frame_up_tx,
+                &mut scrub,
+                &shutdown,
+            )
+            .await;
+        assert!(commands_rx.try_recv().is_err(), "still once");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok((_, AdapterEvent::CommandResult { command_id: got, ok: true, .. })) if got == command_id
+        ));
+    }
+
+    /// Tapped on a page that had no connection, while the question was answered elsewhere.
+    #[tokio::test]
+    async fn picks_of_a_question_that_is_gone_reach_no_other_one() {
+        let session = "supervisor-late-picks";
+        let supervisor = Supervisor::new(
+            ServerClient::new("http://localhost"),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let shutdown = CancellationToken::new();
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let (frame_up_tx, _frame_up_rx) = mpsc::channel(8);
+        let (commands_tx, mut commands_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        running.insert(
+            "claude-code".to_owned(),
+            AdapterRunning {
+                shutdown: CancellationToken::new(),
+                config: serde_json::json!({}),
+                commands_tx,
+                maintenance: None,
+                pty_watch_tx: None,
+                interrupts: None,
+                tasks: Vec::new(),
+            },
+        );
+        let (tx, rx) = mpsc::channel(8);
+        let mut up = super::spawn_observer(rx);
+        let plan = AdapterEvent::PlanRequest {
+            local_id: session.to_owned(),
+            plan: "drop the table".to_owned(),
+            preamble: None,
+            prompt_id: None,
+        };
+        tx.send(("claude-code".to_owned(), plan)).await.unwrap();
+        let Some((_, AdapterEvent::PlanRequest { prompt_id: Some(open), .. })) = up.recv().await
+        else {
+            panic!("the plan goes up with an id")
+        };
+        let mut scrub = cctui_crypto::redact::CompiledPatterns::disabled();
+        let yes = |command_id, prompt_id| cctui_proto::ws::DaemonFrameDown::Command {
+            adapter_id: "claude-code".to_owned(),
+            command: Box::new(AdapterCommand::Reply {
+                local_id: session.to_owned(),
+                recover_auth: false,
+                text: "Yes".to_owned(),
+                ask_picks: Some(vec![vec![0]]),
+                prompt_id,
+                env: std::collections::BTreeMap::new(),
+                command_id: Some(command_id),
+                turn_id: None,
+            }),
+            trace: None,
+        };
+        let late = uuid::Uuid::new_v4();
+        let frame = yes(late, Some("the question before".to_owned()));
+        supervisor
+            .handle_frame(frame, &mut running, &event_tx, &frame_up_tx, &mut scrub, &shutdown)
+            .await;
+        assert!(commands_rx.try_recv().is_err(), "it would accept the plan");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok((_, AdapterEvent::CommandResult { command_id, ok: false, error: Some(why) }))
+                if command_id == late && why == cctui_proto::adapter::ANSWERED_ALREADY
+        ));
+
+        for prompt_id in [Some(open), None] {
+            let frame = yes(uuid::Uuid::new_v4(), prompt_id);
+            supervisor
+                .handle_frame(frame, &mut running, &event_tx, &frame_up_tx, &mut scrub, &shutdown)
+                .await;
+            assert!(matches!(commands_rx.try_recv(), Ok(AdapterCommand::Reply { .. })));
+        }
     }
 
     /// A live view must never share the command queue's fate: with the command
@@ -3270,6 +3565,33 @@ mod tests {
         assert!(super::jobs_on_disk(&tmp.path().join("missing")).is_empty());
     }
 
+    #[test]
+    fn a_living_claude_without_a_job_dir_counts_until_it_has_ended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (jobs, sessions) = (tmp.path().join("jobs"), tmp.path().join("sessions"));
+        std::fs::create_dir_all(jobs.join("deadbeef")).unwrap();
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let entry = |job: &str, pid: u32| {
+            std::fs::write(
+                sessions.join(format!("{job}.json")),
+                serde_json::json!({ "pid": pid, "jobId": job }).to_string(),
+            )
+            .unwrap();
+        };
+        entry("cafebabe", child.id());
+        entry("deadbeef", child.id());
+        entry("not-a-short", child.id());
+        let archived = ["cafebabe-0000-0000-0000-000000000000".to_owned()];
+        assert_eq!(super::known_jobs(&jobs), ["cafebabe", "deadbeef"]);
+        assert_eq!(super::leaked_jobs(&jobs, &archived), archived);
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(super::known_jobs(&jobs), ["deadbeef"]);
+        assert!(super::leaked_jobs(&jobs, &archived).is_empty());
+    }
+
     /// A claude-code stand-in that never drains its command channel, the way
     /// the real adapter looks while it serialises `Remove`s (kill, wait for the
     /// worker, `claude rm`: tens of seconds each).
@@ -3325,6 +3647,43 @@ mod tests {
             .expect_err("a stalled upgrade must fail the connect");
         assert!(err.to_string().contains("did not complete within"), "{err}");
         stall.abort();
+    }
+
+    /// Until then the server knows only what the daemon before could do.
+    #[tokio::test]
+    async fn a_new_connection_begins_with_a_heartbeat() {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            loop {
+                let msg = ws.next().await.unwrap().unwrap();
+                // Tests beside this one send through the same process.
+                if let tokio_tungstenite::tungstenite::Message::Text(text) = msg
+                    && text.contains(r#""type":"heartbeat""#)
+                {
+                    // Open until it has been looked at: an end would come first now and then.
+                    return (text.to_string(), ws);
+                }
+            }
+        });
+        let supervisor = Supervisor::new(
+            ServerClient::new(format!("http://{addr}")),
+            "machine-key".to_string(),
+            vec![],
+        );
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let mut running: std::collections::HashMap<String, AdapterRunning> =
+            std::collections::HashMap::new();
+        let run =
+            supervisor.run_once(CancellationToken::new(), &mut running, &event_tx, &mut event_rx);
+        let (first, _open) = tokio::select! {
+            first = tokio::time::timeout(PING_INTERVAL / 4, first) => first.expect("at once").unwrap(),
+            _ = run => panic!("the connection ended"),
+        };
+        assert!(first.contains("blob_fetch"), "{first}");
     }
 
     /// A `ResumeMarks` archiving more jobs than the 64-deep command channel
@@ -3502,6 +3861,8 @@ mod tests {
         let mut running: std::collections::HashMap<String, AdapterRunning> =
             std::collections::HashMap::new();
 
+        // Built once per process, which takes longer than the server below waits.
+        let _ = super::scrub_until_reconcile(None);
         event_tx.send(ended("batched-1")).await.unwrap();
         let reset = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
@@ -3915,6 +4276,9 @@ mod tests {
             mark_acks: None,
             auth_recovery: None,
             transcript_audit: None,
+            session_purge: None,
+            blob_fetch: None,
+            start_repeats: None,
         };
         let super::Prepared::Frame(text) = super::prepare_send(&hb).unwrap() else {
             panic!("heartbeat must not chunk")
@@ -4127,6 +4491,25 @@ mod tests {
             LIVENESS_TIMEOUT >= PING_INTERVAL * 2,
             "LIVENESS_TIMEOUT must tolerate >=2 missed pings to avoid flapping"
         );
+    }
+
+    #[tokio::test]
+    async fn words_take_what_waits_before_them_along_at_once() {
+        let mut batch = super::EventBatch::default();
+        let left = |batch: &super::EventBatch| {
+            batch.deadline.unwrap().saturating_duration_since(tokio::time::Instant::now())
+        };
+        let tool = cctui_proto::adapter::AdapterEvent::ToolUse {
+            local_id: "s".into(),
+            payload: serde_json::json!({}),
+        };
+        batch.push_event("a".into(), tool.clone()).unwrap();
+        assert!(left(&batch) > super::BATCH_WINDOW / 2, "a tool call waits for company");
+        batch.push_event("a".into(), msg_event("s")).unwrap();
+        assert!(left(&batch) <= super::WORDS_WINDOW);
+        batch.push_event("a".into(), tool).unwrap();
+        assert!(left(&batch) <= super::WORDS_WINDOW, "nothing puts it off again");
+        assert_eq!(batch.take().len(), 3, "in one frame, in order");
     }
 
     fn msg_event(local_id: &str) -> cctui_proto::adapter::AdapterEvent {
@@ -4556,6 +4939,7 @@ mod tests {
         let file = cctui_proto::adapter::BootstrapFile {
             name: "note.txt".into(),
             content_b64: base64::engine::general_purpose::STANDARD.encode(b"hi"),
+            blob: None,
         };
         for adapter in cctui_proto::adapter::KNOWN_ADAPTERS {
             let local_id = format!("test-{}", uuid::Uuid::new_v4());

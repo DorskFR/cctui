@@ -90,7 +90,7 @@ const BY_FEATURE: [(Feature, &[&str]); 5] = [
     (Feature::Rooms, &["CctuiPeers", "CctuiSend", "CctuiHistory", "CctuiRoom"]),
     (Feature::Voice, &["CctuiSpeak"]),
     (Feature::Context, &["CctuiContext"]),
-    (Feature::Automation, &["CctuiTimer"]),
+    (Feature::Automation, &["CctuiTimer", "CctuiSchedule"]),
 ];
 
 /// A relay started with the argv for a feature set lists the tools of the features that are on

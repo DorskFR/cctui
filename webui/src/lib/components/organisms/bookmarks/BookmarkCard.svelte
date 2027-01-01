@@ -44,6 +44,7 @@
 			: hl(
 					renderMarkdown(line.text ?? '', {
 						tables: true,
+						own: line.role === 'user',
 						sessionId: bookmark.session_id ?? undefined,
 						machineId: machineId && isMachineUuid(machineId) ? machineId : undefined
 					})

@@ -3,10 +3,11 @@ use std::collections::{HashMap, HashSet};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use cctui_server_kernel::store::{chosen_mode, client_purge};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use cctui_proto::adapter::{RemoveInitiator, SessionChild};
+use cctui_proto::adapter::{PermissionMode, RemoveInitiator, SessionChild};
 use cctui_proto::api::{
     BatchArchiveResponse, Label, MessageRequest, RegisterRequest, RegisterResponse, RenameRequest,
     SessionListItem, SessionListResponse, SessionParentStub, SessionResult, SpawnRequest,
@@ -568,6 +569,7 @@ fn skeleton_list_item(
         model: None,
         effort: None,
         permission_mode: None,
+        mode_to_give: None,
         auto_approve: false,
         match_snippet: None,
         match_seq: None,
@@ -615,6 +617,7 @@ fn skeleton_list_item(
         auto_followup_override: None,
         voice_override: None,
         answers_children: false,
+        guard_stuck: None,
     }
 }
 
@@ -635,6 +638,7 @@ fn live_list_item(handle: &crate::registry::SessionHandle) -> SessionListItem {
         session.adapter_id.clone(),
     );
     item.token_usage = handle.token_usage.clone();
+    item.guard_stuck = crate::guard_step::stuck_on(&item.id);
     item
 }
 
@@ -743,6 +747,7 @@ pub struct SignalRow {
     pub end_detail: Option<String>,
     pub ended_at: Option<DateTime<Utc>>,
     pub permission_mode: Option<String>,
+    pub chosen_mode: Option<String>,
     pub archived_by: Option<String>,
     pub archived_at: Option<DateTime<Utc>>,
     pub archive_when_done: bool,
@@ -764,6 +769,8 @@ const SIGNAL_SQL: &str = concat!(
             tool_guard_bypass_by IS NOT NULL AS tool_guard_bypass, ",
     crate::auto_archive::still_to_come_sql!(),
     " AS still_to_come, ",
+    cctui_server_kernel::chosen_mode_sql!("sessions"),
+    " AS chosen_mode, ",
     next_session_sql!(),
     " AS next_session_id, ",
     followup_count_sql!(),
@@ -1384,6 +1391,8 @@ fn apply_signals(
     s.name = row.session_name;
     s.model = row.model;
     s.effort = row.effort;
+    s.mode_to_give =
+        chosen_mode::to_give_elsewhere(row.chosen_mode.as_deref(), row.permission_mode.as_deref());
     s.permission_mode = row.permission_mode;
     s.pinned = row.pinned;
     s.archived_by = row.archived_by.as_deref().and_then(RemoveInitiator::parse);
@@ -2996,6 +3005,7 @@ pub type EndRow = (
     Option<DateTime<Utc>>,
     bool,
     bool,
+    Option<String>,
 );
 
 pub const END_ROW_SQL: &str = concat!(
@@ -3003,6 +3013,8 @@ pub const END_ROW_SQL: &str = concat!(
             pinned, archived_by, tool_guard_bypass_by IS NOT NULL, \
             archived_at, COALESCE(metadata->>'auto_archive' = 'true', false), ",
     crate::auto_archive::still_to_come_sql!(),
+    ", ",
+    cctui_server_kernel::chosen_mode_sql!("sessions"),
     " FROM sessions WHERE id = $1"
 );
 
@@ -3016,18 +3028,23 @@ pub async fn get_session<S: SessionsContext>(
     {
         let registry = state.registry().read().await;
         if let Some(handle) = registry.get(&session_id) {
-            let row: Option<(Option<String>, bool, bool)> = sqlx::query_as(
-                "SELECT permission_mode, tool_guard_bypass_by IS NOT NULL, \
-                        COALESCE(metadata->>'auto_archive' = 'true', false) \
-                 FROM sessions WHERE id = $1",
-            )
-            .bind(&session_id)
-            .fetch_optional(state.pool())
-            .await
-            .ok()
-            .flatten();
-            let (permission_mode, tool_guard_bypass, archive_when_done) = row.unwrap_or_default();
+            let row: Option<(Option<String>, bool, bool, Option<String>)> =
+                sqlx::query_as(concat!(
+                    "SELECT permission_mode, tool_guard_bypass_by IS NOT NULL, \
+                        COALESCE(metadata->>'auto_archive' = 'true', false), ",
+                    cctui_server_kernel::chosen_mode_sql!("sessions"),
+                    " FROM sessions WHERE id = $1",
+                ))
+                .bind(&session_id)
+                .fetch_optional(state.pool())
+                .await
+                .ok()
+                .flatten();
+            let (permission_mode, tool_guard_bypass, archive_when_done, chosen) =
+                row.unwrap_or_default();
             let mut item = live_list_item(handle);
+            item.mode_to_give =
+                chosen_mode::to_give_elsewhere(chosen.as_deref(), permission_mode.as_deref());
             item.permission_mode = permission_mode;
             item.auto_approve = auto_approve_shown(&state, &item.id).await;
             item.archive_when_done = archive_when_done;
@@ -3069,8 +3086,11 @@ pub async fn get_session<S: SessionsContext>(
         archived_at,
         archive_when_done,
         still_to_come,
+        chosen,
     )) = end
     {
+        item.mode_to_give =
+            chosen_mode::to_give_elsewhere(chosen.as_deref(), permission_mode.as_deref());
         item.end_reason = end_reason.as_deref().map(SessionEndReason::parse);
         item.end_detail = end_detail;
         item.ended_at = ended_at;
@@ -3911,6 +3931,19 @@ pub async fn send_message<S: SessionsContext>(
     Path(session_id): Path<String>,
     Json(req): Json<MessageRequest>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
+    let kind = kind.map(|Extension(kind)| kind);
+    let client = kind.as_ref().and_then(crate::auth::KeyKind::client);
+    if let Some(key) = client {
+        // It would be sent after the key has ended.
+        if req.deliver_at.is_some() {
+            return Err(AppError::bad_request("a client key may not set \"deliver_at\""));
+        }
+        crate::client_scope::may_message(&state, &session_id, &req.content).await?;
+        tracing::info!(%session_id, key_id = %key.key_id, label = ?key.label, "message of a client key");
+    }
+    if client.is_none() {
+        client_purge::touched(state.pool(), &session_id).await;
+    }
     if let Some(raw) = req.deliver_at.as_deref() {
         if !state.config().features.contains(Feature::Scheduling) {
             return Err(AppError::bad_request(SCHEDULING_OFF));
@@ -3945,8 +3978,25 @@ pub async fn send_message<S: SessionsContext>(
             Err(e) => tracing::warn!(%e, %session_id, "claiming the turn failed"),
         }
     }
-    let person = kind.is_none_or(|Extension(kind)| kind.is_human());
-    let sent = send_reply(&state, &ctx, &session_id, req, person, command_id).await;
+    // A program speaks for the person who made its key: nothing is held back.
+    let person = kind.as_ref().is_none_or(|kind| kind.is_human() || kind.client().is_some());
+    if kind.as_ref().is_some_and(crate::auth::KeyKind::is_human) {
+        let key = req.turn_id.unwrap_or(command_id).to_string();
+        crate::lending::heard(&state, &ctx, &session_id, &req.content, req.typed, true, &key).await;
+    } else if person {
+        crate::lending::others_speak(state.bus(), &session_id, Some(command_id));
+    }
+    let sent = async {
+        if client.is_some() {
+            client_purge::record(state.pool(), &session_id, command_id, &req.content).await?;
+        }
+        crate::client_purge::refuse_while_deleting(state.pool(), &session_id).await?;
+        Box::pin(send_reply(&state, &ctx, &session_id, req, person, command_id)).await
+    }
+    .await;
+    if client.is_some() && sent.is_err() {
+        client_purge::unsent(state.pool(), &session_id, command_id).await;
+    }
     if let Some((turn_id, token)) = reserved {
         let pool = state.pool();
         let settled = if matches!(sent, Ok(None)) {
@@ -3996,6 +4046,11 @@ async fn send_reply<S: SessionsContext>(
     } else {
         (req.content, crate::cold_hold::Taken::default())
     };
+    // A program with a key of its own has said so above.
+    if !person || taken.brings_others() {
+        let theirs = (!person).then_some(command_id);
+        crate::lending::others_speak(state.bus(), session_id, theirs);
+    }
     // Carry re-minted gateway env so a reply-driven cold-resume revives the
     // worker with a fresh valid token rather than empty env.
     let env = state.resume_env_for_session(session_id).await;
@@ -4011,6 +4066,7 @@ async fn send_reply<S: SessionsContext>(
             env,
             command_id: Some(command_id),
             turn_id: req.turn_id,
+            prompt_id: None,
         },
     )
     .await;
@@ -4261,18 +4317,18 @@ async fn left_running(
 /// without terminating, so the DB row stays active and in the registry.
 /// Mints a `command_id` the adapter echoes back in its `CommandResult`, so
 /// the caller can learn whether the agent actually accepted the interrupt.
-#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, session_id = %session_id))]
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
 pub async fn dispatch_interrupt<S: SessionsContext>(
     state: &S,
     session_id: &str,
-    user_id: uuid::Uuid,
+    actor: Actor,
 ) -> Result<uuid::Uuid, AppError> {
     let command_id = uuid::Uuid::new_v4();
     // Recorded before dispatch so the recovery reaper cannot revive the same
     // failed turn while the native worker is stopping.
     if let Err(err) = events::record_now(
         state,
-        Event::new(kind::SESSION_INTERRUPTED, Actor::User(user_id))
+        Event::new(kind::SESSION_INTERRUPTED, actor)
             .session(session_id)
             .detail(serde_json::json!({ "command_id": command_id })),
     )
@@ -4303,9 +4359,15 @@ pub async fn dispatch_interrupt<S: SessionsContext>(
 pub async fn interrupt_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
 ) -> Result<(StatusCode, Json<cctui_proto::api::SpawnResponse>), AppError> {
-    let command_id = dispatch_interrupt(&state, &session_id, ctx.user_id).await?;
+    if kind.as_ref().is_some_and(|kind| kind.is_human()) {
+        // Before anything that can fail: "stop" must reach a lent app's hands.
+        crate::lending::end(&state, &ctx, &session_id, None).await;
+    }
+    let actor = Actor::of(&ctx, kind.as_deref());
+    let command_id = dispatch_interrupt(&state, &session_id, actor).await?;
     Ok(crate::ws::dispatched(command_id))
 }
 
@@ -4748,8 +4810,14 @@ pub async fn set_model<S: SessionsContext>(
 
 /// `adapter_id, machine_uuid, working_dir, user_id, permission_mode` of the
 /// session a fork copies.
-type ForkParentRow =
-    (Option<String>, Option<uuid::Uuid>, String, Option<uuid::Uuid>, Option<String>);
+type ForkParentRow = (
+    Option<String>,
+    Option<uuid::Uuid>,
+    String,
+    Option<uuid::Uuid>,
+    Option<String>,
+    Option<String>,
+);
 
 fn fork_detail(
     parent: &str,
@@ -4841,14 +4909,15 @@ pub async fn fork_session<S: SessionsContext>(
     // Resolve the parent: adapter + machine + cwd. The fork inherits the
     // parent's working directory, adapter and permission mode; only model/effort/name/prompt can
     // be overridden by the caller.
-    let row: Option<ForkParentRow> = sqlx::query_as(
-        "SELECT adapter_id, machine_uuid, working_dir, user_id, permission_mode \
-         FROM sessions WHERE id = $1",
-    )
+    let row: Option<ForkParentRow> = sqlx::query_as(concat!(
+        "SELECT s.adapter_id, s.machine_uuid, s.working_dir, s.user_id, s.permission_mode, ",
+        cctui_server_kernel::chosen_mode_sql!("s"),
+        " FROM sessions s WHERE s.id = $1",
+    ))
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await?;
-    let Some((adapter_id, machine_uuid, working_dir, owner, mode)) = row else {
+    let Some((adapter_id, machine_uuid, working_dir, owner, reported, chosen)) = row else {
         return Err(AppError::not_found("session not found"));
     };
     let Some(adapter_id) = adapter_id else {
@@ -4857,8 +4926,9 @@ pub async fn fork_session<S: SessionsContext>(
     let Some(machine_uuid) = machine_uuid else {
         return Err(AppError::conflict("session has no machine — cannot fork"));
     };
-    let mode = mode.as_deref().and_then(cctui_proto::adapter::PermissionMode::from_session_label);
+    let mode = PermissionMode::to_give(chosen.as_deref(), reported.as_deref());
     crate::routes::spawn::log_start("fork", kind.as_deref(), &ctx, mode);
+    crate::routes::spawn::refuse_wider(kind.as_deref(), &ctx, mode)?;
     state.authorize_launch(&ctx, machine_uuid).await?;
     crate::routes::spawn::refuse_foreign_account(&state, &ctx, &session_id).await?;
 
@@ -4919,6 +4989,9 @@ pub async fn fork_session<S: SessionsContext>(
         req.extract,
     );
     inherit_fork_context(&state, &child_key, &session_id).await;
+    if let Some(mode) = mode {
+        chosen_mode::keep(state.pool(), &child_key, mode).await?;
+    }
     state.remember_spawner(&child_key, ctx.user_id, None).await;
     if let Err(err) = state.bus().command_daemon_for_session(machine_uuid, &session_id, frame).await
     {
@@ -5010,12 +5083,15 @@ pub async fn set_auto_archive<S: SessionsContext>(
 pub async fn archive_session<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Query(q): Query<ArchiveQuery>,
 ) -> Result<StatusCode, AppError> {
-    let outcome =
-        archive_one(&state, &session_id, q.force, RemoveInitiator::User, Actor::User(ctx.user_id))
-            .await?;
+    if q.force && kind.as_deref().is_some_and(|kind| kind.client().is_some()) {
+        return Err(AppError::bad_request("a client key may not set \"force\""));
+    }
+    let actor = Actor::of(&ctx, kind.as_deref());
+    let outcome = archive_one(&state, &session_id, q.force, RemoveInitiator::User, actor).await?;
     match outcome {
         ArchiveOutcome::Archived => Ok(StatusCode::NO_CONTENT),
         ArchiveOutcome::SkippedPinned => {
@@ -5235,6 +5311,7 @@ async fn archive_single<S: SessionsContext>(
         children: children.into_iter().map(|c| c.id).filter(|c| archived.contains(c)).collect(),
         archived,
         initiator,
+        ends_wakes: !swept,
     };
     let children = teardown.children.clone();
     // A sweep archives a session for its silence, which a machine that is away
@@ -5244,7 +5321,7 @@ async fn archive_single<S: SessionsContext>(
         stops.push(session_id.to_owned());
         crate::owed_stops::note(state.pool(), &stops).await;
     }
-    if parent_archived && matches!(actor, Actor::User(_)) {
+    if parent_archived && actor.is_user() {
         let state = state.clone();
         crate::undo_window::PendingTeardowns::global().schedule(
             session_id,
@@ -5269,11 +5346,19 @@ struct ArchiveTeardown {
     job_children: Vec<String>,
     children: Vec<String>,
     initiator: RemoveInitiator,
+    /// Somebody else ended the sessions. One that archived itself, was swept for its
+    /// silence or is replaced goes on when its wake is due.
+    ends_wakes: bool,
 }
 
 impl ArchiveTeardown {
     #[tracing::instrument(target = "otel", skip_all)]
     async fn run<S: SessionsContext>(&self, state: &S) {
+        if self.ends_wakes
+            && let Err(err) = crate::inbox::timer::end_wakes(state.pool(), &self.archived).await
+        {
+            tracing::warn!(session_id = %self.session_id, %err, "wakes of an archived session stay");
+        }
         // An archived session is over: its gateway credential dies with it, as
         // on a reported end, or its live token keeps counting as load on its
         // account in `in_flight_by_provider`. The revoked row still names the
@@ -5653,20 +5738,29 @@ pub fn normalize_last_message(s: &str) -> String {
 pub async fn update_draft<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<crate::auth::KeyKind>>,
     Path(session_id): Path<String>,
     Json(req): Json<SpawnRequest>,
 ) -> Result<Json<SpawnResponse>, AppError> {
+    crate::routes::spawn::refuse_wider(kind.as_deref(), &ctx, req.permission_mode)?;
     let draft_id = uuid::Uuid::parse_str(&session_id)
         .map_err(|_| AppError::bad_request("session id must be a uuid"))?;
     let (machine_uuid, _) = state.resolve_owned_machine(&ctx, &req.machine_id).await?;
     let mut fields = DraftRowFields::from_request(&req);
-    let stored_env: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT metadata->>'draft_sealed_env' FROM sessions WHERE id = $1 AND status = 'draft'",
+    type Limits = sqlx::types::Json<cctui_proto::api::SpawnCapability>;
+    let stored: Option<(Option<String>, Option<Limits>)> = sqlx::query_as(
+        "SELECT metadata->>'draft_sealed_env', \
+                NULLIF(metadata->'draft'->'spawn_capability', 'null'::jsonb) \
+           FROM sessions WHERE id = $1 AND status = 'draft'",
     )
     .bind(&session_id)
     .fetch_optional(state.pool())
     .await?;
-    let stored_env = stored_env.ok_or_else(|| AppError::not_found("draft not found"))?;
+    let (stored_env, limits) = stored.ok_or_else(|| AppError::not_found("draft not found"))?;
+    // The page does not know these, and saves whenever a draft is open.
+    if let Some(limits) = limits.filter(|limits| limits.by_agent) {
+        fields.payload.spawn_capability = Some(limits.0);
+    }
     fields.payload.env = crate::routes::spawn::edited_draft_env(
         stored_env.as_deref(),
         &req.env_keys,
@@ -5764,6 +5858,36 @@ mod tests {
             ).unwrap(),
         }))
         .unwrap()
+    }
+
+    /// The row says what the guard stops, as long as the session is in that step.
+    #[test]
+    fn a_live_row_says_what_the_guard_stops() {
+        let session = serde_json::from_value(serde_json::json!({
+            "id": "guard-row", "parent_id": null, "account_id": null, "machine_id": "m",
+            "working_dir": "/w", "status": "active", "metadata": {},
+            "registered_at": Utc::now(), "last_heartbeat": Utc::now(),
+        }))
+        .unwrap();
+        let mut registry = crate::registry::Registry::new();
+        registry.register(session);
+        let row = || super::live_list_item(registry.get("guard-row").unwrap()).guard_stuck;
+        let again =
+            cctui_proto::guard_step::GuardAgain { step: 1, call: "git push".into(), times: 3 };
+        let state = |step: i64| cctui_proto::guard_step::GuardStepState {
+            step,
+            calls: Some(cctui_proto::guard_step::GuardCalls {
+                again: Some(again.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(row(), None);
+        crate::guard_step::record("guard-row".into(), state(1));
+        assert_eq!(row(), Some(again.clone()));
+        crate::guard_step::record("guard-row".into(), state(2));
+        assert_eq!(row(), None);
+        crate::guard_step::forget_local("guard-row");
     }
 
     async fn seeded_session(test_name: &str) -> Option<(sqlx::PgPool, String)> {

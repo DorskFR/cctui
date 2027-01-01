@@ -1,6 +1,74 @@
 {
   "markdownText": [
     {
+      "md": "_it_ __b__ ~s~ ~~t~~ ***x***",
+      "out": "it b s t x"
+    },
+    {
+      "md": "snake_case 2*3*4 ~/a and ~/b **/*.ts",
+      "out": "snake_case 2*3*4 ~/a and ~/b **/*.ts"
+    },
+    {
+      "md": "**a _b_ ~c~** `*d*`",
+      "out": "a b c *d*"
+    },
+    {
+      "md": "これは**重要**です **ticket**s",
+      "out": "これは重要です tickets"
+    },
+    {
+      "md": "**https://x.y/a** _https://x.y/a_b_ https://x.y/_c_",
+      "out": "https://x.y/a https://x.y/a_b https://x.y/_c_"
+    },
+    {
+      "md": "- [ ] todo\n- [x] *done*\n  - b",
+      "out": "todo done b"
+    },
+    {
+      "md": "a\n\n---\n\nb",
+      "out": "a b"
+    },
+    {
+      "md": "1. one\n2. two\n   **mo\n   re**",
+      "out": "1. one 2. two mo re"
+    },
+    {
+      "md": "a | *b*\n--- | ---\nc | d\n\nend",
+      "out": "a b c d end"
+    },
+    {
+      "md": "a | b\n---\nc | d",
+      "out": "a | b c | d"
+    },
+    {
+      "md": "**a\n\nb**",
+      "out": "**a b**"
+    },
+    {
+      "md": "*a\nb*",
+      "out": "*a b*"
+    },
+    {
+      "md": "***a** b*",
+      "out": "a b"
+    },
+    {
+      "md": "> intro:\n>\n> | a | **b** |\n> |---|---|\n> | c | d |\n>\n> - one\n> 1. two\n\nafter",
+      "out": "intro: a b c d one 1. two after"
+    },
+    {
+      "md": "> a\n> > ## b\n> ```sh\n> > ls\n> ```",
+      "out": "a b > ls"
+    },
+    {
+      "md": "```\n> x\n```\n> y\nz",
+      "out": "> x y z"
+    },
+    {
+      "md": ">>>>>>>>>>x",
+      "out": ">>x"
+    },
+    {
       "md": "Change the gate to `master...HEAD` (three dots).",
       "out": "Change the gate to master...HEAD (three dots)."
     },
@@ -30,11 +98,11 @@
     },
     {
       "md": "1 * 2 * 3",
-      "out": "1 2 3"
+      "out": "1 * 2 * 3"
     },
     {
       "md": "`a **b** c`",
-      "out": "a b c"
+      "out": "a **b** c"
     },
     {
       "md": "x ![shot](cctui-img://ab-12) y",

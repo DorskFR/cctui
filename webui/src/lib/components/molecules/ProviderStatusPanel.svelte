@@ -31,7 +31,7 @@
 					})}</Text
 				>
 			{/if}
-			{#each s.incidents as inc (inc.name)}
+			{#each s.incidents as inc, n (n)}
 				<Text size="xs">{inc.name}</Text>
 			{/each}
 			<Link href={s.url} target="_blank" rel="noopener" underline="hover"

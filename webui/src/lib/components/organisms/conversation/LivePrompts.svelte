@@ -90,6 +90,7 @@
 	{#key stream.plan.plan}
 		<PlanCard
 			plan={stream.plan.plan}
+			{scope}
 			interactive={!archived && !stream.answering}
 			onsubmit={(t, p) => stream.answerPlan(t, p)}
 		/>
@@ -100,6 +101,8 @@
 	actions={stream.userActions}
 	interactive
 	ontick={(id, status) => stream.tickUserAction(id, status)}
+	onanswer={(id, answer) => stream.answerUserAction(id, answer)}
+	onundo={(id) => stream.takeBackAnswer(id)}
 	scope={docked ? undefined : scope}
 />
 

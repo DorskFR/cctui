@@ -2,14 +2,15 @@ import { del, get, keys, set } from 'idb-keyval';
 import {
 	isMaskedPaste,
 	legacyMarkersToNames,
-	markMaskedPaste,
-	MAX_TOTAL_BYTES
+	markMaskedPaste
 } from './attachments';
 
 // Draft text lives in localStorage (drafts.ts); File handles cannot, so they
 // go to IndexedDB under a key derived from the draft key. Without IndexedDB
 // (SSR, tests) an in-memory map still covers a remount within the page.
 const PREFIX = 'cctui_files_';
+/** Most one draft keeps in the browser for after a reload. */
+export const MAX_KEPT_BYTES = 256 * 1024 * 1024;
 export const attachmentKey = (draftKey: string) => `${PREFIX}${draftKey}`;
 
 /** Composer records are keyed off `composerKey(sessionId)` (drafts.ts), so the
@@ -110,7 +111,7 @@ export const attachmentStore = {
 		const names = files.map((f) => f.name);
 		await write(key, {
 			names,
-			files: total > MAX_TOTAL_BYTES ? [] : files,
+			files: total > MAX_KEPT_BYTES ? [] : files,
 			pasted: files.filter(isMaskedPaste).map((f) => f.name),
 			updatedAt: Date.now()
 		});

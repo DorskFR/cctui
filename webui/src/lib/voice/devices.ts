@@ -22,6 +22,8 @@ export async function listDevices(
 	const all = (await media?.enumerateDevices().catch(() => [])) ?? [];
 	return all
 		.filter((d) => d.kind === kind && d.deviceId && d.deviceId !== 'default')
+		// Firefox makes the id from the name: two devices of one name share it.
+		.filter((d, i, list) => list.findIndex((o) => o.deviceId === d.deviceId) === i)
 		.map((d, i) => ({ id: d.deviceId, label: d.label || `${kind === 'audioinput' ? '🎙' : '🔊'} ${i + 1}` }));
 }
 

@@ -1,3 +1,4 @@
+use cctui_proto::adapter::PermissionMode;
 use cctui_proto::api::presets::{OnStale, SpawnTemplate};
 use cctui_proto::injected::PREVIOUS_CONVERSATION;
 use serde_json::json;
@@ -5,7 +6,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::Source;
-use super::claim::{ClaimedLane, LaneFilter, claim_lanes, release_lane};
+use super::claim::{ClaimedLane, LaneFilter, claim_lanes, drop_overdue, release_lane};
 use super::preset::{
     Current, Plan, Preset, Prior, Resolved, dispatch_request, instruction, lane, opened, plan,
     prior_from, resolve, reuse_window_secs, run_env, spawn_prompt, spawn_request,
@@ -577,4 +578,134 @@ async fn a_preset_lane_bound_to_a_dead_working_session_is_claimed_for_a_fresh_sp
     };
     assert_eq!(plan(3600, OnStale::New, Some(&current), None), Plan::Spawn);
     release_lane(&pool, lane_id, held.claim_token).await.unwrap();
+
+    sqlx::query(
+        "UPDATE inbox_events SET not_before = now() - interval '2 days' WHERE lane_id = $1",
+    )
+    .bind(lane_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(drop_overdue(&pool, only(lane_id)).await.unwrap().len(), 1);
+    assert!(claim_lanes(&pool, 10, only(lane_id)).await.unwrap().is_empty());
+}
+
+/// What a session gives on, by the mode chosen for it and the one it reports.
+#[tokio::test]
+async fn a_session_never_gives_on_more_than_was_chosen_for_it() {
+    use cctui_server_kernel::store::chosen_mode;
+    let Some(pool) = pool("chosen_mode_given").await else { return };
+    for (chosen, reported, given) in [
+        (Some("ask"), "yolo", "ask"),
+        (Some("ask"), "auto", "ask"),
+        (Some("yolo"), "ask", "ask"),
+        (Some("whip"), "yolo", "whip"),
+        (Some("auto"), "yolo", "auto"),
+        (None, "yolo", "yolo"),
+        (None, "ask", "ask"),
+    ] {
+        let (user, sid) = cctui_server_kernel::test_support::seed_session(&pool, "given").await;
+        sqlx::query("UPDATE sessions SET permission_mode = $2 WHERE id = $1")
+            .bind(&sid)
+            .bind(reported)
+            .execute(&pool)
+            .await
+            .unwrap();
+        if let Some(mode) = chosen.and_then(PermissionMode::from_session_label) {
+            let key = format!("launch-{sid}");
+            chosen_mode::keep(&pool, &key, mode).await.unwrap();
+            crate::session_overrides::claim(&pool, &sid, Some(&key)).await;
+        }
+        let case = format!("chosen {chosen:?}, reported {reported}");
+        // A person's other settings of the session leave the mode alone.
+        crate::session_overrides::set(&pool, &sid, Some(true), Some(true)).await.unwrap();
+        crate::session_overrides::set_auto_approve(&pool, &sid, true).await.unwrap();
+        let next = super::preset::from_session(&pool, user, &sid).await.unwrap().unwrap();
+        assert_eq!(next.permission_mode.as_deref(), Some(given), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_approved_plan_raises_the_chosen_mode_and_never_lowers_or_invents_one() {
+    use cctui_server_kernel::store::chosen_mode;
+    let Some(pool) = pool("chosen_mode_raised").await else { return };
+    let stored = async |key: &str| -> Option<String> {
+        sqlx::query_scalar("SELECT chosen_mode FROM session_overrides WHERE session_key = $1")
+            .bind(key)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .flatten()
+    };
+    for (chosen, after) in [(Some("ask"), Some("auto")), (Some("whip"), Some("whip")), (None, None)]
+    {
+        let key = Uuid::new_v4().to_string();
+        if let Some(mode) = chosen.and_then(PermissionMode::from_session_label) {
+            chosen_mode::keep(&pool, &key, mode).await.unwrap();
+        }
+        chosen_mode::raise(&pool, &key, PermissionMode::Auto).await.unwrap();
+        assert_eq!(stored(&key).await.as_deref(), after, "{chosen:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_follow_up_that_asks_more_than_its_source_ran_says_why_once() {
+    use cctui_server_kernel::store::chosen_mode;
+    let Some(pool) = pool("chosen_mode_said").await else { return };
+    let (_, source) = cctui_server_kernel::test_support::seed_session(&pool, "said").await;
+    let (_, next) = cctui_server_kernel::test_support::seed_session(&pool, "said-next").await;
+    sqlx::query("UPDATE sessions SET permission_mode = 'yolo' WHERE id = $1")
+        .bind(&source)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE sessions SET parent_id = $2, metadata = '{\"relation\":\"followup\"}' WHERE id = $1",
+    )
+    .bind(&next)
+    .bind(&source)
+    .execute(&pool)
+    .await
+    .unwrap();
+    chosen_mode::keep(&pool, &next, PermissionMode::Ask).await.unwrap();
+    let said = async || -> Vec<String> {
+        chosen_mode::explain_stricter_followup(&pool, &next).await.unwrap();
+        sqlx::query_scalar(
+            "SELECT payload->>'text' FROM stream_events \
+              WHERE session_id = $1 AND payload->>'role' = 'system_marker'",
+        )
+        .bind(&next)
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    assert!(said().await.is_empty(), "nobody chose a mode for the source: as before");
+    chosen_mode::keep(&pool, &source, PermissionMode::Ask).await.unwrap();
+    said().await;
+    let lines = said().await;
+    assert_eq!(lines.len(), 1, "said once: {lines:?}");
+    assert!(lines[0].contains("runs in ask") && lines[0].contains("run in yolo"), "{lines:?}");
+}
+
+/// A voice or a setting saved in the first seconds makes the row before the launch key is claimed.
+#[tokio::test]
+async fn the_chosen_mode_moves_into_a_row_that_was_there_first() {
+    use cctui_server_kernel::store::chosen_mode;
+    let Some(pool) = pool("chosen_mode_claimed").await else { return };
+    let (sid, key) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    chosen_mode::keep(&pool, &key, PermissionMode::Ask).await.unwrap();
+    crate::session_overrides::set(&pool, &sid, Some(true), None).await.unwrap();
+    let row = async || -> (Option<String>, bool) {
+        crate::session_overrides::claim(&pool, &sid, Some(&key)).await;
+        sqlx::query_as(
+            "SELECT chosen_mode, allow_worktrees FROM session_overrides WHERE session_key = $1",
+        )
+        .bind(&sid)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(row().await, (Some("ask".to_owned()), true));
+    chosen_mode::raise(&pool, &sid, PermissionMode::Auto).await.unwrap();
+    assert_eq!(row().await, (Some("auto".to_owned()), true), "a later claim changes nothing");
 }

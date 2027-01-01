@@ -2,6 +2,7 @@
 	// Find-in-conversation bar: the transcript's own FilterSearchBar plus the
 	// hit stepper that used to live in DrawerToolbar. The counter reads the
 	// server's list, so it is right even for matches older than the loaded page.
+	import { isComposing } from '#lib/ime.ts';
 	import { Field, FilterSearchBar, IconButton, Toggle } from '@dorsk/tsumikit';
 	import type { ConversationSearch } from './convSearch.svelte';
 	import { conversationSearchPlaceholder } from './searchSchema';
@@ -30,6 +31,7 @@
 	const counter = $derived(counterText());
 
 	function onkeydown(e: KeyboardEvent) {
+		if (isComposing(e)) return;
 		if (e.key === 'Enter') {
 			e.preventDefault();
 			void (e.shiftKey ? search.prev() : search.next());

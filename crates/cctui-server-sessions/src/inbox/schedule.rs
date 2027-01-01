@@ -264,6 +264,14 @@ async fn backfill_of(pool: &PgPool, now: DateTime<Utc>, only: Option<Uuid>) -> s
     Ok(set)
 }
 
+/// A run that a session asks for: the event it is to be, and what the session
+/// it starts may spend and start itself.
+#[derive(Debug, Clone)]
+pub struct Start {
+    pub event: Uuid,
+    pub limits: cctui_proto::api::SpawnCapability,
+}
+
 /// A manual run ignores the pause and the overlap policy. `None` when the
 /// caller sees no such preset.
 #[tracing::instrument(target = "otel", skip_all)]
@@ -271,6 +279,17 @@ pub async fn run_now(
     pool: &PgPool,
     owner: Option<Uuid>,
     preset_id: Uuid,
+) -> sqlx::Result<Option<(Uuid, Inserted)>> {
+    run_as(pool, owner, preset_id, None).await
+}
+
+/// [`run_now`], started by a session when `start` is set.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn run_as(
+    pool: &PgPool,
+    owner: Option<Uuid>,
+    preset_id: Uuid,
+    start: Option<&Start>,
 ) -> sqlx::Result<Option<(Uuid, Inserted)>> {
     let found: Option<(Uuid, String)> = sqlx::query_as(
         "SELECT user_id, name FROM presets WHERE id = $1 AND ($2::uuid IS NULL OR user_id = $2)",
@@ -282,7 +301,10 @@ pub async fn run_now(
     let Some((user_id, name)) = found else { return Ok(None) };
     let lane_id = preset_lane(pool, user_id, preset_id, DEFAULT_TOPIC).await?;
     let source_id = format!("{preset_id}@manual-{}", Uuid::new_v4());
-    let payload = serde_json::json!({ "preset_id": preset_id, "manual": true });
+    let mut payload = serde_json::json!({ "preset_id": preset_id, "manual": true });
+    if let Some(start) = start {
+        payload[super::preset::LIMITS] = serde_json::json!(start.limits);
+    }
     let body = format!("Manual run of {name}");
     let event = NewEvent {
         lane_id,
@@ -294,7 +316,8 @@ pub async fn run_now(
         not_before: None,
         expires_at: None,
     };
-    Ok(Some((lane_id, store::insert_event(pool, &event).await?)))
+    let id = start.map(|start| start.event);
+    Ok(Some((lane_id, store::insert_event_as(pool, &event, id).await?)))
 }
 
 #[tracing::instrument(target = "otel", skip_all)]

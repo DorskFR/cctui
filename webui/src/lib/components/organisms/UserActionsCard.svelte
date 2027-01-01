@@ -4,43 +4,93 @@
 	import { renderMarkdown } from '#lib/markdown.ts';
 	import type { UserAction } from '@bindings/UserAction';
 	import type { UserActionStatus } from '@bindings/UserActionStatus';
-	import { foldOf, rememberFold } from './conversation/needsYouFold';
-	import { groupUserActions } from './conversation/userActions';
+	import type { AnswerUserActionRequest } from '@bindings/AnswerUserActionRequest';
+	import type { UserActionAnswered } from '@bindings/UserActionAnswered';
+	import { tick } from 'svelte';
+	import { errMessage } from '#lib/api.ts';
+	import { toasts } from '#lib/toast.svelte.ts';
+	import UserActionOptions from './UserActionOptions.svelte';
+	import { leftOpen, rememberOpen } from './conversation/needsYouFold';
+	import { UNDO_MS, UndoClock } from './conversation/undoClock.svelte';
+	import { dropAnswerDrafts } from './conversation/answerDraft';
+	import { groupUserActions, noteOf, SeenOpen } from './conversation/userActions';
 
 	let {
-		actions,
+		actions = [],
 		interactive,
 		ontick,
-		scope
+		onanswer,
+		onundo,
+		scope,
+		undoMs = UNDO_MS
 	}: {
-		actions: UserAction[];
+		actions?: UserAction[];
 		/** False for an archived or ended session: the list stays readable, ticks stop. */
 		interactive: boolean;
 		ontick: (id: string, status: UserActionStatus) => void;
-		/** The session its fold is remembered for; without one it starts open. */
+		onanswer: (id: string, answer: AnswerUserActionRequest) => Promise<UserActionAnswered>;
+		onundo: (id: string) => Promise<UserActionAnswered>;
+		/** How long Undo is offered. */
+		undoMs?: number;
+		/** The session it starts closed for, or as it was left; without one it starts open. */
 		scope?: string;
 	} = $props();
 
 	/** Open rows shown before "show N more"; blocking rows are never folded. */
 	const VISIBLE_OPEN = 8;
 
-	const groups = $derived(groupUserActions(actions));
+	/** Details up to this many characters are open under a question: they are to be
+	 *  read before the tap. */
+	const LONG_DETAIL = 700;
+
+	// svelte-ignore state_referenced_locally
+	const undoing = new UndoClock(() => actions, undoMs);
+	const settling = $derived(undoing.ids);
+	// Undo brings the words back, so they stay until it is over.
+	$effect(() => dropAnswerDrafts(actions.filter((a) => a.status !== 'open' && !settling.has(a.id)).map((a) => a.id)));
+
+	let busy = $state<Record<string, boolean>>({});
+	async function run(id: string, act: () => Promise<UserActionAnswered>, refused: string) {
+		if (busy[id]) return;
+		busy[id] = true;
+		try {
+			const res = await act();
+			if (!res.applied) toasts.info(refused);
+			else if (res.items.find((i) => i.id === id)?.status !== 'open' && !res.sent) toasts.info(m.user_actions_kept());
+		} catch (e) {
+			toasts.error(errMessage(e));
+		} finally {
+			delete busy[id];
+		}
+	}
+	const give = (id: string, answer: AnswerUserActionRequest) =>
+		run(id, () => onanswer(id, answer), m.user_actions_already_answered());
+	const undo = (id: string) => run(id, () => onundo(id), m.user_actions_already_sent());
+
+	let open = $derived(!scope || leftOpen(scope));
+	/** Anew each time the list is opened. */
+	const seen = $derived(open ? new SeenOpen() : undefined);
+	$effect(() => seen?.note(actions));
+
+	const groups = $derived(groupUserActions(actions, settling, seen?.ids));
 	let showAll = $state(false);
 
-	let folded = $derived(foldOf(scope));
-	const blockingIds = $derived(groups?.open.filter((a) => a.blocking).map((a) => a.id) ?? []);
-	/** A blocking item that came after the fold opens the card again. */
-	const open = $derived(!folded || blockingIds.some((id) => !folded?.includes(id)));
+	let fold = $state<HTMLElement>();
 
-	function setOpen(next: boolean) {
-		folded = next ? null : blockingIds;
-		rememberFold(scope, folded);
+	async function setOpen(next: boolean) {
+		open = next;
+		if (scope) rememberOpen(scope, next);
+		if (!next) return;
+		await tick();
+		// The card is last in the transcript: its list opens below the visible end.
+		fold?.scrollIntoView({ block: 'nearest' });
 	}
 
+	const leading = $derived(groups ? groups.open.filter((a) => a.blocking).length : 0);
 	const visible = $derived.by(() => {
 		if (!groups) return [];
 		if (showAll) return groups.open;
-		return groups.open.slice(0, Math.max(VISIBLE_OPEN, groups.blocking));
+		return groups.open.slice(0, Math.max(VISIBLE_OPEN, leading));
 	});
 	const hidden = $derived(groups ? groups.open.length - visible.length : 0);
 	const done = $derived(groups ? groups.resolved.filter((a) => a.status === 'done').length : 0);
@@ -69,21 +119,50 @@
 
 {#snippet item(a: UserAction)}
 	<li class="ua-item" class:ua-blocking={a.blocking} data-ua-row data-blocking={a.blocking || undefined}>
-		{#if interactive}
+		{#if interactive && !a.options?.length && !settling.has(a.id)}
 			<span class="ua-check">
-				<Checkbox label={a.title} labelHidden checked={false} onchange={() => ontick(a.id, 'done')} />
+				<Checkbox
+					label={a.title}
+					labelHidden
+					checked={a.status === 'done'}
+					disabled={a.status !== 'open'}
+					onchange={() => ontick(a.id, 'done')}
+				/>
 			</span>
 		{/if}
 		<div class="ua-body">
 			{#if a.detail}
-				<Disclosure chevron={false} flush>
+				<Disclosure chevron={false} flush open={!!a.options?.length && a.detail.length <= LONG_DETAIL}>
 					{#snippet header({ open })}
 						<span class="ua-line">{@render title(a)}{@render chevron(open)}</span>
 					{/snippet}
-					<div class="ua-detail">{@html renderMarkdown(a.detail ?? '')}</div>
+					<div class="ua-detail md-read">{@html renderMarkdown(a.detail ?? '')}</div>
 				</Disclosure>
 			{:else}
 				{@render title(a)}
+			{/if}
+			{#if settling.has(a.id) || (a.status === 'done' && a.options?.length)}
+				<div class="ua-given" role="status">
+					<Icon name="check-circle" tone="ok" />
+					<Text size="sm">{m.user_actions_answered({ answer: noteOf(a) })}</Text>
+					{#if settling.has(a.id)}
+						<Button variant="link" size="sm" disabled={busy[a.id]} onclick={() => undo(a.id)}>{m.user_actions_undo()}</Button>
+					{/if}
+				</div>
+			{:else if a.status === 'dropped' && a.options?.length}
+				<div class="ua-given" role="status">
+					<Icon name="x-circle" />
+					<Text size="sm" tone="faint">{m.user_actions_status_dropped()}</Text>
+				</div>
+			{:else if interactive && a.options?.length}
+				<UserActionOptions
+					item={a.id}
+					title={a.title}
+					options={a.options}
+					multi={a.multi}
+					disabled={busy[a.id]}
+					onanswer={(answer) => give(a.id, answer)}
+				/>
 			{/if}
 		</div>
 	</li>
@@ -91,19 +170,19 @@
 
 {#if groups}
 	<Card padding="sm" style="margin:var(--sp-2) 0">
-		<div class="ua-fold">
+		<div class="ua-fold" bind:this={fold}>
 			<Disclosure size="compact" chevron="start" flush {open} onchange={setOpen}>
 				{#snippet header()}
 					<div class="ua-head">
 						<Text size="sm" weight="semibold">{m.user_actions_heading()}</Text>
-						<Badge tone="neutral" size="xs">{groups.open.length}</Badge>
+						<Badge tone="neutral" size="xs">{groups.waiting}</Badge>
 						{#if groups.blocking > 0}
 							<Badge tone="warn" size="xs">{m.user_actions_blocking_badge()}</Badge>
 						{/if}
 					</div>
 				{/snippet}
 				<div class="ua-panel">
-					{#if groups.blocking > 0}
+					{#if leading > 0}
 						<ul class="ua-list ua-blocking-group" aria-label={m.user_actions_blocking_badge()}>
 							{#each visible.filter((a) => a.blocking) as a (a.id)}
 								{@render item(a)}
@@ -117,7 +196,7 @@
 							{/each}
 						</ul>
 					{/if}
-					{#if groups.open.length > Math.max(VISIBLE_OPEN, groups.blocking)}
+					{#if groups.open.length > Math.max(VISIBLE_OPEN, leading)}
 						<div class="ua-more">
 							<Button variant="link" size="sm" onclick={() => (showAll = !showAll)}>
 								{showAll ? m.user_actions_show_less() : m.user_actions_show_more({ count: hidden })}
@@ -143,7 +222,7 @@
 											</span>
 											<span class="ua-resolved-text">
 												<span class="ua-resolved-title"><Text size="xs" tone="faint">{a.title}</Text></span>
-												{#if a.note}<Text size="xs" tone="faint" italic>{a.note}</Text>{/if}
+												{#if a.note}<Text size="xs" tone="faint" italic>{noteOf(a)}</Text>{/if}
 											</span>
 										</li>
 									{/each}
@@ -158,6 +237,9 @@
 {/if}
 
 <style>
+	.ua-fold {
+		scroll-margin-block: var(--sp-6);
+	}
 	.ua-head {
 		display: flex;
 		align-items: center;
@@ -259,6 +341,12 @@
 		text-align: start;
 		overflow-wrap: anywhere;
 		min-width: 0;
+	}
+	.ua-given {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-2);
+		min-height: var(--touch-target);
 	}
 	.ua-more {
 		display: flex;

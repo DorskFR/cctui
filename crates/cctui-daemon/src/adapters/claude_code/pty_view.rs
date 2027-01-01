@@ -565,6 +565,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 command_id: None,
                 turn_id: None,
+                prompt_id: None,
             })
             .await
             .unwrap();

@@ -1,4 +1,6 @@
-use super::settings::{LaunchPolicy, ensure_hook_settings, with_daemon_path};
+use super::settings::{
+    LaunchPolicy, ensure_hook_settings, keep_spec_flags, resume_mode, with_daemon_path,
+};
 use super::{
     AdapterEvent, Arc, Context, DeferredDispatch, DispatchDoneTracker, Driver, Duration, EndReason,
     ForkParents, HookPosture, JobIds, LaunchArgs, LaunchEnv, Path, PathBuf, SpawnWatchdog,
@@ -39,7 +41,7 @@ impl Launcher {
         local_id: &str,
         env: &std::collections::BTreeMap<String, String>,
     ) -> anyhow::Result<()> {
-        self.resume_worker(sock, short, local_id, None, None, env).await
+        self.resume_worker(sock, short, local_id, Some(local_id), None, env).await
     }
 
     /// The single source of gateway-routing env for every worker (re)launch:
@@ -131,6 +133,8 @@ impl Launcher {
         if alive(&has) {
             return Ok(());
         }
+        // The roster still names the start of the worker that ended.
+        let _ = socket::take_known_empty(short, None);
 
         // Re-derive the gateway env + per-account settings from the server's
         // durable binding, falling back to the pushed `env` hint if the pull is
@@ -146,12 +150,29 @@ impl Launcher {
         let seal_key = self.machine_key.as_deref();
         let posture = HookPosture::recover(short, seal_key, &launch)
             .with_context(|| format!("refusing to resume {short} without its hook policy"))?;
+        let mode = resume_mode(short, seal_key, posture.whip, &launch)
+            .with_context(|| format!("refusing to resume {short} without its permission mode"))?;
+        // The server has one name for `auto` and `acceptEdits`.
+        let reported = launch
+            .permission_mode
+            .map(cctui_proto::adapter::PermissionMode::claude_flag)
+            .filter(|before| (*before, mode.as_deref()) != ("auto", Some("acceptEdits")));
         let env = launch.env;
         let st = StateJson::read(&self.jobs_root, short);
         // The relay is keyed by the cctui session id the server bound the
         // capability to, never a rotated `resumeSessionId`.
-        let mcp_config = agent_relay_config(short, local_id, launch.spawn_capability.as_ref());
+        let mcp_config =
+            agent_relay_config(short, local_id, launch.spawn_capability.as_ref(), &launch.lent);
         let relay_session = mcp_config.is_some().then_some(local_id);
+        // The conversation brings its model back, but neither a variant of it nor the effort.
+        let model = st.as_ref().and_then(|s| s.model.clone()).or_else(|| {
+            super::settings::launched_variant(short, seal_key, launch.model.as_deref())
+        });
+        let effort = st
+            .as_ref()
+            .and_then(|s| s.effort.clone())
+            .or_else(|| launch.effort.clone())
+            .or_else(|| super::settings::launched_effort(short, seal_key));
         // Carry the gateway env + the session's model/effort (from `state.json`)
         // into the managed `--settings` file so a spare-claimed resume
         // keeps its routing env and model/effort — the settings file survives the
@@ -162,11 +183,11 @@ impl Launcher {
             short,
             launch.settings.as_ref(),
             &env,
-            st.as_ref().and_then(|s| s.model.as_deref()),
-            st.as_ref().and_then(|s| s.effort.as_deref()),
+            model.as_deref(),
+            effort.as_deref(),
             launch.whip_phrases.as_ref(),
             relay_session,
-            LaunchPolicy { policy: posture.policy.as_ref(), seal_key },
+            LaunchPolicy { policy: posture.policy.as_ref(), seal_key, mode: mode.as_deref() },
         )?
         .to_string_lossy()
         .into_owned();
@@ -174,10 +195,12 @@ impl Launcher {
         // `/clear`/`/compact` rotate the live conversation into the id recorded
         // in `resumeSessionId`; resuming the stale spawn id would fork the
         // conversation back at the pre-reset state. When state.json is
-        // gone, fall back to the id/cwd the server passed from its DB row.
+        // gone, fall back to the id kept while it ran, then to the id/cwd the
+        // server passed from its DB row.
         let session_id = st
             .as_ref()
             .and_then(|s| s.resume_session_id.clone().or_else(|| s.session_id.clone()))
+            .or_else(|| super::conversation::kept_for(short, local_id, seal_key))
             .or_else(|| fallback_session_id.map(str::to_owned))
             .ok_or_else(|| {
                 anyhow::anyhow!("no session id on disk or from caller to resume {short}")
@@ -186,6 +209,7 @@ impl Launcher {
             .as_ref()
             .and_then(|s| s.cwd.clone())
             .or_else(|| fallback_cwd.map(str::to_owned))
+            .or_else(|| super::super::transcript::launch_cwd(&self.projects_root, local_id))
             .ok_or_else(|| anyhow::anyhow!("no cwd on disk or from caller to resume {short}"))?;
 
         // NB: resume deliberately does NOT pass `--model`/`--effort`.
@@ -199,6 +223,7 @@ impl Launcher {
             settings_path: Some(settings_arg),
             plugin_dirs: launch.plugin_dirs,
             mcp_config,
+            permission_flag: mode.clone(),
             ..resume_launch(&session_id)
         };
         let ids = JobIds::existing(short, session_id);
@@ -213,6 +238,14 @@ impl Launcher {
             .await
             .with_context(|| format!("resume dispatch for hibernated session {short}"))?;
         tracing::info!(?resp, %short, %session_id, "resumed hibernated session via dispatch");
+        if let Some(text) = reported
+            .zip(mode.as_deref())
+            .and_then(|(before, now)| super::settings::stricter_again(before, now))
+            && super::settings::say_mode(short)
+        {
+            let payload = super::settings::mode_marker(&text);
+            let _ = self.events.send(crate::adapters::message(local_id, payload)).await;
+        }
         if served_by_spare(&resp) {
             super::super::canary::mark_spare(&session_id);
         }
@@ -709,8 +742,12 @@ impl Launcher {
     ) -> anyhow::Result<()> {
         let (short, session_id) = (ids.short.as_str(), ids.session_id.as_str());
         launch.plugin_dirs.clone_from(&launch_env.plugin_dirs);
-        launch.mcp_config =
-            agent_relay_config(short, session_id, launch_env.spawn_capability.as_ref());
+        launch.mcp_config = agent_relay_config(
+            short,
+            session_id,
+            launch_env.spawn_capability.as_ref(),
+            &launch_env.lent,
+        );
         let settings = ensure_hook_settings(
             &self.hook_socket_path,
             spec.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip),
@@ -724,8 +761,10 @@ impl Launcher {
             LaunchPolicy {
                 policy: spec.hook_policy.as_ref(),
                 seal_key: self.machine_key.as_deref(),
+                mode: spec.permission_mode.map(cctui_proto::adapter::PermissionMode::claude_flag),
             },
         )?;
+        keep_spec_flags(short, spec, self.machine_key.as_deref());
         launch.settings_path = Some(settings.to_string_lossy().into_owned());
         Ok(())
     }
@@ -1016,9 +1055,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_detached_dispatch_reports_ok_once_the_daemon_answers() {
-        let dir = std::env::temp_dir().join(format!("cctui-dd-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("d.sock");
+        let sock = crate::scratch::scratch("cctui-dd").join("d.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1042,9 +1079,7 @@ mod tests {
     /// A claude daemon that accepts every `dispatch` and answers `list` with
     /// `listed` — so the worker either shows up in the roster or never does.
     fn fake_daemon(listed: Vec<String>) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cctui-wd-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("d.sock");
+        let sock = crate::scratch::scratch("cctui-wd").join("d.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         tokio::spawn(async move {
             loop {
@@ -1093,7 +1128,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_accepted_dispatch_whose_worker_never_starts_fails_with_the_log_tail() {
-        let log = std::env::temp_dir().join(format!("cctui-wd-{}.log", uuid::Uuid::new_v4()));
+        let log = crate::scratch::scratch("cctui-wd").join("daemon.log");
         std::fs::write(&log, "supervisor up\nError: spawn claude ENOENT\n").unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         watched(fake_daemon(Vec::new()), &log).run_detached(tx, Some(uuid::Uuid::new_v4()));
@@ -1107,7 +1142,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_accepted_dispatch_is_launched_once_the_worker_is_in_the_roster() {
-        let log = std::env::temp_dir().join(format!("cctui-wd-{}.log", uuid::Uuid::new_v4()));
+        let log = crate::scratch::scratch("cctui-wd").join("daemon.log");
         let (tx, mut rx) = mpsc::channel(4);
         let short = "abcd1234".to_owned();
         let mut dispatch = watched(fake_daemon(vec![short.clone()]), &log);

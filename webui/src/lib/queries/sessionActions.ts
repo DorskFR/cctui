@@ -17,6 +17,7 @@ import type { KeepaliveState } from "@bindings/KeepaliveState";
 import type { SessionKeepaliveRequest } from "@bindings/SessionKeepaliveRequest";
 import { m } from "#lib/paraglide/messages.js";
 import { toasts } from "../toast.svelte";
+import { archivedHere } from "../voice/archivedHere";
 import type { BatchArchiveResponse } from "@bindings/BatchArchiveResponse";
 
 /** Build a placeholder card for an in-flight dispatch. Mirrors the
@@ -109,7 +110,10 @@ export function useSessionActions() {
     // Single-row archive is a deliberate gesture on that one session, so it
     // may archive a pinned session; batches and automations never can.
     archive: (id: string) =>
-      andThen(api.post<void>(`/sessions/${id}/archive?force=true`), inval),
+      andThen(api.post<void>(`/sessions/${id}/archive?force=true`), () => {
+        archivedHere([id]);
+        inval();
+      }),
     unarchive: (id: string) =>
       andThen(api.post<void>(`/sessions/${id}/unarchive`), inval),
     setAgentAnswers: (id: string, enabled: boolean) =>
@@ -162,6 +166,7 @@ export function useSessionActions() {
     archiveMany: async (ids: string[]) => {
       if (ids.length === 0) return;
       const res = await api.post<BatchArchiveResponse>("/sessions/archive", { ids });
+      archivedHere(ids.filter((id) => !res.skipped_pinned.includes(id)));
       const refused = res.skipped_pinned.length;
       if (refused > 0) toasts.info(m.archive_refused_pinned({ count: refused }));
       inval();

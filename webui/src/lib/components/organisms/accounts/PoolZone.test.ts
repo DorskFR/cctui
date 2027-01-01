@@ -45,11 +45,11 @@ describe('PoolZone legend counts its members', () => {
 	});
 
 	it('pluralises the failover variant for a single member', () => {
-		expect(legend(1, true)).toContain('pool · 1 account · failover armed');
+		expect(legend(1, true)).toContain('pool · 1 account · can move');
 	});
 
 	it('pluralises the failover variant for two members', () => {
-		expect(legend(2, true)).toContain('pool · 2 accounts · failover armed');
+		expect(legend(2, true)).toContain('pool · 2 accounts · can move');
 	});
 });
 
@@ -95,7 +95,7 @@ describe('PoolZone gauges', () => {
 		const block = document.querySelector('[data-journey="pool-usage"]');
 		expect(block).not.toBeNull();
 		expect(block?.textContent).toContain('43%');
-		expect(block?.textContent).toContain('Failover off');
+		expect(block?.textContent).toContain('Running sessions stay on their account');
 	});
 
 	it("passes the members' usage down so an expiring reset shows on the pool", () => {

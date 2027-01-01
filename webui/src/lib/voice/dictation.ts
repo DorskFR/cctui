@@ -4,6 +4,7 @@ import { api } from '#lib/api.ts';
 import type { VoiceTranscript } from '@bindings/VoiceTranscript';
 import { echo } from './echo.svelte.ts';
 import { dictates } from './playback';
+import { wakeSpeech } from './wakeSpeech';
 import { WHISPER_RMS } from './whisper';
 
 const PREFERRED = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
@@ -14,7 +15,7 @@ export function pickMime(supported: (t: string) => boolean): string | undefined 
 
 export async function transcribeBlob(blob: Blob, language?: string, signal?: AbortSignal): Promise<string> {
 	const form = new FormData();
-	form.append('file', blob, 'clip.webm');
+	form.append('file', blob, blob.type === 'audio/wav' ? 'clip.wav' : 'clip.webm');
 	if (language) form.append('language', language);
 	const res = await api.postForm<VoiceTranscript>('/voice/transcribe', form, { signal });
 	return res.text.trim();
@@ -51,6 +52,8 @@ export class Dictation {
 	private chunks: Blob[] = [];
 	private stream: MediaStream | null = null;
 	private wanted = false;
+	/** The latest start: a microphone that opens for an earlier one is closed. */
+	private run = 0;
 	private lastLevel = 0;
 	private readonly device: () => { micId?: string; language?: string };
 	private readonly onlevel?: (level: number) => void;
@@ -98,6 +101,7 @@ export class Dictation {
 	async start() {
 		if (this.recorder || this.wanted) return;
 		this.wanted = true;
+		const run = ++this.run;
 		dictates(this, true);
 		this.voicedTicks = 0;
 		this.whisperedTicks = 0;
@@ -109,17 +113,20 @@ export class Dictation {
 		try {
 			stream = await echo.open(this.device().micId);
 		} catch (e) {
+			if (run !== this.run) return;
 			this.wanted = false;
 			dictates(this, false);
 			this.closeMeter();
 			throw e;
 		}
-		if (!this.wanted) {
+		if (!this.wanted || run !== this.run) {
 			for (const t of stream.getTracks()) t.stop();
+			if (run !== this.run) return;
 			dictates(this, false);
 			this.closeMeter();
 			return;
 		}
+		wakeSpeech((clip) => transcribeBlob(clip));
 		this.stream = stream;
 		const mimeType = pickMime((t) => MediaRecorder.isTypeSupported(t));
 		this.recorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);

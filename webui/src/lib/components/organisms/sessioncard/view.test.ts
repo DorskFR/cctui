@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SessionListItem } from '@bindings/SessionListItem';
-import { needsYouOf, projectOf, queuedMachineOf, railOf, rowBarOf, scheduledLaunchOf, statusLabel, titleOf } from './view';
+import { buildView, needsYouOf, projectOf, queuedMachineOf, railOf, rowBarOf, scheduledLaunchOf, statusLabel, titleOf } from './view';
 
 const session = (over: Partial<SessionListItem>): SessionListItem =>
 	({ id: 'a1e5bd0f2c3d4e5f6', labels: [], working_dir: '/home/me/cctui', ...over }) as SessionListItem;
@@ -125,5 +125,39 @@ describe('rowBarOf', () => {
 		expect(rowBarOf('failed', false, null)).toBe('var(--danger)');
 		expect(rowBarOf(null, true, 200)).toContain('var(--info)');
 		expect(rowBarOf('working', false, null)).toBe('transparent');
+	});
+});
+
+describe('a first message nobody took', () => {
+	const at = '2026-12-26T11:13:53Z';
+	const view = (over: Partial<SessionListItem>, afterMs: number) =>
+		buildView(session({ status: 'active', registered_at: at, metadata: { first_prompt: true }, ...over }), {
+			child: false,
+			showMachine: false,
+			now: Date.parse(at) + afterMs,
+			preview: null,
+			highlight: [],
+			subagentCost: null,
+			pendingCount: 0,
+			unreadCount: 0,
+			draft: false,
+			draftLaunching: false
+		});
+
+	it('is said after a minute, with the bar of a session that waits', () => {
+		expect(view({}, 59_000).unheard).toBe(false);
+		expect(view({}, 60_000)).toMatchObject({ unheard: true, rail: 'attention' });
+	});
+
+	it('is not said of a session that answered, had no message, asks or is over', () => {
+		for (const over of [
+			{ last_message_at: at },
+			{ last_tool_at: at },
+			{ metadata: {} },
+			{ attention: 'needs_input' },
+			{ status: 'archived' },
+			{ ended_at: at }
+		] as Partial<SessionListItem>[])
+			expect(view(over, 600_000).unheard, JSON.stringify(over)).toBe(false);
 	});
 });

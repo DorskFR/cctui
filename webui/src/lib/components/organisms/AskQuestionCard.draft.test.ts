@@ -2,12 +2,14 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import AskQuestionCard from './AskQuestionCard.svelte';
+import { settle } from './conversation/answerGuard';
 import { m } from '#lib/paraglide/messages.js';
 import { reactiveProps } from '#lib/components/molecules/listBoundary.props.svelte.ts';
 
 const ask = (question: string, labels: string[]) => [
 	{ question, multiSelect: false, options: labels.map((label) => ({ label })) }
 ];
+settle.ms = 0;
 let comp: ReturnType<typeof mount> | null = null;
 const close = async () => {
 	if (comp) await unmount(comp);

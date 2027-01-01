@@ -2,6 +2,7 @@
 	import { Badge, Button, Field, IconButton, Input, Kbd, Select, Text, Textarea } from '@dorsk/tsumikit';
 	import { m } from '#lib/paraglide/messages.js';
 	import Error from '#lib/components/atoms/Error.svelte';
+	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { looseSettings } from './pages.logic';
 	import { usageProbeOptions } from '#lib/providers.ts';
 	import { useUsageProbes } from '#lib/queries/index.ts';
@@ -123,8 +124,7 @@
 		<div class="block">
 			<Text as="div" tone="muted" size="sm">{m.providers_advanced_title()}</Text>
 			<Text as="div" tone="faint" size="xs">
-				{m.providers_advanced_help_before()}
-				<Text variant="code">"editorMode": "vim"</Text>{m.providers_advanced_help_after()}
+				<InlineCode text={m.providers_advanced_help({ key: SLOT })} code={'"editorMode": "vim"'} />
 			</Text>
 			{#each loose as [k, v] (k)}
 				<div class="loose">

@@ -14,7 +14,7 @@ fn a_followup_name_bumps_the_counter_of_a_user_set_name() {
 }
 
 fn found(name: &str, size: usize) -> Found {
-    Found { name: name.to_owned(), bytes: vec![b'x'; size], content_type: None }
+    Found { name: name.to_owned(), bytes: vec![b'x'; size], content_type: None, stored: None }
 }
 
 fn collected(found: Vec<Found>) -> Collected {

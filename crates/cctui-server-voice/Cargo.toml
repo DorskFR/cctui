@@ -9,6 +9,9 @@ doctest = false
 [lints]
 workspace = true
 
+[features]
+test-support = ["cctui-server-kernel/test-support"]
+
 [dependencies]
 cctui-proto.workspace = true
 cctui-server-kernel.workspace = true
@@ -24,6 +27,7 @@ tokio.workspace = true
 tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+unicode-normalization = "0.1.25"
 uuid.workspace = true
 
 [dev-dependencies]

@@ -10,6 +10,10 @@ export function isMac(): boolean {
 	return /Mac|iPhone|iPad|iPod/i.test(p) || /Mac/i.test(ua);
 }
 
+/** The cctui app for Android, which shows this page and has no tabs. */
+export const inPhoneApp = (): boolean =>
+	typeof navigator !== 'undefined' && /\bcctui-android\b/.test(navigator.userAgent || '');
+
 /** True when a keydown event carries the platform submit chord (Ctrl/⌘ + Enter).
  *  Both modifiers are accepted on every platform so external keyboards work. */
 export function isSubmitChord(e: KeyboardEvent): boolean {

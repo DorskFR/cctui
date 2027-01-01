@@ -8,11 +8,16 @@ import type { ClientInit, HandleClientError } from '@sveltejs/kit/hooks';
 import { toasts } from '#lib/toast.svelte.ts';
 import { m } from '#lib/paraglide/messages.js';
 import { isStaleChunkError, recoverFromStaleChunk } from '#lib/staleChunk.ts';
+import { reportCrash } from '#lib/crash.ts';
+import { inCall } from '#lib/voice/inCall.ts';
 import { initTelemetry } from '#lib/telemetry.ts';
 
 function swallowedAsStaleChunk(text: string): boolean {
-	return isStaleChunkError(text) && recoverFromStaleChunk();
+	return isStaleChunkError(text) && recovers();
 }
+
+/** Loading the page anew would end a running call: then the failure is shown. */
+const recovers = () => !inCall() && recoverFromStaleChunk();
 
 /** Benign browser notices that arrive as `error` events but are not app
  *  failures. The ResizeObserver one fires whenever a resize handler causes
@@ -68,7 +73,7 @@ if (typeof window !== 'undefined') {
 	// Vite preempts the rejection for its own preloads; without this the failure
 	// is only reachable as an unhandled `vite:preloadError`.
 	window.addEventListener('vite:preloadError', ((e: Event) => {
-		if (recoverFromStaleChunk()) e.preventDefault();
+		if (recovers()) e.preventDefault();
 	}) as EventListener);
 }
 
@@ -76,11 +81,14 @@ export const init: ClientInit = () => {
 	void initTelemetry();
 };
 
-export const handleError: HandleClientError = ({ error, kind }) => {
+export const handleError: HandleClientError = ({ error, kind, event }) => {
 	// The error page already shows these; a toast would repeat it.
 	if (kind === 'app' || (kind === 'framework' && error.status === 404)) return;
 	const text = message(error);
-	if (!ignored(error) && !swallowedAsStaleChunk(text)) toasts.error(text);
+	if (!ignored(error) && !swallowedAsStaleChunk(text)) {
+		reportCrash(error, event?.route?.id);
+		toasts.error(text);
+	}
 	// Returned shape is exposed to the app as `page.error`; keep it message-only.
 	return { message: text };
 };

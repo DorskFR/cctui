@@ -57,6 +57,21 @@ extra_rw_flags() {
     IFS=$_OLDIFS
 }
 
+# The sandbox of everything that runs the task's code: the daemon's tree and the
+# guard's gate and judge commands.
+agent_sandbox() {
+    printf '%s\n' \
+        --ro /usr --ro /lib --ro /lib64 --ro /bin --ro /sbin --ro /etc --ro /proc \
+        --ro /prompts --ro /var/run/guard-proxy-ca \
+        --ro "$CONTEXT_DIR"
+    extra_ro_flags
+    printf '%s\n' \
+        --rw /dev --rw /tmp --rw /workspace --rw "/home/${WORKER_USER}" \
+        --ro /var/run/workflow-guard --ro /var/run/guard-proxy --rw /var/run/gpg-agent
+    extra_rw_flags
+    printf '%s\n' --user "$WORKER_UID"
+}
+
 # CCTUI_GUARD_EXEC=1 (exactly) makes cctui-guard authorise every exec of the
 # supervised tree via a seccomp user-notification filter, and makes the
 # supervisor's RW paths noexec. Any other value, or unset, leaves both off.
@@ -74,6 +89,12 @@ landlock_strict_on() { [ "${CCTUI_LANDLOCK_STRICT:-}" != 0 ]; }
 landlock_strict_flags() {
     landlock_strict_on || return 0
     printf '%s\n' --strict
+}
+
+# A guard that binds must not be one the agent can stop.
+signal_scope_flags() {
+    [ "${GUARD_ON:-}" = on ] && [ "${CCTUI_GUARD_CLAUDE:-}" = enforce ] && ! is_root || return 0
+    printf '%s\n' --require-signal-scope
 }
 
 # Must match the adapters' default binaries (deploy/tests/test-agent-probe.sh)
@@ -891,22 +912,26 @@ phase_network() {
     log "guard-proxy started (mode=$NET_MODE, pid $GUARD_PROXY_PID)"
 }
 
+# The checked-out ref may carry the hooks its repo is configured to use, and
+# nothing here runs in the agent's sandbox: git runs none of them.
+ws_git() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+
 # $1 = repo dir, $2 = fetch URL (may embed a token; falls back to origin)
 ensure_base_branch() {
     _bd="$1"
     _burl="${2:-origin}"
-    if [ "$(git -C "$_bd" rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
-        git -C "$_bd" fetch -q "$_burl" --unshallow 2>/dev/null \
-            || git -C "$_bd" fetch -q "$_burl" 2>/dev/null || true
+    if [ "$(ws_git -C "$_bd" rev-parse --is-shallow-repository 2>/dev/null)" = "true" ]; then
+        ws_git -C "$_bd" fetch -q "$_burl" --unshallow 2>/dev/null \
+            || ws_git -C "$_bd" fetch -q "$_burl" 2>/dev/null || true
     fi
-    _def=$(git -C "$_bd" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's,^origin/,,')
-    [ -n "$_def" ] || _def=$(git -C "$_bd" ls-remote --symref "$_burl" HEAD 2>/dev/null \
+    _def=$(ws_git -C "$_bd" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's,^origin/,,')
+    [ -n "$_def" ] || _def=$(ws_git -C "$_bd" ls-remote --symref "$_burl" HEAD 2>/dev/null \
         | awk '$1 == "ref:" { sub("refs/heads/", "", $2); print $2; exit }')
     [ -n "$_def" ] || return 0
-    git -C "$_bd" fetch -q "$_burl" "+refs/heads/${_def}:refs/remotes/origin/${_def}" 2>/dev/null || true
-    git -C "$_bd" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/${_def}" 2>/dev/null || true
-    git -C "$_bd" branch -f "$_def" "refs/remotes/origin/${_def}" 2>/dev/null \
-        && log "workspace: base branch ${_def} @ $(git -C "$_bd" rev-parse --short "refs/remotes/origin/${_def}" 2>/dev/null)" \
+    ws_git -C "$_bd" fetch -q "$_burl" "+refs/heads/${_def}:refs/remotes/origin/${_def}" 2>/dev/null || true
+    ws_git -C "$_bd" symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/${_def}" 2>/dev/null || true
+    ws_git -C "$_bd" branch -f "$_def" "refs/remotes/origin/${_def}" 2>/dev/null \
+        && log "workspace: base branch ${_def} @ $(ws_git -C "$_bd" rev-parse --short "refs/remotes/origin/${_def}" 2>/dev/null)" \
         || true
 }
 
@@ -931,12 +956,12 @@ phase_workspace() {
                 _wid=${_wid%_}
                 eval "_wtok=\${GITHUB_TOKEN_${_wid}:-}"
             fi
-            _wurl=$(git -C "/workspace/${TASK_REPO}" remote get-url origin 2>/dev/null || echo "")
+            _wurl=$(ws_git -C "/workspace/${TASK_REPO}" remote get-url origin 2>/dev/null || echo "")
             [ -n "$_wtok" ] && [ -n "$_wurl" ] \
                 && _wurl=$(printf '%s' "$_wurl" | sed "s,^https://,https://${_wtok}@,")
             if git_retry "workspace: fetch $TASK_REPO_REF" \
-                    git -C "/workspace/${TASK_REPO}" fetch -q -- "${_wurl:-origin}" "$TASK_REPO_REF" 2>/dev/null \
-                    && git -C "/workspace/${TASK_REPO}" checkout -q FETCH_HEAD 2>/dev/null; then
+                    ws_git -C "/workspace/${TASK_REPO}" fetch -q -- "${_wurl:-origin}" "$TASK_REPO_REF" 2>/dev/null \
+                    && ws_git -C "/workspace/${TASK_REPO}" checkout -q FETCH_HEAD 2>/dev/null; then
                 log "workspace: checked out TASK_REPO_REF=$TASK_REPO_REF"
             else
                 log "WARNING: could not check out TASK_REPO_REF=$TASK_REPO_REF (baked HEAD left as-is)"
@@ -984,17 +1009,17 @@ phase_workspace() {
                 */../*|*/./*|*//*) ;;
                 *) rm -rf "$_dest" ;;
             esac
-            mkdir -p "$_dest" && git clone --filter=blob:none "$_curl" "$_dest" 2>/dev/null
+            mkdir -p "$_dest" && ws_git clone --filter=blob:none "$_curl" "$_dest" 2>/dev/null
         }
         if git_retry "workspace: clone ${TASK_REPO:-repo}" ws_clone; then
             if [ -n "${TASK_REPO_REF:-}" ]; then
                 git_retry "workspace: fetch $TASK_REPO_REF" \
-                    git -C "$_dest" fetch -q -- "$_curl" "$TASK_REPO_REF" 2>/dev/null \
-                    && git -C "$_dest" checkout -q FETCH_HEAD 2>/dev/null \
+                    ws_git -C "$_dest" fetch -q -- "$_curl" "$TASK_REPO_REF" 2>/dev/null \
+                    && ws_git -C "$_dest" checkout -q FETCH_HEAD 2>/dev/null \
                     || log "WARNING: could not check out TASK_REPO_REF=$TASK_REPO_REF"
             fi
             ensure_base_branch "$_dest" "$_curl"
-            git -C "$_dest" remote set-url origin "$TASK_REPO_URL" 2>/dev/null || true
+            ws_git -C "$_dest" remote set-url origin "$TASK_REPO_URL" 2>/dev/null || true
             log "workspace: cloned ${TASK_REPO} into $_dest${TASK_REPO_REF:+ @ ${TASK_REPO_REF}}"
         else
             log "WARNING: TASK_REPO_URL clone failed; /workspace left empty"
@@ -1124,7 +1149,7 @@ pack_dir_inside() {
 }
 
 # The paths outside the pack that its links may lead to: a subset of what
-# run_supervised_daemon opens to the agent, without /proc, /dev and /tmp.
+# agent_sandbox opens to the agent, without /proc, /dev and /tmp.
 pack_link_roots() {
     for _r in /usr /lib /lib64 /bin /sbin /etc /prompts /workspace "/home/${WORKER_USER}"; do
         printf '%s\n' "$_r"
@@ -1666,8 +1691,11 @@ worker_on_exit() {
     if [ -s "$RESULT_FILE" ] && jq -e . "$RESULT_FILE" >/dev/null 2>&1; then
         send_callback "$(cat "$RESULT_FILE")"
     elif dispatch_done_marker; then
-        send_callback "$(jq -nc --arg id "${TASK_ID:-}" \
-            '{task_id:$id, status:"failed", cause:"idle-without-result", error:"session ended its turn without writing a result"}')"
+        # Such a job used to end before its turn did, with only the second sentence: callers look for it.
+        _exited=""
+        ! guard_exited || _exited=": worker exited (code $_code) without a valid result"
+        send_callback "$(jq -nc --arg id "${TASK_ID:-}" --arg more "$_exited" \
+            '{task_id:$id, status:"failed", cause:"idle-without-result", error:("session ended its turn without writing a result"+$more)}')"
     else
         send_callback "$(jq -nc --arg id "${TASK_ID:-}" --arg code "$_code" \
             '{task_id:$id, status:"failed", error:("worker exited (code "+$code+") without a valid result")}')"
@@ -1745,6 +1773,7 @@ phase_guard() {
     set -- --prompt "$_prompt" \
            --rules "$_rules" \
            --listen "127.0.0.1:${GUARD_PORT}" \
+           --listen-unix "$(dirname "$GUARD_STATE")/guard.sock" \
            --state "$GUARD_STATE" \
            --policy-out "$POLICY_FILE"
     # When a pack supplies guard-rules, GUARD_RULES_BASE holds the operator base
@@ -1780,6 +1809,11 @@ phase_guard() {
     if [ -n "$_gr_addr" ]; then
         set -- "$@" --proxy-ready "$_gr_addr"
     fi
+    # Gates get the agent's sandbox. No exec interception there: its socket takes
+    # one listener.
+    for _gw in cctui-supervisor $(agent_sandbox) $(landlock_strict_flags) --; do
+        set -- "$@" "--gate-wrapper=$_gw"
+    done
 
     is_root || log "WARNING: guard: non-root start, cctui-guard runs as the agent's uid $(id -u)"
     cctui-guard "$@" &
@@ -2122,6 +2156,13 @@ install_guard_shims() {
     # judged and logged, not refused.
     _mode=watch
     [ "${CCTUI_GUARD_CLAUDE:-}" != enforce ] || _mode=enforce
+    _managed="${GUARD_CLAUDE_SETTINGS:-/etc/claude-code/managed-settings.json}"
+    if grep -qF "$_shims/claude/pretool.sh managed" "$_managed" 2>/dev/null; then
+        printf '%s\n' "$_mode" > "$(dirname "$GUARD_STATE")/claude-mode" \
+            || fail_dispatch "the guard's mode for claude can't be written, so the agent was not started"
+        log "guard: claude asks the guard ($_mode), registered in $_managed"
+        return 0
+    fi
     _hooks="${CLAUDE_CONFIG_DIR:-${_home}/.claude}/settings.json"
     _cmd="$_shims/claude/pretool.sh $_mode ${CCTUI_GUARD_URL:-}"
     worker_dir "${_hooks%/*}" || true
@@ -2278,16 +2319,10 @@ phase_hardening
 # while the daemon never sees the signal.
 run_supervised_daemon() {
     exec cctui-supervisor \
-        --ro /usr --ro /lib --ro /lib64 --ro /bin --ro /sbin --ro /etc --ro /proc \
-        --ro /prompts --ro /var/run/guard-proxy-ca \
-        --ro "$CONTEXT_DIR" \
-        $(extra_ro_flags) \
-        --rw /dev --rw /tmp --rw /workspace --rw "/home/${WORKER_USER}" \
-        --ro /var/run/workflow-guard --ro /var/run/guard-proxy --rw /var/run/gpg-agent \
-        $(extra_rw_flags) \
+        $(agent_sandbox) \
         $(guard_exec_flags) \
         $(landlock_strict_flags) \
-        --user "$WORKER_UID" \
+        $(signal_scope_flags) \
         --report /tmp/hardening.json \
         -- cctui-daemon run --no-auto-update "$@"
 }
@@ -2318,6 +2353,9 @@ WORKER_BOOT_DEADLINE_SECS="${WORKER_BOOT_DEADLINE_SECS:-120}"
 # Exit the wait this long after a valid RESULT_FILE even without a guard exit.
 WORKER_RESULT_GRACE_SECS="${WORKER_RESULT_GRACE_SECS:-60}"
 
+# How long a session may take, after the guard's exit, to end its turn with its report.
+WORKER_EXIT_GRACE_SECS="${WORKER_EXIT_GRACE_SECS:-60}"
+
 # SIGTERM-to-SIGKILL grace for the daemon to flush the transcript tail.
 WORKER_TEARDOWN_GRACE_SECS="${WORKER_TEARDOWN_GRACE_SECS:-10}"
 
@@ -2330,12 +2368,25 @@ dispatch_done_marker() {
     [ -n "$_SHORT" ] && [ -e "$DISPATCH_DONE_MARKER" ]
 }
 
+# The daemon marks the end of a turn for Claude Code only.
+writes_done_marker() {
+    case "${TASK_ADAPTER:-claude-code}" in
+        claude|claude-code) return 0 ;;
+    esac
+    return 1
+}
+
 # Guard signalled completion: state file says {"step":-1}.
 guard_exited() {
     [ "$GUARD_ON" = on ] || return 1
     [ -f "$GUARD_STATE_FILE" ] || return 1
     _step=$(jq -r '.step // empty' "$GUARD_STATE_FILE" 2>/dev/null || true)
     [ "$_step" = "-1" ]
+}
+
+# The guard is gone before the job was done. The agent must not go on without it.
+guard_lost() {
+    [ "$GUARD_ON" = on ] && ! guard_exited && ! result_valid && guard_ended
 }
 
 # The session wrote a valid result JSON, ignoring the guard gate.
@@ -2440,6 +2491,7 @@ await_dispatch_done() {
     _next_probe=0
     _next_recheck=$PREFLIGHT_RECHECK_SECS
     _result_armed=-1
+    _exit_seen=-1
     while :; do
         # The daemon process going away is itself terminal — nothing left to
         # finish the task, so stop waiting and let the trap synthesize a verdict.
@@ -2449,8 +2501,22 @@ await_dispatch_done() {
         fi
         # PRIMARY done-signals — cheap local file reads, every loop.
         if guard_exited; then
-            log "wait: guard signalled completion (step=-1)"
-            return 0
+            if [ "$_exit_seen" -lt 0 ]; then
+                _exit_seen="$_waited"
+                log "wait: guard signalled completion (step=-1)"
+            fi
+            if dispatch_done_marker || ! writes_done_marker \
+                || [ "$((_waited - _exit_seen))" -ge "$WORKER_EXIT_GRACE_SECS" ]; then
+                return 0
+            fi
+            # The server may call the session ended by now: that is no reason to stop here.
+            sleep "$WAIT_POLL_SECS"
+            _waited=$((_waited + WAIT_POLL_SECS))
+            continue
+        fi
+        if guard_lost; then
+            stop_daemon_gracefully
+            fail_dispatch "stopped: the guard of this job ended while the job was running"
         fi
         if result_ready; then
             log "wait: result file ready (guard-less done)"

@@ -12,6 +12,7 @@ import type { PluginProxySecret } from "@bindings/PluginProxySecret";
 import type { SessionListResponse } from "@bindings/SessionListResponse";
 import type { HiddenOwnerKind } from "@bindings/HiddenOwnerKind";
 import type { HiddenOwners } from "@bindings/HiddenOwners";
+import type { LentApp } from "@bindings/LentApp";
 import type { ToolPolicy } from "@bindings/ToolPolicy";
 import type { DispatchPolicy } from "@bindings/DispatchPolicy";
 import type { MintServiceTokenRequest } from "@bindings/MintServiceTokenRequest";
@@ -24,6 +25,8 @@ import type { UsageAnalytics } from "@bindings/UsageAnalytics";
 import type { SessionListItem } from "@bindings/SessionListItem";
 import type { AgentEvent } from "@bindings/AgentEvent";
 import type { MessagePin } from "@bindings/MessagePin";
+import type { AnswerUserActionRequest } from "@bindings/AnswerUserActionRequest";
+import type { UserActionAnswered } from "@bindings/UserActionAnswered";
 import type { UserActionList } from "@bindings/UserActionList";
 import type { UserActionStatus } from "@bindings/UserActionStatus";
 import type { NotificationList } from "@bindings/NotificationList";
@@ -71,6 +74,7 @@ import type { MachineResourcesRow } from "@bindings/MachineResourcesRow";
 import type { UserTokenRow } from "@bindings/UserTokenRow";
 import type { UserAclsResponse } from "@bindings/UserAclsResponse";
 import type { ApiKeyRow } from "@bindings/ApiKeyRow";
+import type { ClientKeyPurge } from "@bindings/ClientKeyPurge";
 import type { DeviceAuthDecision } from "@bindings/DeviceAuthDecision";
 import type { DeviceAuthRequestInfo } from "@bindings/DeviceAuthRequestInfo";
 import type { PasskeyAssertion } from "@bindings/PasskeyAssertion";
@@ -81,6 +85,8 @@ import type { PasskeyRegisterFinish } from "@bindings/PasskeyRegisterFinish";
 import type { PasskeyRow } from "@bindings/PasskeyRow";
 import type { PasskeyTestResult } from "@bindings/PasskeyTestResult";
 import type { VersionInfo } from "@bindings/VersionInfo";
+import type { VoiceCallEnd } from "@bindings/VoiceCallEnd";
+import type { VoiceCalls } from "@bindings/VoiceCalls";
 import type { VoiceConfigInfo } from "@bindings/VoiceConfigInfo";
 import type { VoiceVoices } from "@bindings/VoiceVoices";
 import type { GitInfo } from "@bindings/GitInfo";
@@ -134,6 +140,8 @@ import type { InboxEvent } from "./inbox";
 import type { LaunchPreset } from "@bindings/LaunchPreset";
 import type { LaunchPresetRequest } from "@bindings/LaunchPresetRequest";
 import type { PresetRun } from "@bindings/PresetRun";
+import { fileId } from "#lib/attachments.ts";
+import { stageGroups, uploads, withFiles } from "#lib/uploads.svelte.ts";
 import type { RepeatDraftRequest } from "@bindings/RepeatDraftRequest";
 import type { Webhook } from "@bindings/Webhook";
 import type { WebhookRequest } from "@bindings/WebhookRequest";
@@ -175,6 +183,36 @@ function withSearchTimeout(signal?: AbortSignal): AbortSignal | undefined {
 }
 
 /** Raw typed fetchers — also usable outside of components. */
+
+/** `users` of the stats routes; none selected is everyone the caller may see. */
+export const usersParam = (users: readonly string[]): string | undefined =>
+  users.length ? users.join(",") : undefined;
+
+export function spawnForm(body: SpawnRequest): FormData {
+  const form = new FormData();
+  form.append("request", JSON.stringify(body));
+  return form;
+}
+
+/** What a send that broke off had put on the machine already, by session and file. */
+const onMachine = new Map<string, string>();
+
+async function stageInGroups(sessionId: string, files: File[]): Promise<StageFilesResponse> {
+  const key = (f: File) => `${sessionId} ${fileId(f)}`;
+  uploads.begin(files);
+  for (const group of stageGroups(files.filter((f) => !onMachine.has(key(f))))) {
+    const { paths } = await withFiles(group, (form) =>
+      api.postForm<StageFilesResponse>(`/sessions/${sessionId}/files`, form),
+    );
+    group.forEach((f, i) => {
+      onMachine.set(key(f), paths[i]);
+    });
+  }
+  const paths = files.map((f) => onMachine.get(key(f)) ?? "");
+  for (const f of files) onMachine.delete(key(f));
+  uploads.release(files);
+  return { paths };
+}
 
 export const endpoints = {
   version: () => api.get<VersionInfo>(path("get_version")),
@@ -251,6 +289,10 @@ export const endpoints = {
    *  Drives capability-gated UI: the lazy `/github` route + nav. */
   capabilities: () => api.get<CapabilitiesResponse>(path("get_capabilities")),
   voiceConfig: () => api.get<VoiceConfigInfo>("/voice/config"),
+  /** The caller's running call, and those others hold with `session`. */
+  voiceCalls: (session?: string) =>
+    api.get<VoiceCalls>(`/voice/calls${session ? `?session=${encodeURIComponent(session)}` : ""}`),
+  endVoiceCall: (body: VoiceCallEnd) => api.post<void>("/voice/calls/end", body),
   voiceVoices: () => api.get<VoiceVoices>("/voice/voices"),
   /** Who the stored bearer token resolves to. */
   me: () => api.get<MeResponse>(path("get_me")),
@@ -286,6 +328,11 @@ export const endpoints = {
       show_hidden: showHidden || undefined,
     }),
   hiddenOwners: () => api.get<HiddenOwners>(path("get_me_hidden_owners")),
+  lending: () => api.get<LentApp[]>(path("get_lending")),
+  lend: (id: string, app: string) =>
+    api.put<void>(path("put_sessions_by_id_lending_by_app", { id, app })),
+  takeBack: (id: string, app: string) =>
+    api.del<void>(path("delete_sessions_by_id_lending_by_app", { id, app })),
   hideOwner: (kind: HiddenOwnerKind, targetId: string) =>
     api.put<void>(
       path("put_me_hidden_owners_by_kind_by_target", { kind, target_id: targetId }),
@@ -296,8 +343,8 @@ export const endpoints = {
     ),
   /** Aggregate session counts for the Overview — correct past the list's
    * 25-row display cap (the list-derived counts are not). */
-  sessionStats: (timezone = "UTC") =>
-    api.get<SessionStats>(`/sessions/stats?timezone=${encodeURIComponent(timezone)}`),
+  sessionStats: (timezone = "UTC", users: readonly string[] = []) =>
+    api.get<SessionStats>("/sessions/stats", { timezone, users: usersParam(users) }),
   /** Every label known to the server — feeds the picker + filter. */
   labels: () => api.get<LabelListResponse>("/labels"),
   /** Saved messages, newest first. `q` filters over title/body/note. */
@@ -324,9 +371,8 @@ export const endpoints = {
     api.del<void>(path("delete_presets_by_id", { id })),
   /** Replace the files every run of the preset gets; none clears them. */
   setPresetFiles: (id: string, files: File[]) => {
-    const form = new FormData();
-    for (const f of files) form.append("files", f, f.name);
-    return api.putForm<LaunchPreset>(path("put_presets_by_id_attachments", { id }), form);
+    const to = path("put_presets_by_id_attachments", { id });
+    return withFiles(files, (form) => api.putForm<LaunchPreset>(to, form));
   },
   /** Turn a draft into a repeating schedule; the draft row is removed. */
   scheduleDraftRepeat: (sessionId: string, body: RepeatDraftRequest) =>
@@ -442,17 +488,19 @@ export const endpoints = {
     api.put<SessionProfile[]>(path("put_profiles_order"), body),
   /** Token totals across rolling windows for the Overview. `tzOffset` is
    * `Date.getTimezoneOffset()` — only used to anchor "today" to local midnight. */
-  tokenStats: (tzOffset: number) =>
+  tokenStats: (tzOffset: number, users: readonly string[] = []) =>
     api.get<TokenUsageWindows>("/sessions/stats/tokens", {
       tz_offset: tzOffset,
+      users: usersParam(users),
     }),
   /** Overview usage analytics: tokens-over-time buckets, per-model
    * breakdown, and an hour-of-week activity heatmap. `days` sets the range +
    * bucket granularity; `tzOffset` anchors buckets/heatmap to local time. */
-  usageAnalytics: (days: number, tzOffset: number) =>
+  usageAnalytics: (days: number, tzOffset: number, users: readonly string[] = []) =>
     api.get<UsageAnalytics>("/sessions/stats/usage", {
       days,
       tz_offset: tzOffset,
+      users: usersParam(users),
     }),
   // Full-transcript substring search. `includeArchived` sets scope
   // (live-only vs all); an empty `q` with `includeArchived` browses the
@@ -553,6 +601,11 @@ export const endpoints = {
    *  an opening pane reads the list once here. */
   userActions: (id: string) =>
     api.get<UserActionList>(`/sessions/${id}/user-actions`),
+  /** Stored at once, delivered to the agent a few seconds later. */
+  answerUserAction: (id: string, actionId: string, answer: AnswerUserActionRequest) =>
+    api.post<UserActionAnswered>(`/sessions/${id}/user-actions/${actionId}/answer`, answer),
+  takeBackAnswer: (id: string, actionId: string) =>
+    api.del<UserActionAnswered>(`/sessions/${id}/user-actions/${actionId}/answer`),
   tickUserAction: (id: string, actionId: string, status: UserActionStatus) =>
     api.post<UserActionList>(`/sessions/${id}/user-actions/${actionId}/tick`, {
       status,
@@ -665,17 +718,22 @@ export const endpoints = {
     api.get<UserAclsResponse>(`/users/${userId}/acls`),
   /** A user's api_keys with their granted scopes. Self or admin. */
   userKeys: (userId: string) => api.get<ApiKeyRow[]>(`/users/${userId}/keys`),
+  clientKeyPurge: (userId: string, keyId: string) =>
+    api.get<ClientKeyPurge>(`/users/${userId}/keys/${keyId}/purge`),
   /** A user's dispatch policy, `null` when it dispatches unrestricted. Admin. */
   userDispatchPolicy: (userId: string) =>
     api.get<DispatchPolicy | null>(`/admin/users/${userId}/dispatch-policy`),
   /** Spawn on a machine. Always `multipart/form-data`: the JSON
-   *  `SpawnRequest` rides in the `request` part and any attached files ride as
-   *  file parts the daemon stages under /tmp/cctui-uploads. */
-  spawn: (body: SpawnRequest, files: File[] = []) => {
-    const form = new FormData();
-    form.append("request", JSON.stringify(body));
-    for (const f of files) form.append("files", f, f.name);
-    return api.postForm<SpawnResponse>("/sessions/spawn", form);
+   *  `SpawnRequest` rides in the `request` part, small files as file parts;
+   *  large ones went up before and are named in it. */
+  spawn: async (body: SpawnRequest, files: File[] = []) => {
+    const started = await withFiles(
+      files,
+      (form) => api.postForm<SpawnResponse>("/sessions/spawn", form),
+      () => spawnForm(body),
+    );
+    if (!body.save_draft) uploads.release(files);
+    return started;
   },
   /** Stage mid-chat attachments for a running session. Same
    *  multipart shape + caps as spawn; resolves to the staged absolute paths
@@ -683,12 +741,7 @@ export const endpoints = {
   sessionAttachments: (sessionId: string) =>
     api.get<SessionAttachment[]>(`/sessions/${sessionId}/attachments`),
   stageFiles: (sessionId: string, files: File[]) => {
-    const form = new FormData();
-    for (const f of files) form.append("files", f, f.name);
-    return api.postForm<StageFilesResponse>(
-      `/sessions/${sessionId}/files`,
-      form,
-    );
+    return stageInGroups(sessionId, files);
   },
   /** Fork a conversation into a new session, optionally changing model/effort.
    *  Returns a `command_id` to await on the ws like spawn. */
@@ -738,11 +791,8 @@ export const endpoints = {
   /** Replace a draft's stored files with `files` (none clears them); the
    *  launch stages them like a direct spawn's uploads. */
   setDraftAttachments: (sessionId: string, files: File[]) => {
-    const form = new FormData();
-    for (const f of files) form.append("files", f, f.name);
-    return api.putForm<SessionAttachment[]>(
-      `/sessions/${sessionId}/draft-attachments`,
-      form,
+    return withFiles(files, (form) =>
+      api.putForm<SessionAttachment[]>(`/sessions/${sessionId}/draft-attachments`, form),
     );
   },
   dispatch: (body: DispatchRequest) =>

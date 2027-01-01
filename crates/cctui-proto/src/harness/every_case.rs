@@ -153,7 +153,7 @@ fn versions_are_read_by_adapter_and_compared() {
     searched(cases + 1);
 }
 
-/// Only a denial, or a program that was not found, refuses a spawn, and the refusal names the
+/// Only a denied network, or a program that was not found, refuses a spawn, and the refusal names the
 /// machine, the detail and the way out. Bound: every verdict there is.
 #[test]
 fn a_verdict_refuses_only_when_something_is_missing() {
@@ -165,13 +165,11 @@ fn a_verdict_refuses_only_when_something_is_missing() {
     ] {
         assert_eq!((verdict.is_ok(), verdict.detail()), (ok, (!ok).then_some("why")));
     }
-    for (verdict, ok) in [
-        (MachineHealth::Ok, true),
-        (MachineHealth::FolderDenied { detail: detail() }, false),
-        (MachineHealth::NetworkDenied { detail: detail() }, false),
-    ] {
+    for (verdict, ok) in
+        [(MachineHealth::Ok, true), (MachineHealth::NetworkDenied { detail: detail() }, false)]
+    {
         assert_eq!((verdict.is_ok(), verdict.detail()), (ok, (!ok).then_some("why")));
-        let says = verdict.refusal("mac").unwrap_or_default();
+        let says = verdict.refusal("mac", "/x").unwrap_or_default();
         assert_eq!(says, if ok { String::new() } else { machine_health_fix("mac") + "\nwhy" });
         assert!(ok || says.contains("on mac:") && says.contains("`cctui-daemon doctor --grant`"));
     }
@@ -184,5 +182,5 @@ fn a_verdict_refuses_only_when_something_is_missing() {
         let names = ["the-id is not", "`codex` was not found", "`codex_bin` key"];
         assert!(says.is_none_or(|s| names.iter().all(|n| s.contains(n))));
     }
-    searched(3 + 3 + 2);
+    searched(3 + 2 + 2);
 }

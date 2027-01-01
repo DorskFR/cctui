@@ -28,7 +28,7 @@ pub use config::{AppServerConfig, SandboxFallback};
 pub use diagnose::{DiagnoseRings, shared_rings};
 pub use lifecycle::{LifecycleOp, run_thread_lifecycle};
 pub use notifications::item_event;
-pub(super) use notifications::{TurnStatus, parse_status};
+pub(super) use notifications::{TurnStatus, parse_status, unknown_mode_notice};
 pub use registry::{
     CodexLiveSnapshot, LiveSessionRegistry, RouteAction, SessionCommand, SessionRecord,
     SessionRegistry, claim_for_resume, raise_interrupt, reads_commands, route_or_prepare_resume,

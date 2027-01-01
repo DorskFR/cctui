@@ -103,6 +103,19 @@ const fn is_blank(c: char) -> bool {
     c.is_whitespace() && c != '\r' && c != '\n'
 }
 
+/// Whether `frame` ends on a whole picture: claude draws one between the marks of
+/// a synchronized update, after clearing the screen. A claude that sends no marks
+/// never answers `true`, nor does a picture that is still being drawn.
+pub(super) fn is_whole_picture(frame: &[u8]) -> bool {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    const CLEAR: &[u8] = b"\x1b[2J";
+    let last = |mark: &[u8], within: &[u8]| within.windows(mark.len()).rposition(|w| w == mark);
+    let Some(clear) = last(CLEAR, frame) else { return false };
+    let cleared_within = last(BEGIN, &frame[..clear]) > last(END, &frame[..clear]);
+    cleared_within && last(END, frame) > last(BEGIN, frame) && last(END, frame) > Some(clear)
+}
+
 /// Drop ANSI escape sequences so a frame can be matched as text. A repaint may
 /// place every row with a cursor-position sequence instead of a newline, so
 /// cursor-move and erase-display sequences become newlines — without that the
@@ -224,6 +237,15 @@ fn content_rows(screen: &str) -> Vec<String> {
     rows.lines().map(row_content).filter(|row| !row.is_empty()).map(str::to_owned).collect()
 }
 
+/// The rows of an open menu, its question included.
+pub(super) fn menu_text(screen: &str) -> Option<String> {
+    let owned = content_rows(screen);
+    let rows: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let rows = &rows[input_rows(&rows).map_or(0, |(_, end)| end)..];
+    let text = || rows.iter().filter(|row| !is_border(row)).copied().collect::<Vec<_>>();
+    is_menu(rows).then(|| text().join("\n"))
+}
+
 /// Read the composer out of one screen frame. An open question or permission prompt replaces the
 /// input and its borders, so a menu is looked for only behind the last input drawn: the frame may
 /// hold several repaints, and an answer or a draft may hold numbered lines.
@@ -314,6 +336,33 @@ mod every_case;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_whole_once_its_last_mark_is_there() {
+        let (begin, clear, end) = ("\x1b[?2026h", "\x1b[2J\x1b[H", "\x1b[?2026l");
+        let modes = "\x1b[?2004h\x1b[?1000h";
+        for whole in [
+            [begin, clear, "row", end].concat(),
+            [modes, begin, clear, "row", end].concat(),
+            [begin, clear, "row", end, modes].concat(),
+            [begin, clear, "row", end, begin, "a later line", end].concat(),
+        ] {
+            assert!(is_whole_picture(whole.as_bytes()), "{whole:?}");
+            let cut = whole.rfind(end).unwrap() + end.len() - 1;
+            assert!(!is_whole_picture(&whole.as_bytes()[..cut]), "cut: {whole:?}");
+        }
+        for not in [
+            String::new(),
+            [clear, "row"].concat(),
+            [begin, "one line", end].concat(),
+            [begin, "one line", end, clear, "row"].concat(),
+            [begin, "one line", end, clear, "row", end].concat(),
+            [begin, clear, "row", end, begin].concat(),
+            [begin, clear, "row", end, begin, clear, "new row"].concat(),
+        ] {
+            assert!(!is_whole_picture(not.as_bytes()), "{not:?}");
+        }
+    }
 
     #[test]
     fn strip_ansi_removes_csi_and_osc() {

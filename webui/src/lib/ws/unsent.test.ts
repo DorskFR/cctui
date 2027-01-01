@@ -4,22 +4,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const SID = 's1';
 const stored = () => JSON.parse(localStorage.getItem(`cctui_unsent_${SID}`) ?? '[]') as { text: string }[];
 
+type Result = Promise<{ ok: boolean; error?: string; timedOut?: boolean }>;
 /** A page: its own modules, the browser's storage. */
-async function page(open: boolean, result: Promise<{ ok: boolean; error?: string }> = new Promise(() => {})) {
+async function page(open: boolean, result: Result | (() => Result) = new Promise(() => {})) {
 	vi.resetModules();
 	const { DeliveryTracker } = await import('./delivery');
 	const { unsent } = await import('./unsent');
-	const frames: { cid?: string; text: string; turnId?: string }[] = [];
+	const frames: { cid?: string; text: string; turnId?: string; promptId?: string; typed?: boolean }[] = [];
+	const link = { open };
 	const tracker = new DeliveryTracker({
-		sendMessage: (_id, text, cid, _picks, turnId) => {
-			if (open) frames.push({ cid, text, turnId });
-			return open;
+		sendMessage: (_id, text, cid, _picks, turnId, _dictated, _followup, promptId, typed) => {
+			if (link.open) frames.push({ cid, text, turnId, promptId, typed });
+			return link.open;
 		},
 		connect: () => {},
 		forceReconnect: () => {},
-		awaitCommand: () => result as never
+		awaitCommand: () => (typeof result === 'function' ? result() : result) as never
 	});
-	return { tracker, unsent, frames };
+	return { tracker, unsent, frames, link };
 }
 
 beforeEach(() => {
@@ -31,10 +33,88 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
+describe('an option picked without a connection', () => {
+	it('goes out later with the id of its question, for the daemon to compare', async () => {
+		const { tracker, frames, link } = await page(false);
+		tracker.trackedSend(SID, 'Yes', 1, [[0]], 'turn-1', undefined, undefined, 'question-1');
+		expect(tracker.deliverySnapshot(SID).failed.size).toBe(0);
+		link.open = true;
+		tracker.redispatchParked();
+		expect(frames).toMatchObject([{ text: 'Yes', promptId: 'question-1' }]);
+	});
+
+	it('is dropped, and says so, when its question has no id', async () => {
+		const { tracker, frames, link } = await page(false);
+		expect(tracker.trackedSend(SID, 'Yes', 1, [[0]], 'turn-1')).toBe(false);
+		link.open = true;
+		tracker.redispatchParked();
+		tracker.retryNow(SID, 1);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(frames, 'another question may be open by now').toEqual([]);
+		expect(tracker.deliverySnapshot(SID).failed.get(1)).toContain('answer it again');
+	});
+
+	it('is not sent a second time when nobody answered the first', async () => {
+		const { tracker, frames } = await page(true);
+		tracker.trackedSend(SID, 'Yes', 1, [[0]], 'turn-1');
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(frames).toHaveLength(1);
+		expect(tracker.deliverySnapshot(SID).failed.has(1)).toBe(true);
+	});
+
+	it('is red at once when the daemon says the question was answered', async () => {
+		const why = 'this question was answered already';
+		const { tracker, frames } = await page(true, Promise.resolve({ ok: false, error: why }));
+		tracker.trackedSend(SID, 'Yes', 1, [[0]], 'turn-1', undefined, undefined, 'question-1');
+		tracker.resolveAck({ client_msg_id: frames[0].cid as string, ok: true, command_id: 'c' } as never);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(frames).toHaveLength(1);
+		expect(tracker.deliverySnapshot(SID).failed.get(1)).toBe(why);
+	});
+});
+
+describe('a message the machine never answered', () => {
+	const NEVER = { ok: false, timedOut: true };
+	it('is not shown as sent, and is red when it is refused after all', async () => {
+		const answers = [Promise.resolve(NEVER), Promise.resolve({ ok: false, error: 'gone' })];
+		const { tracker, frames } = await page(true, () => answers.shift() ?? new Promise(() => {}));
+		tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1');
+		tracker.resolveAck({ client_msg_id: frames[0].cid as string, ok: true, command_id: 'c' } as never);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(tracker.deliverySnapshot(SID).retrying.has(5)).toBe(true);
+	});
+
+	it('is handed over until the transcript shows it', async () => {
+		const answers = [Promise.resolve(NEVER)];
+		const { tracker, frames } = await page(true, () => answers.shift() ?? new Promise(() => {}));
+		tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1');
+		tracker.resolveAck({ client_msg_id: frames[0].cid as string, ok: true, command_id: 'c' } as never);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(tracker.deliverySnapshot(SID).handed?.has(5)).toBe(true);
+		tracker.arrived(SID, [null, 'another']);
+		expect(tracker.deliverySnapshot(SID).pending.has(5)).toBe(true);
+		tracker.arrived(SID, ['turn-1']);
+		expect(tracker.deliverySnapshot(SID).pending.size).toBe(0);
+		expect(frames).toHaveLength(1);
+	});
+
+	it('goes out as a new one when the daemon restarted in the middle of it', async () => {
+		const why = 'the daemon restarted while it was delivering this message';
+		const { tracker, frames } = await page(true, Promise.resolve({ ok: false, error: why }));
+		tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1');
+		tracker.resolveAck({ client_msg_id: frames[0].cid as string, ok: true, command_id: 'c' } as never);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(frames).toHaveLength(1);
+		expect(tracker.deliverySnapshot(SID).failed.get(5)).toBe(why);
+		tracker.retryNow(SID, 5);
+		expect(frames[1].turnId).not.toBe('turn-1');
+	});
+});
+
 describe('a message the connection never took', () => {
 	it('is there on the next page, red, and goes out once under its old turn id', async () => {
 		const before = await page(false);
-		before.tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1');
+		before.tracker.trackedSend(SID, 'ship it', 5, undefined, 'turn-1', undefined, undefined, undefined, true);
 
 		const after = await page(true);
 		const [left] = await after.unsent.orphans(SID);
@@ -46,7 +126,7 @@ describe('a message the connection never took', () => {
 		expect(after.frames).toEqual([]);
 
 		after.tracker.retryNow(SID, 9);
-		expect(after.frames).toMatchObject([{ text: 'ship it', turnId: 'turn-1' }]);
+		expect(after.frames).toMatchObject([{ text: 'ship it', turnId: 'turn-1', typed: true }]);
 		expect(stored()).toHaveLength(1);
 		after.tracker.resolveAck({ client_msg_id: after.frames[0].cid as string, ok: true, command_id: 'c' } as never);
 		expect(stored(), 'the server has it').toEqual([]);

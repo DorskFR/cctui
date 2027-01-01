@@ -223,5 +223,40 @@ pub struct PresetRun {
     pub lane_id: Uuid,
 }
 
+/// The `CctuiSchedule` tool call the daemon relays to
+/// `POST /daemon/sessions/{id}/schedule`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleToolRequest {
+    /// `list` | `show` | `create` | `update` | `delete` | `pause` | `resume` |
+    /// `run_now` | `once`.
+    pub action: String,
+    /// The schedule an action is about, by name or id.
+    pub schedule: Option<String>,
+    pub name: Option<String>,
+    pub prompt: Option<String>,
+    /// Cron or plain English, for a recurring schedule.
+    pub times: Option<String>,
+    /// When `once` starts its session.
+    pub at: Option<String>,
+    pub timezone: Option<String>,
+    /// By name or id; the calling session's when absent.
+    pub machine: Option<String>,
+    pub working_dir: Option<String>,
+    pub adapter: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+}
+
+/// What the agent reads. A refusal arrives as an HTTP error.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleToolResponse {
+    pub text: String,
+    /// The item of the "needs you" list a proposed change waits on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Uuid>,
+}
+
 #[cfg(test)]
 mod every_case;

@@ -21,7 +21,8 @@ cctui-guard \
   --policy-out /var/run/guard-proxy/policy.json \
   --always-allow callback.example.com:443 \
   --always-allow cctui.example.com:8700 \
-  --judge-cmd 'accept-judge'
+  --judge-cmd 'accept-judge' \
+  --gate-wrapper=cctui-supervisor --gate-wrapper=--
 ```
 
 `--prompt` accepts either frontend: prompt **markdown** (the default authoring
@@ -38,7 +39,10 @@ unset while a prompt declares `[llmjudge]` refuses that step's transition
 deny-default policy written (the entrypoint seeds the result-callback and
 in-cluster service hosts this way — nothing is hardcoded). The daemon must run
 as a uid the worker cannot write as, so the worker cannot tamper with the state
-file or the proxy policy.
+file or the proxy policy. The `sh -c` of `[gate]` and
+`[llmjudge]` commands is started behind the words of `--gate-wrapper` (repeatable,
+one word each); the worker entrypoint passes the agent's own sandbox there.
+Without it they run as the daemon's own user, and it logs a warning.
 
 ## HTTP API
 
@@ -106,9 +110,9 @@ Explore; do not modify anything.
 
 - **`[allowed]` / `[disallowed]`** — comma-separated keywords and/or tool-set
   names (expanded from the rules file). `*` is a wildcard. Empty = unrestricted.
-  An `[allowed]` of tool names only (`Read, Edit, Write`) says nothing about the
-  shell, so every command runs: name the ones the step needs (`npm test`). An
-  `[allowed]` whose sets are all empty allows nothing.
+  An `[allowed]` of tool names only (`Read, Edit, Write`) runs no shell command:
+  name the ones the step needs (`npm test`), or `Bash` for all. An `[allowed]`
+  whose sets are all empty allows nothing.
 - **`[transition]`** — the valid next steps. A comma-separated list of step
   numbers and/or `Exit`. Numbers are extracted by digit-run, so `Step 9, Step 11`
   and `9, 11` are equivalent. Transitioning to a step not listed is rejected.
@@ -264,7 +268,13 @@ lint (separate ticket) validates the IR, covering both frontends for free.
   name. These built-in names are *stripped* from the allow/disallow lists when
   evaluating Bash, so the bare keyword `Write` can't substring-collide with shell
   text like "URL rewrite" (and `Edit` can't match "edited").
-- **MCP tools** (`mcp__*`) match against `mcp <tool-name> <json-input>`.
+- **File tools** (`Read`, `Edit`, `Write`, `NotebookEdit`) are allowed by their name
+  alone, never by a word in the path. A path in `[disallowed]` forbids the file
+  under each of its names: with `..` in it, or through a link.
+- **MCP tools** (`mcp__*`) match against `mcp <tool-name> <json-input>`. A
+  `[disallowed]` keyword may stand anywhere in it. An `[allowed]` keyword must
+  begin in the tool's name (`mcp__yt`, `get_issue`); it may go on into the input
+  (`get_issue {"id":"DOC-`), but a word found only in the input allows nothing.
 - Matching is case-insensitive substring matching. Deny is checked first
   (deny-first); a specific `[allowed]` keyword overrides a `[disallowed]: *`.
 - `ToolSearch` and `TodoWrite` are always allowed; so is any Bash command
@@ -299,8 +309,10 @@ sets and are expanded recursively (circular references are broken safely).
 
 > Note: `Bash` is deliberately excluded from `code-read`/`code-write`. Git/GitHub
 > keywords match Bash commands by substring, so steps that omit `Bash`
-> but name a command only permit Bash commands that match one. Add `Bash` explicitly
+> only permit Bash commands that match one, and none at all when the list names
+> only built-in tools (`[allowed]: Read, Grep`). Add `Bash` explicitly
 > to `[allowed]` when a step needs arbitrary shell (e.g. `npm test`, `tsc`).
+> `curl` to the guard itself always works.
 
 ### Inline sets + `[rules]` imports (prompt owns its control surface)
 
@@ -421,6 +433,23 @@ The guard stops the accident; **server-side rules stop the determined case**.
 Put the guarantee for destructive operations (force-push, branch deletion) in
 GitHub branch protection / rulesets, and record that reliance in the
 capability's `assumes`.
+
+### Before an update to 0.37.0
+
+```
+cctui-guard upgrade-check path/to/pack
+```
+
+lists the steps of a context pack that behave differently since 0.37.0, by file and
+number and with what to change. It prints no text of the prompts, reads only, and
+takes the rules file a worker would take (`pack.toml`'s `base` included). Without the
+program at hand, the worker image has it:
+
+```
+docker run --rm -v "$PWD:/packs:ro" --entrypoint cctui-guard ghcr.io/dorskfr/cctui-worker:<version> upgrade-check /packs/<pack>
+```
+
+A tool that a step reaches in a way its text doesn't show can't be told from here.
 
 ### Lint and explain
 

@@ -1,11 +1,13 @@
 use std::fmt::Write as _;
 
+use cctui_proto::api::auto_followup::SendFollowup;
 use uuid::Uuid;
 
 use super::claim::{self, BatchEvent, ClaimedLane, Held, LaneFilter};
 use crate::auth::AuthContext;
 use crate::context::SessionsContext;
 use crate::outbox::{CLAIM_BATCH, Retry};
+use crate::scheduled_messages::ANSWER;
 use crate::store::sessions::SessionRowStatus;
 use crate::turn_dedupe::Claim;
 use cctui_server_kernel::sessions_types::Incoming;
@@ -62,6 +64,8 @@ pub enum Outcome {
     /// Not attempted: the events go back to pending with no attempt counted.
     Skip,
     Retry(String),
+    /// The machine is not there: tried again soon, with no attempt counted.
+    Wait(String),
     /// The attempt may have landed: retried under the same `batch_id`.
     RetryKept(String),
     Dead(String),
@@ -154,7 +158,11 @@ pub async fn reply<S: SessionsContext>(
         Err(reason) => return Outcome::Dead(reason.to_owned()),
     };
     let key = batch_id.to_string();
-    let auto = cctui_proto::api::auto_followup::SendFollowup::Auto;
+    let auto = if claim::batch_followup_is_fresh(events) {
+        SendFollowup::Auto
+    } else {
+        SendFollowup::Never
+    };
     match crate::auto_followup::route(state, caller, session_id, auto, &text, Some(&key)).await {
         Ok(None) => {}
         Ok(Some(followed)) => {
@@ -202,7 +210,9 @@ pub async fn reply<S: SessionsContext>(
                     crate::turn_dedupe::release(state.pool(), session_id, batch_id, token).await;
             }
             match err {
-                crate::bus::BusError::Timeout => Outcome::RetryKept(err.to_string()),
+                crate::bus::BusError::Timeout | crate::bus::BusError::Unanswered => {
+                    Outcome::RetryKept(err.to_string())
+                }
                 err => Outcome::Retry(err.to_string()),
             }
         }
@@ -219,6 +229,7 @@ fn retried(retry: &Retry, batch_id: Uuid, err: String) -> Option<String> {
     }
 }
 
+/// The machine that connected anew while its start was tried in vain, if one did.
 #[tracing::instrument(target = "otel", skip_all)]
 async fn settle<S: SessionsContext>(
     state: &S,
@@ -226,7 +237,8 @@ async fn settle<S: SessionsContext>(
     route: &Route,
     held: Held,
     outcome: Outcome,
-) -> sqlx::Result<()> {
+    began: std::time::Instant,
+) -> sqlx::Result<Option<Uuid>> {
     let batch_id = held.batch_id;
     let pool = state.pool();
     let dead = match outcome {
@@ -241,6 +253,9 @@ async fn settle<S: SessionsContext>(
         Outcome::Skip => {
             claim::defer(pool, held).await?;
             None
+        }
+        Outcome::Wait(why) => {
+            return claim::wait(pool, held, &why, began.elapsed()).await;
         }
         Outcome::Dead(reason) => {
             (claim::mark_dead(pool, held, &reason).await? > 0).then_some(reason)
@@ -263,7 +278,7 @@ async fn settle<S: SessionsContext>(
         }
         super::guards::alert(state, super::guards::dead_lettered(lane, batch_id, &reason));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn orphaned<S: SessionsContext>(
@@ -276,14 +291,18 @@ async fn orphaned<S: SessionsContext>(
     Ok(followed.unwrap_or_else(|| Outcome::Dead(reason.to_owned())))
 }
 
-async fn deliver_claimed<S: SessionsContext>(state: &S, lane: &ClaimedLane) -> sqlx::Result<()> {
+async fn deliver_claimed<S: SessionsContext>(
+    state: &S,
+    lane: &ClaimedLane,
+) -> sqlx::Result<Option<Uuid>> {
+    let began = std::time::Instant::now();
     if let Some(notice) = super::guards::trip_ceiling(state.pool(), lane.id).await? {
         super::guards::alert(state, notice);
-        return Ok(());
+        return Ok(None);
     }
     let route = route(lane);
     let events = claim::claim_batch(state.pool(), lane.id).await?;
-    let Some(held) = events.first().map(BatchEvent::held) else { return Ok(()) };
+    let Some(held) = events.first().map(BatchEvent::held) else { return Ok(None) };
     let outcome = match &route {
         Route::Reply(session_id) => {
             match crate::scheduled_messages::claimed(state.pool(), &events).await? {
@@ -302,21 +321,33 @@ async fn deliver_claimed<S: SessionsContext>(state: &S, lane: &ClaimedLane) -> s
                 orphaned(state, lane, &events, "session no longer exists").await?
             }
         },
-        Route::Undeliverable(reason) => orphaned(state, lane, &events, reason).await?,
+        Route::Undeliverable(reason) => {
+            match crate::scheduled_messages::claimed(state.pool(), &events).await? {
+                // What it approves counts, whoever is left to read it.
+                Some(message) if message.origin.as_deref() == Some(ANSWER) => {
+                    crate::scheduled_messages::deliver_due(state, message).await
+                }
+                _ => orphaned(state, lane, &events, reason).await?,
+            }
+        }
     };
-    settle(state, lane, &route, held, outcome).await?;
+    let back = settle(state, lane, &route, held, outcome, began).await?;
     if let Route::Draft(draft_id) = &route {
         crate::scheduled_spawns::announce_settled(state, lane.id, draft_id).await?;
     }
-    Ok(())
+    Ok(back)
 }
 
 pub async fn deliver_lane<S: SessionsContext>(state: &S, lane: &ClaimedLane) {
-    if let Err(e) = deliver_claimed(state, lane).await {
+    let back = deliver_claimed(state, lane).await.unwrap_or_else(|e| {
         tracing::warn!(lane = %lane.key, "inbox delivery failed: {e}");
-    }
+        None
+    });
     if let Err(e) = claim::release_lane(state.pool(), lane.id, lane.claim_token).await {
         tracing::warn!(lane = %lane.key, "inbox lane release failed: {e}");
+    }
+    if let Some(machine) = back {
+        wake_machine(state, machine);
     }
 }
 
@@ -332,6 +363,20 @@ pub async fn deliver_due_within<S: SessionsContext>(
     filter: LaneFilter,
     wait: std::time::Duration,
 ) {
+    match claim::drop_overdue(state.pool(), filter).await {
+        Ok(dropped) => {
+            for (lane, batch_id) in dropped {
+                tracing::warn!(%lane, %batch_id, "inbox events dead-lettered: overdue");
+                let notice = super::guards::dead_after_refusal;
+                match notice(state.pool(), batch_id, claim::OVERDUE).await {
+                    Ok(Some(notice)) => super::guards::alert(state, notice),
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!(%lane, "overdue inbox events not announced: {e}"),
+                }
+            }
+        }
+        Err(e) => tracing::warn!("dropping overdue inbox events failed: {e}"),
+    }
     let lanes = match claim::claim_lanes(state.pool(), limit, filter).await {
         Ok(lanes) => lanes,
         Err(e) => {
@@ -429,6 +474,7 @@ mod tests {
             attempts: 0,
             batch_id: Uuid::nil(),
             created_at: chrono::Utc.with_ymd_and_hms(2026, 11, 16, 9, 2, 30).unwrap(),
+            not_before: chrono::Utc.with_ymd_and_hms(2026, 11, 16, 9, 2, 30).unwrap(),
             claim_token: Uuid::nil(),
         }
     }

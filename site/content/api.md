@@ -13,6 +13,8 @@ The server describes itself. Both documents need no key:
 
 ## Sign in
 
+For a program that only starts its own sessions, an administrator selects **New program key** in **Settings › Users & keys**, the user, **Keys**. It is bound to one profile, machine and folder. A start holds only `prompt` and `name`. `GET /sessions/<session id>/text` gives the text as it is written, one JSON object per line (`curl -N`). Details, also on deleting its sessions: [authz.md](https://github.com/DorskFR/cctui/blob/main/docs/authz.md#client-keys).
+
 Make a key for your program. Open **Settings › Accounts**, section **Profile**, tab **Keys**, and select **New key**. An administrator finds the keys of every user, also their own, only under **Settings › Users & keys**. Give the key only the scopes it needs:
 
 | Scope      | Allows                                                                |
@@ -97,7 +99,7 @@ The answer is a list, oldest first. Each entry has a `type` such as `text`, `too
 
 ### Listen on the WebSocket
 
-`/api/v1/ws` sends events as they happen. It accepts only the key of a person, not of a machine. Send the same `Authorization` header when you connect. This example uses the tool [websocat](https://github.com/vi/websocat):
+`/api/v1/ws` sends events as they happen. It accepts the key of a person, not of a machine. A program key sees only its own sessions there. Send the same `Authorization` header when you connect. This example uses the tool [websocat](https://github.com/vi/websocat):
 
 ```sh
 websocat -H="Authorization: Bearer $CCTUI_KEY" wss://cctui.example.com/api/v1/ws
@@ -188,7 +190,7 @@ The answer is `202` with a `status`: `dispatched`, `queued` (with a `queue_posit
 curl -sS "$CCTUI/sessions/<session id>/result" -H "Authorization: Bearer $CCTUI_KEY"
 ```
 
-`done` says whether the agent has finished, and `final_assistant_text` is its last message. While the task waits in a queue, the answer has `queued` and `queue_position`. Otherwise it is `404` until the worker has started. A worker that never starts stays at `404`, so set a time limit. `GET /dispatch-records/failed` shows why it failed.
+`done` says whether the agent has finished, and `final_assistant_text` is its last message. While the task waits in a queue, the answer has `queued` and `queue_position`. Otherwise it is `404` until the worker has started. A worker that never starts stays at `404`, so set a time limit. A dispatch that got no answer is settled after about three minutes: a lost one is recorded as failed and reported to `notify_url`. `GET /dispatch-records/failed` shows why it failed.
 
 ### Get a report
 
@@ -291,7 +293,7 @@ Most errors have a JSON body such as `{"error": "session not found"}`. A missing
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `400`, `422` | A field is wrong or missing. The message names it. For `422` it is plain text                                                                                                                           |
 | `401`        | No key, or the key is not valid                                                                                                                                                                         |
-| `403`        | The key lacks a scope, or a dispatch policy forbids it                                                                                                                                                  |
+| `403`        | The key lacks a scope, a dispatch policy forbids it, or only a person may do this: the key of a machine cannot write to a session, for example                                                          |
 | `404`        | Not found, or the feature is turned off on this server                                                                                                                                                  |
 | `409`        | The request does not fit the current state                                                                                                                                                              |
 | `413`        | Too large                                                                                                                                                                                               |

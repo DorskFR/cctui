@@ -248,30 +248,30 @@ struct Binding {
     namespace: String,
     job_name: String,
     session_id: String,
-    redeemed: bool,
     expired: bool,
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(dispatch_id = %dispatch_id))]
 async fn binding(pool: &PgPool, dispatch_id: Uuid) -> Result<Option<Binding>, sqlx::Error> {
-    let row: Option<(String, String, String, bool, bool)> = sqlx::query_as(
-        "SELECT namespace, job_name, session_id, redeemed_at IS NOT NULL, expires_at <= now() \
+    let row: Option<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT namespace, job_name, session_id, expires_at <= now() \
          FROM dispatch_identities WHERE dispatch_id = $1",
     )
     .bind(dispatch_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(namespace, job_name, session_id, redeemed, expired)| Binding {
+    Ok(row.map(|(namespace, job_name, session_id, expired)| Binding {
         namespace,
         job_name,
         session_id,
-        redeemed,
         expired,
     }))
 }
 
-/// Single use: the first redeem takes the encrypted key and clears it; any
-/// later one finds nothing.
+/// One pod's: the first redeem binds the key to its pod. The same pod may ask
+/// again for two minutes, because the first answer can be lost on its way, but
+/// not once its env was read; [`take_env`] clears the key, else
+/// [`forget_spent_keys`].
 #[tracing::instrument(target = "otel", skip_all, fields(dispatch_id = %dispatch_id))]
 async fn claim(
     pool: &PgPool,
@@ -279,11 +279,13 @@ async fn claim(
     pod: &jwt::PodIdentity,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "UPDATE dispatch_identities d SET redeemed_at = now(), issuer = $2, pod_name = $3, \
-         pod_uid = $4, encrypted_machine_key = NULL \
+        "UPDATE dispatch_identities d SET redeemed_at = COALESCE(d.redeemed_at, now()), \
+         issuer = $2, pod_name = $3, pod_uid = $4 \
          FROM (SELECT dispatch_id, encrypted_machine_key FROM dispatch_identities \
                WHERE dispatch_id = $1 FOR UPDATE) old \
-         WHERE d.dispatch_id = old.dispatch_id AND d.redeemed_at IS NULL \
+         WHERE d.dispatch_id = old.dispatch_id \
+         AND (d.redeemed_at IS NULL OR (d.issuer = $2 AND d.pod_uid = $4 \
+              AND d.env_read_at IS NULL AND d.redeemed_at > now() - interval '2 minutes')) \
          AND d.expires_at > now() AND old.encrypted_machine_key IS NOT NULL \
          RETURNING old.encrypted_machine_key",
     )
@@ -295,6 +297,20 @@ async fn claim(
     .await
 }
 
+/// Clears the keys no pod may ask for again: a worker that never read its env
+/// leaves one behind.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn forget_spent_keys(pool: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE dispatch_identities SET encrypted_machine_key = NULL \
+         WHERE encrypted_machine_key IS NOT NULL \
+         AND redeemed_at <= now() - interval '2 minutes'",
+    )
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
 /// Single read, by the holder of the redeemed key only, while that key
 /// still authenticates.
 #[tracing::instrument(target = "otel", skip_all, fields(dispatch_id = %dispatch_id))]
@@ -304,7 +320,8 @@ async fn take_env(
     machine_key: &str,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(concat!(
-        "UPDATE dispatch_identities d SET env_read_at = now(), encrypted_env = NULL \
+        "UPDATE dispatch_identities d SET env_read_at = now(), encrypted_env = NULL, \
+         encrypted_machine_key = NULL \
          FROM (SELECT dispatch_id, encrypted_env FROM dispatch_identities \
                WHERE dispatch_id = $1 FOR UPDATE) old \
          WHERE d.dispatch_id = old.dispatch_id AND d.machine_key_hash = $2 \
@@ -440,9 +457,6 @@ pub async fn redeem<S: CredentialContext + Clone + Send + Sync + 'static>(
         return Err(api_err(StatusCode::GONE, "dispatch registration expired"));
     }
     jwt::check_binding(&pod, &bound.namespace, &bound.job_name).map_err(|e| rejected(id, &e))?;
-    if bound.redeemed {
-        return Err(api_err(StatusCode::CONFLICT, "dispatch identity was already redeemed"));
-    }
     let sealed = claim(state.pool(), id, &pod)
         .await
         .map_err(|e| db_err(&e))?

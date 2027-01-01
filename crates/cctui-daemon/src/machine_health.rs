@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use cctui_proto::harness::MachineHealth;
+use cctui_proto::harness::{MachineHealth, folders_detail};
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -21,6 +22,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// a lost Full Disk Access grant can park `open()` instead of failing it.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const PERIOD: Duration = Duration::from_mins(10);
+/// How often the daemon looks whether `doctor` wants a new probe.
+const ASKED_EVERY: Duration = Duration::from_secs(2);
+/// A probe, its longest listing and the look for the request.
+const ANSWER_WAIT: Duration = Duration::from_secs(14);
+const TOLD: &str = "machine-health.json";
+const REQUEST: &str = "machine-health.request";
 
 static LAST: Mutex<Option<MachineHealth>> = Mutex::new(None);
 static SERVER_URL: OnceLock<String> = OnceLock::new();
@@ -38,10 +45,10 @@ pub fn last() -> Option<MachineHealth> {
     LAST.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// Why a spawn on this machine must not start, or `None`.
+/// Why a session in `working_dir` must not start here, or `None`.
 #[must_use]
-pub fn spawn_refusal() -> Option<String> {
-    last()?.refusal("this machine")
+pub fn spawn_refusal(working_dir: &str) -> Option<String> {
+    last()?.refusal("this machine", working_dir)
 }
 
 /// Only an explicit refusal or a blocked listing is a denial.
@@ -60,15 +67,18 @@ pub fn classify(
     {
         return MachineHealth::NetworkDenied { detail: format!("connect to {addr}: {err}") };
     }
-    let denied = folders.iter().find_map(|(path, res)| match res {
+    let denied = folders.iter().filter_map(|(path, res)| match res {
         Err(err)
             if matches!(err.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut) =>
         {
-            Some(format!("list {}: {err}", path.display()))
+            Some((path.to_str()?, err.to_string()))
         }
         _ => None,
     });
-    denied.map_or(MachineHealth::Ok, |detail| MachineHealth::FolderDenied { detail })
+    match folders_detail(denied) {
+        none if none.is_empty() => MachineHealth::Ok,
+        detail => MachineHealth::FolderDenied { detail },
+    }
 }
 
 /// The folders a probe lists. macOS: the TCC-gated user folders that exist.
@@ -184,7 +194,55 @@ pub fn server_url() -> Option<&'static str> {
 
 /// Re-run the probe with the daemon's configured server.
 pub async fn refresh() -> MachineHealth {
-    probe(probe_folders(), server_url()).await
+    let verdict = probe(probe_folders(), server_url()).await;
+    tell(&crate::runtime::state_candidates(TOLD), &verdict);
+    verdict
+}
+
+/// The running daemon's verdict, for a CLI: macOS judges a program started from a
+/// terminal by the terminal's grants.
+#[derive(Debug, Serialize, Deserialize)]
+struct Told {
+    at_ms: i64,
+    verdict: MachineHealth,
+}
+
+fn tell(files: &[PathBuf], verdict: &MachineHealth) {
+    let told = Told { at_ms: chrono::Utc::now().timestamp_millis(), verdict: verdict.clone() };
+    if let Ok(json) = serde_json::to_string(&told) {
+        crate::runtime::record_at(files, &json);
+    }
+}
+
+fn told(files: &[PathBuf], since_ms: i64) -> Option<MachineHealth> {
+    let newest =
+        files.iter().filter_map(|f| serde_json::from_slice::<Told>(&std::fs::read(f).ok()?).ok());
+    newest.filter(|t| t.at_ms >= since_ms).max_by_key(|t| t.at_ms).map(|t| t.verdict)
+}
+
+fn take_request(files: &[PathBuf]) -> bool {
+    files.iter().filter(|f| std::fs::remove_file(f).is_ok()).count() > 0
+}
+
+/// Make the running daemon probe again and return what it finds. `None` when it
+/// does not answer, as one from before this does.
+pub async fn ask_the_daemon() -> Option<MachineHealth> {
+    let asked = chrono::Utc::now().timestamp_millis();
+    let request = crate::runtime::state_candidates(REQUEST);
+    crate::runtime::record_at(&request, "")?;
+    let answers = crate::runtime::state_candidates(TOLD);
+    let answer = tokio::time::timeout(ANSWER_WAIT, async {
+        loop {
+            if let Some(verdict) = told(&answers, asked) {
+                return verdict;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .ok();
+    take_request(&request);
+    answer
 }
 
 /// A working WS to the server disproves a Local Network denial.
@@ -210,10 +268,14 @@ pub fn spawn_loop(shutdown: CancellationToken, server_url: String) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(PERIOD);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let requests = crate::runtime::state_candidates(REQUEST);
+        let mut look = tokio::time::interval(ASKED_EVERY);
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 _ = tick.tick() => {}
+                _ = look.tick() => if !take_request(&requests) { continue },
             }
             refresh().await;
         }
@@ -281,11 +343,17 @@ mod tests {
         let verdict = probe(vec![dir.path().to_path_buf()], None).await;
         assert!(verdict.is_ok());
         assert_eq!(last(), Some(MachineHealth::Ok));
-        assert!(spawn_refusal().is_none());
+        assert!(spawn_refusal("/x").is_none());
+
+        let folder =
+            classify(&[(PathBuf::from("/Users/me/Downloads"), blocked(LIST_TIMEOUT))], None);
+        *LAST.lock().unwrap() = Some(folder);
+        assert!(spawn_refusal("/Users/me/code").is_none(), "one blocked folder stops no other");
+        assert!(spawn_refusal("/Users/me/Downloads/x").is_some());
 
         let denied = MachineHealth::NetworkDenied { detail: "connect to x: EHOSTUNREACH".into() };
         *LAST.lock().unwrap() = Some(denied);
-        let refusal = spawn_refusal().expect("refused");
+        let refusal = spawn_refusal("/x").expect("refused");
         assert!(refusal.contains("cctui-daemon doctor --grant"), "{refusal}");
         assert!(refusal.contains("EHOSTUNREACH"), "{refusal}");
 
@@ -299,9 +367,26 @@ mod tests {
             })
             .await
             .expect("a reconnect re-probes a stale network denial");
-            assert!(spawn_refusal().is_none());
+            assert!(spawn_refusal("/x").is_none());
         }
         *LAST.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn a_cli_reads_only_a_verdict_given_after_it_asked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = [dir.path().join("none/there"), dir.path().join("told")];
+        let request = [dir.path().join("request")];
+        assert!(!take_request(&request));
+        std::fs::write(&request[0], "").unwrap();
+        assert!(take_request(&request) && !take_request(&request), "one request, one probe");
+
+        let before = chrono::Utc::now().timestamp_millis();
+        assert_eq!(told(&files, 0), None);
+        let denied = MachineHealth::FolderDenied { detail: "list /d: EPERM".into() };
+        tell(&files[1..], &denied);
+        assert_eq!(told(&files, before), Some(denied));
+        assert_eq!(told(&files, before + 60_000), None, "an old verdict is no answer");
     }
 
     #[test]

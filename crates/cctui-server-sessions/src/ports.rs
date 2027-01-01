@@ -162,6 +162,15 @@ pub trait SessionsDispatch: Send + Sync + 'static {
         session_id: &str,
         req: &SpawnChildRequest,
     ) -> impl Future<Output = Result<SpawnChildResponse, AppError>> + Send;
+    /// Holds a slot and a budget, as for a child, for the session that `key`
+    /// will start for the person. The limits it starts with.
+    fn reserve_start(
+        &self,
+        caller: Uuid,
+        session_id: &str,
+        req: &SpawnChildRequest,
+        key: Uuid,
+    ) -> impl Future<Output = Result<SpawnCapability, AppError>> + Send;
     fn message_child(
         &self,
         caller: Uuid,
@@ -215,6 +224,7 @@ pub trait SessionsDispatch: Send + Sync + 'static {
         &self,
         machine_uuid: Uuid,
         requested: Option<&str>,
+        working_dir: &str,
     ) -> impl Future<Output = Result<String, (StatusCode, Json<ApiError>)>> + Send;
     fn persist_spawn_capability(
         &self,
@@ -360,6 +370,10 @@ pub trait SessionsExtras: Send + Sync + 'static {
     fn plugin_host_token_strip(&self, data: &mut Value);
     fn session_plugins(&self, settings: Option<&Value>) -> Vec<SessionPlugin>;
     fn sync_or_warn(&self) -> impl Future<Output = ()> + Send;
+    /// The apps that can be lent: their plugins are installed and on for everybody.
+    fn lendable(&self) -> Vec<crate::lending::Lendable>;
+    /// The plugins that run code as the person; none while no app can be lent here.
+    fn page_code(&self) -> Vec<String>;
 }
 
 /// Host-owned instance settings.

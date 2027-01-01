@@ -58,6 +58,10 @@ pub struct MachineRow {
     /// Non-secret machine-key fragment, e.g. `cctui_m_ab1234…ef34`.
     /// `None` for machines enrolled before the preview column existed.
     pub key_preview: Option<String>,
+    /// Kept to itself: nothing passes between its sessions and other machines.
+    #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+    pub isolated: bool,
     /// Derived online/stale/offline tier from `last_seen_at` age.
     /// Not a DB column — `#[sqlx(skip)]` makes `query_as` ignore it (filled via
     /// `Default`); the handler fills it in from `last_seen_at` after the fetch.
@@ -73,6 +77,10 @@ pub struct RenameMachineRequest {
     /// Badge hue override (0-359). `None` clears it (hash fallback).
     /// The PATCH replaces both fields, so callers send the full pair.
     pub hue: Option<i16>,
+    /// Keep the machine to itself, or stop doing so. `None` leaves it as it is.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub isolated: Option<bool>,
 }
 
 /// Partial update of a user. Any field left `None` is unchanged, so
@@ -143,9 +151,120 @@ pub struct ApiKeyRow {
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub last_used_at: Option<DateTime<Utc>>,
-    /// The key's granted scopes (`key_acls`), filled by the handler.
+    /// The key's granted scopes (`key_acls`), filled by the handler. Empty for
+    /// a `client` key, whose rights are its kind's.
     #[cfg_attr(feature = "sqlx", sqlx(skip))]
     pub scopes: Vec<String>,
+    /// What a `client` key is bound to. Absent for any other kind, and once its
+    /// profile or machine is deleted: the key then authenticates nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "sqlx", sqlx(skip))]
+    #[cfg_attr(test, ts(optional))]
+    pub client: Option<ClientKeyInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct ClientKeyInfo {
+    pub profile_id: Uuid,
+    pub profile_name: String,
+    pub machine_id: Uuid,
+    pub machine_name: String,
+    pub working_dir: String,
+    /// `false` once the machine is revoked: the key authenticates nothing.
+    pub usable: bool,
+    /// See [`ClientKeySpec::allowed_tools`].
+    pub allowed_tools: Vec<String>,
+    /// Its sessions are deleted for good this many hours after their last
+    /// activity. Absent: never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub delete_after_hours: Option<u32>,
+    /// Whether a person has confirmed that deletion. Until then it only lists.
+    #[serde(default)]
+    pub delete_confirmed: bool,
+}
+
+/// `PUT /users/{id}/keys/{kid}/purge`, and `POST …/purge/confirm`, which
+/// confirms exactly this value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct ClientKeyPurgeRequest {
+    /// 1 to 8760; `null` for never.
+    pub delete_after_hours: Option<u32>,
+}
+
+/// What would be deleted of a key's sessions now, and what stays and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct ClientKeyPurge {
+    pub delete_after_hours: Option<u32>,
+    /// Sessions that were last active before this stay.
+    pub changed_at: Option<DateTime<Utc>>,
+    /// `null` until a person confirms: nothing is deleted before.
+    pub confirmed_at: Option<DateTime<Utc>>,
+    /// Every session of the key, by state.
+    pub due: u32,
+    pub deleting: u32,
+    pub silent: u32,
+    pub kept: u32,
+    /// The latest active first, 500 at most.
+    pub sessions: Vec<PurgeSession>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub enum PurgeState {
+    /// Goes with the next sweep, once the key is confirmed.
+    Due,
+    /// The machine was told, or has done its part.
+    Deleting,
+    /// The machine has not answered for a week.
+    Silent,
+    /// Stays, for `reason`.
+    Kept,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct PurgeSession {
+    pub session_id: String,
+    pub name: Option<String>,
+    pub state: PurgeState,
+    /// Why it stays, as a word: see `docs/authz.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub reason: Option<String>,
+    pub last_activity: DateTime<Utc>,
+    pub messages: u32,
+    pub pictures: u32,
+    /// Since when the machine has not answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub asked_at: Option<DateTime<Utc>>,
+}
+
+/// Binds a new key to one profile, one machine and one folder: a program's key,
+/// which starts sessions there and sees and drives only those.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct ClientKeySpec {
+    pub profile_id: Uuid,
+    pub machine_id: Uuid,
+    /// An absolute path, without `.` or `..` in it.
+    pub working_dir: String,
+    /// Tools of MCP servers that its Claude Code sessions use without asking,
+    /// `mcp__SERVER__TOOL` or `mcp__SERVER__*` for all of one server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
+    pub allowed_tools: Vec<String>,
+    /// See [`ClientKeyInfo::delete_after_hours`]. Has to be confirmed too.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub delete_after_hours: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -153,8 +272,14 @@ pub struct ApiKeyRow {
 pub struct MintKeyRequest {
     pub label: Option<String>,
     /// Scopes to grant — must be ⊆ the owner's ceiling (enforced server-side).
+    /// Empty for a `client` key.
     pub scopes: Vec<String>,
+    /// Required for a `client` key, at most a year ahead.
     pub expires_at: Option<DateTime<Utc>>,
+    /// Makes this a `client` key.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub client: Option<ClientKeySpec>,
 }
 
 #[derive(Deserialize)]

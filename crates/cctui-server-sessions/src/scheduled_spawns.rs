@@ -1,9 +1,11 @@
 //! Drafts queued to launch later: one `timer` event per draft, on a
 //! `draft:<id>` lane, keyed by the draft id so a reschedule replaces it.
 
-use crate::routes::spawn;
+use crate::routes::spawn::{self, DraftStart, QueueTarget};
 use axum::http::StatusCode;
+use cctui_proto::api::SpawnResponse;
 use cctui_proto::ws::{ScheduledLaunchState, ServerEvent};
+use cctui_server_kernel::dispatch_types::NEVER_CONFIRMED;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -117,6 +119,19 @@ pub async fn schedule(
     user_id: Option<Uuid>,
     launch_at: DateTime<Utc>,
 ) -> sqlx::Result<()> {
+    schedule_as(pool, bus, draft_id, user_id, launch_at, Uuid::new_v4()).await
+}
+
+/// [`schedule`], whose event is `event` when the draft has none yet.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn schedule_as(
+    pool: &sqlx::PgPool,
+    bus: &Bus,
+    draft_id: &str,
+    user_id: Option<Uuid>,
+    launch_at: DateTime<Utc>,
+    event: Uuid,
+) -> sqlx::Result<()> {
     let owner = sqlx::query_scalar::<_, Option<Uuid>>(
         "SELECT COALESCE(m.user_id, s.user_id) FROM sessions s \
          LEFT JOIN machines m ON m.id = s.machine_uuid WHERE s.id = $1",
@@ -129,8 +144,8 @@ pub async fn schedule(
     let lane_id = lane(pool, owner, draft_id).await?;
     sqlx::query(
         "INSERT INTO inbox_events \
-           (lane_id, user_id, source, source_id, body, payload, not_before, next_attempt_at) \
-         VALUES ($1, $2, 'timer', $3, $4, '{\"kind\": \"draft_launch\"}', $5, $5) \
+           (lane_id, user_id, source, source_id, body, payload, not_before, next_attempt_at, id) \
+         VALUES ($1, $2, 'timer', $3, $4, '{\"kind\": \"draft_launch\"}', $5, $5, $6) \
          ON CONFLICT (lane_id, source, source_id) DO UPDATE \
          SET user_id = EXCLUDED.user_id, status = 'pending', not_before = $5, \
              next_attempt_at = $5, attempts = 0, last_error = NULL, batch_id = NULL, \
@@ -141,6 +156,7 @@ pub async fn schedule(
     .bind(draft_id)
     .bind(EVENT_BODY)
     .bind(launch_at)
+    .bind(event)
     .execute(pool)
     .await?;
     announce(bus, draft_id, user_id, ScheduledLaunchState::Scheduled, Some(launch_at), None);
@@ -181,6 +197,22 @@ pub async fn cancel(pool: &sqlx::PgPool, bus: &Bus, draft_id: &str) -> sqlx::Res
     let Some(user_id) = cancelled.first().copied() else { return Ok(false) };
     announce(bus, draft_id, Some(user_id), ScheduledLaunchState::Cancelled, None, None);
     Ok(true)
+}
+
+/// The draft waits for its machine now, so a launch still planned for it is void.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn superseded(pool: &sqlx::PgPool, draft_id: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE inbox_events e SET status = 'cancelled', last_error = 'launched by hand' \
+         FROM inbox_lanes l \
+         WHERE l.id = e.lane_id AND l.key = $1 AND e.source = 'timer' AND e.source_id = $2 \
+           AND e.status = 'pending'",
+    )
+    .bind(lane_key(draft_id))
+    .bind(draft_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
 }
 
 /// `(launch_at, last_error)` per scheduled draft, for the drafts list.
@@ -239,8 +271,13 @@ pub async fn launch<S: SessionsContext>(
             };
         }
     };
-    match spawn::launch_stored_draft(state, &ctx, draft_id, std::collections::BTreeMap::new()).await
-    {
+    let start = match draft_start(state.pool(), event.batch_id).await {
+        Ok(Ok(start)) => start,
+        Ok(Err(ended)) => return ended,
+        Err(e) => return Outcome::RetryKept(e.to_string()),
+    };
+    let env = std::collections::BTreeMap::new();
+    match spawn::launch_stored_draft(state, &ctx, draft_id, env, start).await {
         Ok((_, axum::Json(launched))) => {
             tracing::info!(draft = %draft_id, "scheduled draft launched");
             Outcome::Delivered {
@@ -252,6 +289,39 @@ pub async fn launch<S: SessionsContext>(
         }
         Err(e) => Outcome::Retry(e.to_string()),
     }
+}
+
+/// A batch taken again may have been sent by a server that did not live to say so. The start
+/// goes out under the batch's id, so it is found here, and the queue finds out what became of it.
+#[tracing::instrument(target = "otel", skip_all, fields(command_id = %batch))]
+async fn draft_start(
+    pool: &sqlx::PgPool,
+    batch: Uuid,
+) -> sqlx::Result<Result<DraftStart, Outcome>> {
+    let before: Option<(String, Option<String>, String, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT state, detail, session_id, machine_id, user_id FROM machine_launches \
+         WHERE command_id = $1",
+    )
+    .bind(batch)
+    .fetch_optional(pool)
+    .await?;
+    let Some((state, detail, session, machine_uuid, owner)) = before else {
+        return Ok(Ok(DraftStart::New(batch)));
+    };
+    if matches!(state.as_str(), "refused" | "delivery_failed") {
+        let why = detail.unwrap_or(state);
+        // Under a new id it could start a second time.
+        let ended = if why == NEVER_CONFIRMED { Outcome::Dead(why) } else { Outcome::Retry(why) };
+        return Ok(Err(ended));
+    }
+    let sent = SpawnResponse {
+        command_id: batch,
+        status: "dispatched".into(),
+        account: None,
+        // Only a harness that takes an id of ours has one that is not the command's.
+        session_id: session.parse().ok().filter(|id| *id != batch),
+    };
+    Ok(Ok(DraftStart::Sent(QueueTarget { machine_uuid, owner }, sent)))
 }
 
 async fn drop_batch(pool: &sqlx::PgPool, held: Held) -> sqlx::Result<u64> {

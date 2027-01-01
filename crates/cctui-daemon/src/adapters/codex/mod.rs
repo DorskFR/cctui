@@ -601,7 +601,8 @@ impl CommandPump {
         let agent_mcp = crate::adapters::agent_mcp::AgentMcp::for_capability(
             &launch_key,
             launch.spawn_capability.as_ref(),
-        );
+        )
+        .map(|m| m.with_lent(crate::lent_tool::find(&launch.plugins)));
         let preflight = self.preflight(cfg.model.clone(), agent_mcp.as_ref());
         let session = CodexSession::new_fresh(
             cfg,
@@ -653,13 +654,10 @@ impl CommandPump {
         )
         .await
         {
-            Ok(launch) => (
-                launch.env,
-                launch.settings,
-                launch.plugins,
-                launch.context,
-                launch.permission_mode,
-            ),
+            Ok(launch) => {
+                let recorded_mode = launch.mode();
+                (launch.env, launch.settings, launch.plugins, launch.context, recorded_mode)
+            }
             Err(err) => {
                 tracing::error!(%err, "codex fork: refusing env-less launch");
                 self.reject(command_id, err.to_string()).await;
@@ -1004,7 +1002,9 @@ async fn dispatch(
                         {
                             return refuse_resume(events, local_id, &command, err).await;
                         }
-                        record.cfg.restore_permissions(launch.permission_mode, rebuilt);
+                        if record.cfg.restore_permissions(launch.mode(), rebuilt) {
+                            let _ = events.send(app_server::unknown_mode_notice(local_id)).await;
+                        }
                         let settings = launch.settings;
                         skills = crate::plugins::resolve_session_skills(
                             server,
@@ -1794,6 +1794,25 @@ done
         Forked,
         /// Forked after a restart.
         ForkedRestarted,
+    }
+
+    #[test]
+    fn only_a_thread_nobody_knows_the_mode_of_falls_back_to_ask() {
+        let auto = PermissionMode::from_session_label("auto");
+        for (recorded, rebuilt, fell_back) in
+            [(None, true, true), (auto, true, false), (None, false, false), (auto, false, false)]
+        {
+            let mut cfg = AppServerConfig::default();
+            cfg.set_permission_mode(PermissionMode::Yolo);
+            assert_eq!(
+                cfg.restore_permissions(recorded, rebuilt),
+                fell_back,
+                "{recorded:?} {rebuilt}"
+            );
+            if fell_back {
+                assert_eq!(cfg.permission_mode(), Some(PermissionMode::Ask));
+            }
+        }
     }
 
     /// A machine may set the network apart from the mode. A thread this daemon knows keeps it when

@@ -447,7 +447,8 @@ async fn pull_grant(server: &ServerClient, machine_key: &str, session_key: &str)
             return LaunchGrant::default();
         }
     };
-    let relay = AgentMcp::for_capability(session_key, resp.spawn_capability.as_ref());
+    let relay = AgentMcp::for_capability(session_key, resp.spawn_capability.as_ref())
+        .map(|m| m.with_lent(crate::lent_tool::find(&resp.plugins)));
     tracing::info!(
         session_key,
         relay = relay.is_some(),
@@ -724,6 +725,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            chosen_mode: None,
             children: Vec::new(),
         }
     }

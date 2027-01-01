@@ -271,9 +271,9 @@ An admin finds the settings of the whole instance in **Settings › Instance**. 
 | ---------------------------- | -------------------------------------------------------------------------------- |
 | **General**                  | **Instance name**, **Self-update machine**, passkey prompt on the sign-in page   |
 | **Show sessions in my list** | Users and machines whose sessions you want in your own list                      |
-| **Machines & harnesses**     | **Machine adapters** (which agents each machine offers), **Harness auto-update** |
-| **Limits**                   | **CctuiAgent limits** for subagents, **Uploads**, **Rooms**, **Event log**       |
-| **Gateway & network**        | **Allowed upstream hosts**                                                       |
+| **Machines & harnesses**     | **Agents on each machine** (which agents each machine offers), **Automatic agent updates** |
+| **Limits**                   | **Sessions that start others** for subagents, **Uploads**, **Rooms**, **Event log**       |
+| **Gateway & network**        | **Allowed private servers**                                                       |
 | **Integrations**             | **Speech service**                                                               |
 | **Plugins**                  | Install plugins and enable them                                                  |
 | **Operations**               | **Storage**: database size and cleanup of old tool output                        |

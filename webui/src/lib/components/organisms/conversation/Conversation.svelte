@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { transcriptFoot } from '#lib/composerClearance.ts';
 	import { spokenLineKey } from '#lib/voice/spokenLine.ts';
 	import AskQuestionCard from '#lib/components/organisms/AskQuestionCard.svelte';
 	import PlanCard from '#lib/components/organisms/PlanCard.svelte';
@@ -10,6 +11,7 @@
 	import { THREAD_START_KEY } from './threadView';
 	import LivePrompts from './LivePrompts.svelte';
 	import MessageBubble from './MessageBubble.svelte';
+	import MessageSelection from './MessageSelection.svelte';
 	import TurnSummaryFooter from './TurnSummaryFooter.svelte';
 	import { latestTodoLineKey } from './format';
 	import { askLineKey, pairAskAnswers } from './askAnswer';
@@ -30,6 +32,7 @@
 		sessionId,
 		viewKey = sessionId,
 		lines,
+		drafts = [],
 		isLoading,
 		canFetchOlder = false,
 		fetchingOlder = false,
@@ -62,6 +65,7 @@
 		sounding = null,
 		onpluginaction,
 		onquote,
+		onreply,
 		anchor = null,
 		onopengeneration,
 		writing = false,
@@ -75,6 +79,8 @@
 		/** Changes only when the pane leaves its thread; resets the render window. */
 		viewKey?: string;
 		lines: Line[];
+		/** Answers still being written, below the last line. */
+		drafts?: Line[];
 		isLoading: boolean;
 		// Server-side paging: more history exists beyond the fetched window.
 		canFetchOlder?: boolean;
@@ -114,6 +120,8 @@
 		onpluginaction?: (a: PluginActionButton) => void;
 		/** Quote a line into the composer; omit to hide the action. */
 		onquote?: (ln: Line, selection: string | null) => void;
+		/** Reply to the selected text, given as Markdown; omit without a composer. */
+		onreply?: (markdown: string) => void;
 		/** Read an assistant line aloud; omit to hide the action. */
 		onspeak?: (ln: Line) => void;
 		/** `lineKey` of the line being read aloud, if any. */
@@ -160,6 +168,18 @@
 		grow: () => scroll.holdForPrepend(() => (renderLimit += RENDER_CHUNK))
 	};
 	const visibleLines = $derived(hiddenOlder > 0 ? lines.slice(hiddenOlder) : lines);
+	const rows = $derived(drafts.length && !isLoading ? [...visibleLines, ...drafts] : visibleLines);
+	// Before the paint, so a new line of a draft is never drawn below the edge.
+	$effect(() => {
+		if (!drafts.length) return;
+		untrack(scroll.followGrowth);
+	});
+	/** A finished message keeps the element its draft was drawn in. */
+	function rowKey(ln: Line): string | undefined {
+		if (ln.role !== 'assistant' || ln.draft || ln.sessionId) return ln.key;
+		const was = stream.draftOf?.(ln.ts, ln.text ?? '');
+		return was ? `draft:${was}` : ln.key;
+	}
 	const atStart = $derived(atHeadOfTranscript(hiddenOlder, canFetchOlder));
 	const latestTodoKey = $derived(latestTodoLineKey(lines));
 	const asks = $derived(pairAskAnswers(lines));
@@ -229,7 +249,9 @@
 		readKey = sounding === null ? null : spokenLineKey(lines, sounding, readKey);
 		return readKey;
 	});
-	const latestAssistant = $derived(lines.findLast((l) => l.role === 'assistant'));
+	const latestAssistant = $derived(
+		drafts.at(-1) ?? lines.findLast((l) => l.role === 'assistant')
+	);
 
 	let scrolledToTs = $state<number | null>(null);
 	$effect(() => {
@@ -260,12 +282,12 @@
 		{onforkfrom}
 		{onforkafter}
 		{ontoggleselect}
-		{onbookmark}
+		onbookmark={ln.draft ? undefined : onbookmark}
 		bookmarked={isBookmarked?.(ln) ?? false}
 		pluginActions={pluginActionsFor?.(ln) ?? []}
 		{onpluginaction}
 		{onquote}
-		{onspeak}
+		onspeak={ln.draft ? undefined : onspeak}
 		speaking={speakingKey !== null && speakingKey === ln.key}
 		aloud={ln.key !== undefined && (ln.key === speakingKey || ln.key === soundingKey)}
 		latest={ln === latestAssistant}
@@ -277,6 +299,7 @@
 	<div
 		class="conv"
 		bind:this={scroll.scroller}
+		{@attach transcriptFoot}
 		onscroll={scroll.onScroll}
 		onwheel={scroll.markScrollGesture}
 		ontouchmove={scroll.markScrollGesture}
@@ -285,7 +308,7 @@
 	>
 		{#if isLoading}
 			<EmptyState loading />
-		{:else if lines.length === 0 && !writing && stream.perms.length === 0 && !stream.ask && !stream.plan}
+		{:else if lines.length === 0 && !drafts.length && !writing && stream.perms.length === 0 && !stream.ask && !stream.plan}
 			<EmptyState size="inline" title={m.conversation_no_events()} />
 		{/if}
 
@@ -313,7 +336,7 @@
 				</Button>
 			</div>
 		{/if}
-		{#each visibleLines as ln, i (ln.key)}
+		{#each rows as ln, i (rowKey(ln))}
 			{@const lk = askLineKey(ln, hiddenOlder + i)}
 			{@const askOutcome = ln.ask ? asks.outcomes.get(lk) : undefined}
 			{#if ln.followup}
@@ -341,6 +364,7 @@
 			{:else if ln.plan}
 				<PlanCard
 					plan={ln.plan}
+					{scope}
 					interactive={i === visibleLines.length - 1 && !archived && !stream.answering && !stream.plan}
 					onsubmit={(t, p) => stream.answerPlan(t, p)}
 				/>
@@ -391,6 +415,8 @@
 		{/if}
 	</div>
 
+	<MessageSelection scroller={scroll.scroller} {sessionId} {onreply} />
+
 	{#if !scroll.stuck}
 		<div class="jump-anchor">
 			<Button pill size="sm" onclick={scroll.jumpToBottom} aria-label={m.conversation_jump_to_bottom()}>
@@ -423,7 +449,7 @@
 		   the top/bottom of a long log chains the swipe to the page behind. */
 		overscroll-behavior: contain;
 		-webkit-overflow-scrolling: touch;
-		padding: var(--sp-3);
+		padding: var(--sp-3) var(--sp-3) calc(var(--sp-3) + var(--voice-stop-room, 0px) + var(--voice-elsewhere-room, 0px));
 		display: flex;
 		flex-direction: column;
 		gap: var(--sp-3);

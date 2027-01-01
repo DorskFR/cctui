@@ -5,6 +5,7 @@ import type { AutoFollowupOverride } from "./AutoFollowupOverride";
 import type { Bucket } from "./Bucket";
 import type { ContextCounts } from "./ContextCounts";
 import type { FollowupHold } from "./FollowupHold";
+import type { GuardAgain } from "./GuardAgain";
 import type { KeepaliveState } from "./KeepaliveState";
 import type { Label } from "./Label";
 import type { Liveness } from "./Liveness";
@@ -27,7 +28,11 @@ origin: SessionOrigin, machine_name?: string | null,
 /**
  * 0–359. `None` = derived from the machine name.
  */
-machine_hue?: number | null, machine_kind?: string | null, last_message_text?: string | null, last_message_at?: string | null, registered_at?: string | null, name?: string | null, model?: string | null, effort?: string | null, permission_mode?: string | null, auto_approve: boolean, match_snippet?: string | null, match_seq?: number | null, last_activity_at?: string | null, cache_cold: boolean, estimated_burst_tokens?: number | null, hibernated: boolean, pinned: boolean, labels: Array<Label>, 
+machine_hue?: number | null, machine_kind?: string | null, last_message_text?: string | null, last_message_at?: string | null, registered_at?: string | null, name?: string | null, model?: string | null, effort?: string | null, permission_mode?: string | null, 
+/**
+ * The mode cctui goes on in and starts others in, when it is not `permission_mode`.
+ */
+mode_to_give?: string | null, auto_approve: boolean, match_snippet?: string | null, match_seq?: number | null, last_activity_at?: string | null, cache_cold: boolean, estimated_burst_tokens?: number | null, hibernated: boolean, pinned: boolean, labels: Array<Label>, 
 /**
  * The room this session is in, for grouping and the card badge.
  */
@@ -101,4 +106,8 @@ voice_override?: VoiceOverride | null,
 /**
  * A person allowed this session to answer its children's permission prompts.
  */
-answers_children?: boolean, };
+answers_children?: boolean, 
+/**
+ * The workflow guard refuses the same call of this session again and again.
+ */
+guard_stuck?: GuardAgain | null, };

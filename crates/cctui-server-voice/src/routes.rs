@@ -1,7 +1,7 @@
 //! `/voice/*`: speech for signed-in users through the instance speech service.
 
 use axum::body::Body;
-use axum::extract::{Multipart, State};
+use axum::extract::{Multipart, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -11,11 +11,13 @@ pub use cctui_proto::api::settings::{
     VoiceConfigInfo, VoiceSpeakRequest, VoiceTranscript, VoiceVoices,
 };
 
+use cctui_proto::voice::{VoiceCall, VoiceCallEnd, VoiceCalls};
 use cctui_server_kernel::auth::AuthContext;
 use cctui_server_kernel::error::AppError;
 
 use crate::context::VoiceContext;
-use crate::speech::SpeechConfig;
+use crate::resume::Conversations;
+use crate::speech::{SPEECH_FORMATS, SpeechConfig};
 
 pub const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024;
 /// Body ceiling for `/voice/transcribe`: the audio cap plus multipart framing headroom.
@@ -57,6 +59,70 @@ pub async fn config<S: VoiceContext>(
     Extension(ctx): Extension<AuthContext>,
 ) -> Result<Json<VoiceConfigInfo>, AppError> {
     Ok(Json(config_info(state.read_speech().await?.0)))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct CallsQuery {
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub async fn calls<S: VoiceContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Query(query): Query<CallsQuery>,
+) -> Result<Json<VoiceCalls>, AppError> {
+    let user = ctx.user_id.to_string();
+    let with = match query.session {
+        Some(id) if may_write(&state, &ctx, &id).await => Some(id),
+        _ => None,
+    };
+    let mut calls = Conversations::shared(state.bus()).calls();
+    calls.retain(|c| c.scope == user || with.as_ref() == Some(&c.session));
+    let calls = calls.into_iter().map(|c| VoiceCall {
+        own: c.scope == user,
+        conversation: c.conversation,
+        device: c.device,
+        session_id: c.session,
+        since: c.since,
+    });
+    Ok(Json(VoiceCalls { calls: calls.collect() }))
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub async fn end_call<S: VoiceContext>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+    Json(req): Json<VoiceCallEnd>,
+) -> Result<StatusCode, AppError> {
+    let conversations = Conversations::shared(state.bus());
+    let user = ctx.user_id.to_string();
+    let mut calls = conversations.calls();
+    calls.retain(|c| c.conversation == req.conversation);
+    let own = calls.iter().position(|c| c.scope == user);
+    let call = match own {
+        Some(at) => calls.swap_remove(at),
+        None => match calls.pop() {
+            Some(call) if may_write(&state, &ctx, &call.session).await => call,
+            _ => return Err(AppError::new(StatusCode::NOT_FOUND, "this call is over")),
+        },
+    };
+    let by = req.device.map(|d| d.chars().take(crate::MAX_DEVICE_CHARS).collect::<String>());
+    tracing::info!(
+        user_id = %ctx.user_id,
+        session_id = %call.session,
+        device = call.device.as_deref().unwrap_or_default(),
+        by = by.as_deref().unwrap_or_default(),
+        "voice call: ended from another device"
+    );
+    conversations.hang_up(&call.scope, &call.conversation, by);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session))]
+async fn may_write<S: VoiceContext>(state: &S, ctx: &AuthContext, session: &str) -> bool {
+    cctui_server_kernel::authz::authorize_session_write(ctx, session, state.pool()).await.is_ok()
 }
 
 struct AudioForm {
@@ -137,6 +203,15 @@ pub async fn speak<S: VoiceContext>(
     if req.text.trim().is_empty() {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "text is required"));
     }
+    let format = req.format.as_deref();
+    if let Some(format) = format
+        && !SPEECH_FORMATS.contains(&format)
+    {
+        return Err(AppError::bad_request(format!(
+            "\"format\" must be one of {}, not {format:?}",
+            SPEECH_FORMATS.join(", ")
+        )));
+    }
     let client = state.speech_client().await?;
     let plain = crate::text::strip_markdown(&req.text);
     let text = if plain.is_empty() { req.text.as_str() } else { plain.as_str() };
@@ -154,7 +229,7 @@ pub async fn speak<S: VoiceContext>(
     };
     let text = summary.as_deref().unwrap_or(text);
     let (format, stream) =
-        client.synthesize_all(text, req.voice).await.map_err(|e| speech_error(&e))?;
+        client.synthesize_all(text, req.voice, format).await.map_err(|e| speech_error(&e))?;
     Ok(([(http::header::CONTENT_TYPE, audio_mime(&format))], Body::from_stream(stream))
         .into_response())
 }

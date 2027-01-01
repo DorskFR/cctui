@@ -3,7 +3,8 @@ import { flushSync } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionListItem } from '@bindings/SessionListItem';
 import { setCapabilitiesForTest } from '#lib/features.svelte.ts';
-import { PaneModel, type PaneInputs } from './paneModel.svelte';
+import { ws } from '#lib/ws.svelte.ts';
+import { PaneModel, TURN_LOST_MS, type PaneInputs } from './paneModel.svelte';
 import pane from '../ConversationPane.svelte?raw';
 
 // Real query hooks evaluate their key thunks while the model's fields initialise.
@@ -114,6 +115,54 @@ describe('pane model construction', () => {
 	});
 });
 
+describe('a turn that ends without saying so', () => {
+	const row = (bucket: 'working' | 'done') => session({ bucket } as Partial<SessionListItem>);
+	const wait = (ms: number) => {
+		vi.advanceTimersByTime(ms);
+		flushSync();
+	};
+	function midTurn() {
+		vi.useFakeTimers();
+		const { props, pane } = build();
+		props.opened = row('working');
+		pane.stream.working = true;
+		flushSync();
+		return { props, pane };
+	}
+	afterEach(() => vi.useRealTimers());
+
+	it('is over once the list has said so for a while and nothing came', () => {
+		const { props, pane } = midTurn();
+		wait(TURN_LOST_MS * 4);
+		expect(pane.stream.working).toBe(true);
+		props.opened = row('done');
+		flushSync();
+		wait(TURN_LOST_MS - 1);
+		expect(pane.stream.working).toBe(true);
+		wait(1);
+		expect(pane.stream.working).toBe(false);
+	});
+
+	it('goes on while something comes, and while a message is on its way', () => {
+		const { props, pane } = midTurn();
+		props.opened = row('done');
+		flushSync();
+		wait(TURN_LOST_MS - 1);
+		pane.stream.lastAgentAt = 5;
+		flushSync();
+		wait(TURN_LOST_MS - 1);
+		expect(pane.stream.working).toBe(true);
+		pane.stream.pendingReplies = new Set([1]);
+		flushSync();
+		wait(TURN_LOST_MS * 4);
+		expect(pane.stream.working).toBe(true);
+		pane.stream.pendingReplies = new Set();
+		flushSync();
+		wait(TURN_LOST_MS);
+		expect(pane.stream.working).toBe(false);
+	});
+});
+
 describe('pane effects track only the props they read', () => {
 	it('does not reset the scroll when the list hands over a fresh copy of the same session', () => {
 		const { props, spies } = build();
@@ -171,5 +220,24 @@ describe('pane effects track only the props they read', () => {
 		expect(pane).toContain('const p = new PaneModel({\n\t\tget opened() {');
 		expect(pane).toContain('get focusSeq() {');
 		expect(pane).toContain('get highlight() {');
+	});
+});
+
+describe('a message begun in a session the pane has left', () => {
+	it('goes to that session, one of the shown session as ever', () => {
+		const { props, pane } = build();
+		const shown = vi.spyOn(pane.stream, 'sendBody').mockReturnValue(undefined);
+		const tracked = vi.spyOn(ws, 'trackedSend').mockReturnValue(true);
+		pane.sendFrom('s1', 'here');
+		expect(shown).toHaveBeenCalledWith('here', undefined, undefined);
+		expect(tracked).not.toHaveBeenCalled();
+		props.opened = session({ id: 's2' });
+		flushSync();
+		pane.sendFrom('s1', 'with a picture', false, 'never');
+		expect(shown).toHaveBeenCalledTimes(1);
+		expect(tracked.mock.calls.map((c) => [c[0], c[1], c[6]])).toEqual([['s1', 'with a picture', 'never']]);
+		expect(ws.bufferedEvents('s1').at(-1)).toMatchObject({ type: 'reply', content: 'with a picture' });
+		expect(ws.bufferedEvents('s2')).toEqual([]);
+		tracked.mockRestore();
 	});
 });

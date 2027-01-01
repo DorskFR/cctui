@@ -133,7 +133,7 @@
 		<IconButton
 			inline
 			glyphSize={16}
-			icon="back"
+			icon="reply"
 			class="quote-btn"
 			label={m.conversation_quote_label()}
 			title={m.conversation_quote_title()}

@@ -47,6 +47,7 @@ jobs:
       deploy: ${{ steps.scope.outputs.deploy }}
       worker: ${{ steps.scope.outputs.worker }}
       scripts: ${{ steps.scope.outputs.scripts }}
+      site: ${{ steps.scope.outputs.site }}
       e2e: ${{ steps.scope.outputs.e2e }}
       playwright: ${{ steps.scope.outputs.playwright }}
       crates: ${{ steps.crates.outputs.crates }}
@@ -169,13 +170,13 @@ jobs:
       - name: Keep only the pinned toolchain
         if: env.AS_RELEASED == 'true'
         run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # master, after v2.9.3
         id: cached
         if: env.AS_RELEASED == 'true' && env.WARM_ONLY == 'true'
         with:
           lookup-only: true
           save-if: false
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # master, after v2.9.3
         if: env.AS_RELEASED == 'true' && steps.cached.outputs.cache-hit != 'true'
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
@@ -473,14 +474,14 @@ jobs:
           fi
           [ -n "$affected" ] && echo "run=true" >> "$GITHUB_OUTPUT" || echo "run=false" >> "$GITHUB_OUTPUT"
 
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # master, after v2.9.3
         id: cached
         if: env.WARM_ONLY == 'true'
         with:
           key: ${{ matrix.group }}
           lookup-only: true
           save-if: false
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # master, after v2.9.3
         if: steps.cached.outputs.cache-hit != 'true' && (env.WARM_ONLY == 'true' || steps.group.outputs.run == 'true')
         with:
           key: ${{ matrix.group }}
@@ -495,9 +496,13 @@ jobs:
         env:
           IMAGE: pgautoupgrade/pgautoupgrade:18-debian@sha256:5994de3d344b9c9676b571d10ff8259e155013f4e5477c58ceee74a42f6d2d20
         run: |
-          docker run -d --name postgres -p 5432:5432 \
-            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=cctui_test \
-            -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE" >"$RUNNER_TEMP/postgres.log" 2>&1 </dev/null &
+          # Docker Hub breaks off a pull now and then.
+          {
+            for wait in 2 10 0; do docker pull -q "$IMAGE" && break; sleep "$wait"; done
+            docker run -d --name postgres -p 5432:5432 \
+              -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=cctui_test \
+              -e POSTGRES_HOST_AUTH_METHOD=trust "$IMAGE"
+          } >"$RUNNER_TEMP/postgres.log" 2>&1 </dev/null &
 
       - name: cargo test --no-run
         if: steps.cached.outputs.cache-hit != 'true' && (env.WARM_ONLY == 'true' || steps.group.outputs.run == 'true')
@@ -736,12 +741,12 @@ jobs:
 
       - name: Keep only the pinned toolchain
         run: rustup toolchain list --quiet | awk -v pinned="$RUST_VERSION" '$1 != pinned && index($1, pinned "-") != 1 { print $1 }' | while read -r tc; do rustup toolchain uninstall "$tc"; done
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # master, after v2.9.3
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-audit
 
@@ -774,6 +779,36 @@ jobs:
         working-directory: site
         continue-on-error: true
         run: npm audit --audit-level=high
+
+  site:
+    name: site
+    needs: changes
+    if: needs.changes.outputs.check == 'true' && needs.changes.outputs.site == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "^26.15.1"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+
+      - run: npm ci
+      - run: npm run check
+
+      # Under the path it is published at.
+      - run: npm run build
+        env:
+          BASE_PATH: /cctui
+
+      - run: npm test
 
   deploy-tests:
     name: deploy tests
@@ -948,6 +983,7 @@ jobs:
       - webui-build
       - e2e
       - audit
+      - site
       - deploy-tests
       - worker-agents
     runs-on: ubuntu-latest

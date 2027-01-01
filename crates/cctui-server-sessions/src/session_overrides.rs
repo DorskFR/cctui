@@ -205,10 +205,12 @@ pub async fn claim(pool: &PgPool, session_id: &str, spawn_key: Option<&str>) {
     let done = sqlx::query(
         "INSERT INTO session_overrides \
              (session_key, auto_mode, allow_worktrees, skip_rules, voice, own_login, \
-              service_tier) \
-         SELECT $1, auto_mode, allow_worktrees, skip_rules, voice, own_login, service_tier \
+              service_tier, chosen_mode) \
+         SELECT $1, auto_mode, allow_worktrees, skip_rules, voice, own_login, service_tier, \
+                chosen_mode \
            FROM session_overrides \
-          WHERE session_key = $2 ON CONFLICT (session_key) DO NOTHING",
+          WHERE session_key = $2 ON CONFLICT (session_key) DO UPDATE SET \
+             chosen_mode = COALESCE(session_overrides.chosen_mode, EXCLUDED.chosen_mode)",
     )
     .bind(session_id)
     .bind(spawn_key)

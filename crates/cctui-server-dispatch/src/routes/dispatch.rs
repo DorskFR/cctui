@@ -2,8 +2,9 @@
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
+use cctui_proto::adapter::PermissionMode;
 use cctui_proto::api::{ApiError, DispatchRequest, DispatchResponse};
-use cctui_server_kernel::auth::AuthContext;
+use cctui_server_kernel::auth::{AuthContext, KeyKind};
 
 use crate::context::DispatchCore;
 pub use crate::dispatch::payload_adapter;
@@ -24,11 +25,30 @@ use crate::hooks::DispatchNotify;
 pub async fn dispatch<S: DispatchCore + DispatchContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<KeyKind>>,
     headers: HeaderMap,
     Json(req): Json<DispatchRequest>,
 ) -> Result<(StatusCode, Json<DispatchResponse>), (StatusCode, Json<ApiError>)> {
+    refuse_freer(kind.as_deref(), &ctx, &req)?;
     let credential = presented(&headers)?;
     crate::dispatch::execute_dispatch(&state, &ctx, Credential::Presented(&credential), req).await
+}
+
+/// An agent can read the key of its machine, so that key starts no worker freer
+/// than ask mode. A payload that names no mode counts as yolo.
+fn refuse_freer(
+    kind: Option<&KeyKind>,
+    ctx: &AuthContext,
+    req: &DispatchRequest,
+) -> Result<(), (StatusCode, Json<ApiError>)> {
+    let inferred = KeyKind::inferred(ctx);
+    let machine = *kind.unwrap_or(&inferred) == KeyKind::Machine;
+    if !machine || crate::dispatch::dispatch_ceiling(&req.payload).within(PermissionMode::Ask) {
+        return Ok(());
+    }
+    let error = "a machine's key dispatches workers in ask mode only; name that mode in \
+                 payload.permission_mode, or use a key of your own";
+    Err((StatusCode::FORBIDDEN, Json(ApiError { error: error.into() })))
 }
 
 fn presented(headers: &HeaderMap) -> Result<String, (StatusCode, Json<ApiError>)> {
@@ -98,6 +118,16 @@ pub async fn list_failed_dispatches<S: DispatchCore>(
         include_dismissed: q.history,
     };
     Ok(Json(list(state.pool(), listing).await?))
+}
+
+/// `GET /api/v1/dispatch-records/worker-jobs` — the caller's worker jobs that
+/// were lost, and those waiting for room; every owner's for an admin.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub async fn list_worker_jobs<S: DispatchCore>(
+    State(state): State<S>,
+    Extension(ctx): Extension<AuthContext>,
+) -> Result<Json<cctui_proto::api::worker_jobs::WorkerJobs>, cctui_server_kernel::error::AppError> {
+    Ok(Json(crate::worker_jobs::list(state.pool(), ctx.user_id, ctx.owner_filter()).await?))
 }
 
 /// `POST /api/v1/dispatch-records/{id}/dismiss` — hide a failed dispatch from
@@ -177,7 +207,9 @@ fn rerun_refusal(
 /// dispatch again as a new one, for its dispatcher or an admin.
 ///
 /// Only stored
-/// fields are re-sent: no secret env, no reply or notify callback.
+/// fields are re-sent: no secret env, no reply or notify callback. Refused when
+/// the same job was started again since. What is left of the first run is
+/// removed before, so it cannot start beside the new one.
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -186,6 +218,7 @@ fn rerun_refusal(
 pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<KeyKind>>,
     headers: HeaderMap,
     axum::extract::Path(session_id): axum::extract::Path<String>,
 ) -> DispatchResult<Forwarded> {
@@ -207,18 +240,27 @@ pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
     if let Some(blocker) = record.rerun_blocker() {
         return Err(conflict(rerun_refusal(blocker, &record)));
     }
-    let already = || conflict("this dispatch was already re-dispatched".into());
+    let already = || conflict("this job was already started again".into());
     if record.redispatched_as.is_some() {
         return Err(already());
     }
     let req = record
         .replay_request()
         .ok_or_else(|| conflict("the stored dispatch could not be read back".into()))?;
+    // Before the first run is removed: a refusal leaves it as it is.
+    refuse_freer(kind.as_deref(), &ctx, &req)?;
     if !records::claim_redispatch(DispatchCore::pool(&state), &session_id).await.map_err(db_err)? {
         return Err(already());
     }
     let caller = ctx.user_id;
-    let out = dispatch(State(state.clone()), Extension(ctx), headers, Json(req)).await;
+    if let Err(e) = remove_workload(&state, &session_id, record.user_id).await {
+        records::finish_redispatch(DispatchCore::pool(&state), &session_id, None)
+            .await
+            .map_err(db_err)?;
+        let error = format!("the first run could not be removed, so nothing was started: {e}");
+        return Err((StatusCode::BAD_GATEWAY, Json(ApiError { error })));
+    }
+    let out = dispatch(State(state.clone()), Extension(ctx), kind, headers, Json(req)).await;
     let new_id = out.as_ref().ok().map(|(_, r)| r.session_id.as_str());
     if let Err(e) =
         records::finish_redispatch(DispatchCore::pool(&state), &session_id, new_id).await
@@ -229,6 +271,40 @@ pub async fn redispatch<S: DispatchCore + DispatchContext + DispatchNotify>(
         state.resolve_notices(caller, std::slice::from_ref(&session_id)).await;
     }
     out
+}
+
+/// Delete what a dispatch left at its dispatcher; nothing to do when it left
+/// nothing, or its dispatcher cannot delete.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub(crate) async fn remove_workload(
+    state: &impl DispatchContext,
+    session_id: &str,
+    owner: Option<uuid::Uuid>,
+) -> Result<(), String> {
+    let pool = state.dispatch_pool();
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT dispatcher_name, handle FROM dispatch_handles \
+         WHERE session_id = $1 AND gone_at IS NULL",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some((name, handle)) = row else { return Ok(()) };
+    let dispatcher = killed_sessions_dispatcher(state, owner, &name)
+        .await
+        .ok_or_else(|| format!("dispatcher '{name}' is not available"))?;
+    match dispatcher.cancel(&handle).await {
+        Ok(()) | Err(crate::dispatchers::DispatchError::Unsupported(_)) => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    sqlx::query("UPDATE dispatch_handles SET gone_at = now() WHERE session_id = $1 AND handle = $2")
+        .bind(session_id)
+        .bind(&handle)
+        .execute(pool)
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 /// Delete the workload of a killed dispatched session no daemon took the kill

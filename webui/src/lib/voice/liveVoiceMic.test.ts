@@ -4,7 +4,7 @@ import type { RealTimeVADOptions } from '@ricky0123/vad-web';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { liveLabel } from '#lib/components/organisms/conversation/liveLabel.ts';
 import { DEFAULT_VOICE } from '#lib/settings.svelte.ts';
-import { LiveVoice, MIC_WAIT_MS, type SocketLike } from './liveVoice.svelte';
+import { LiveVoice, MIC_RETRY_MS, MIC_WAIT_MS, type SocketLike } from './liveVoice.svelte';
 import type { SpeechPlayer } from './player';
 import { createVad } from './vad';
 
@@ -36,18 +36,23 @@ class FakeAudioContext {
 	destination = new FakeNode();
 	createScriptProcessor = () => new FakeNode();
 	close = async () => {};
+	resume = async () => {};
+	suspend = async () => {};
 }
 
 class Stream {
 	open = true;
-	getTracks = () => [{ stop: () => (this.open = false) }];
+	ended = () => {};
+	getTracks = () => [
+		{ stop: () => (this.open = false), addEventListener: (_: string, fn: () => void) => (this.ended = fn) }
+	];
 }
 
 /** Each call to `getUserMedia`, answered at once or left to the test. */
 const mic = {
 	answers: true,
 	streams: [] as Stream[],
-	pending: [] as { grant(): Stream; refuse(): void }[],
+	pending: [] as { grant(): Stream; refuse(name?: string): void }[],
 	asked: 0
 };
 const openStreams = () => mic.streams.filter((s) => s.open).length;
@@ -67,7 +72,7 @@ function getUserMedia(): Promise<Stream> {
 				resolve(s);
 				return s;
 			},
-			refuse: () => reject(new Error('refused'))
+			refuse: (name = 'NotReadableError') => reject(new DOMException('refused', name))
 		});
 	});
 }
@@ -83,6 +88,7 @@ async function screen(state: 'hidden' | 'visible') {
 }
 
 let voice: LiveVoice;
+const toned: string[] = [];
 
 /** Live voice that heard once, then was muted and the screen locked. */
 async function locked() {
@@ -98,6 +104,7 @@ async function locked() {
 			hold() {},
 			onIdleChange: () => () => {}
 		} as unknown as SpeechPlayer,
+		tones: { unlock: () => {}, play: (tone) => void toned.push(tone), release: () => {} },
 		wakeLock: async () => () => {},
 		prefs: () => DEFAULT_VOICE
 	});
@@ -110,6 +117,7 @@ async function locked() {
 	expect(openStreams()).toBe(0);
 	await screen('hidden');
 	mic.answers = false;
+	toned.length = 0;
 }
 
 beforeEach(() => {
@@ -237,5 +245,63 @@ describe('unmuting with the screen locked', () => {
 		await screen('visible');
 		expect(openStreams()).toBe(1);
 		expect(liveLabel(voice)).toBe('Listening');
+	});
+
+	it('says "unmuted" once it hears, and before that that it cannot, once', async () => {
+		await locked();
+		voice.setMuted(false);
+		await vi.advanceTimersByTimeAsync(MIC_WAIT_MS - 1);
+		expect(toned).toEqual([]);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(toned).toEqual(['unsent']);
+		mic.pending[0].grant();
+		await settle();
+		expect(toned).toEqual(['unsent', 'unmute']);
+	});
+
+	it('ends no call because the microphone cannot be opened again, and tries on', async () => {
+		await locked();
+		voice.setMuted(false);
+		await settle();
+		mic.pending[0].refuse();
+		await settle();
+		voice.setMuted(true);
+		voice.setMuted(false);
+		await settle();
+		mic.pending[1].refuse();
+		await settle();
+		expect([voice.active, liveLabel(voice)]).toEqual([true, 'Microphone not responding']);
+		mic.answers = true;
+		await vi.advanceTimersByTimeAsync(MIC_RETRY_MS + 1000);
+		expect([openStreams(), liveLabel(voice)]).toEqual([1, 'Listening']);
+	});
+
+	it('does not ask again by itself for a microphone the user refused', async () => {
+		await locked();
+		voice.setMuted(false);
+		await vi.advanceTimersByTimeAsync(MIC_WAIT_MS);
+		voice.setMuted(true);
+		voice.setMuted(false);
+		await settle();
+		mic.pending[1].refuse('NotAllowedError');
+		await vi.advanceTimersByTimeAsync(5 * MIC_RETRY_MS);
+		expect([voice.active, mic.asked]).toEqual([true, 3]);
+		mic.answers = true;
+		voice.setMuted(true);
+		voice.setMuted(false);
+		await settle();
+		expect(liveLabel(voice)).toBe('Listening');
+	});
+
+	it('opens another microphone when the one it hears with goes away', async () => {
+		await locked();
+		mic.answers = true;
+		voice.setMuted(false);
+		await settle();
+		const gone = mic.streams.at(-1);
+		gone?.ended();
+		await vi.advanceTimersByTimeAsync(10);
+		expect([gone?.open, openStreams(), liveLabel(voice)]).toEqual([false, 1, 'Listening']);
+		expect(mic.streams.at(-1)).not.toBe(gone);
 	});
 });

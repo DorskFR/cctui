@@ -3,7 +3,8 @@
 	import { Badge, Button, Card, ConfirmModal, Text } from '@dorsk/tsumikit';
 	import InlineCode, { SLOT } from '#lib/components/atoms/InlineCode.svelte';
 	import { m } from '#lib/paraglide/messages.js';
-	import { trustCwd } from './trustCard.ts';
+	import { answerGuard } from './conversation/answerGuard';
+	import { trustCovers, trustCwd } from './trustCard.ts';
 
 	let {
 		req,
@@ -16,7 +17,14 @@
 		onopenterminal?: () => void;
 	} = $props();
 
+	const COVERS = {
+		repository: m.trust_covers_repository,
+		repository_and_home: m.trust_covers_repository_and_home,
+		worktrees: m.trust_covers_worktrees
+	};
+
 	const cwd = $derived(trustCwd(req));
+	const covers = $derived(trustCovers(req));
 	let confirmCancel = $state(false);
 	let answered = $state(false);
 
@@ -25,6 +33,7 @@
 	}
 </script>
 
+<div class="guard" use:answerGuard>
 <Card tone="attention" padding="sm" gap="var(--sp-2)" data-testid="trust-card">
 	<div class="row">
 		<Badge tone="warn">{m.trust_badge()}</Badge>
@@ -36,15 +45,21 @@
 			{m.trust_question_unknown()}
 		{/if}
 	</Text>
+	{#if covers}
+		<Text as="p">{COVERS[covers]()}</Text>
+	{/if}
 	<Text as="p" tone="muted" size="sm">{m.trust_help()}</Text>
 	<div class="row acts">
 		{#if onopenterminal}
 			<Button variant="ghost" onclick={onopenterminal}>{m.trust_open_terminal()}</Button>
 		{/if}
 		<Button disabled={answered} onclick={() => (confirmCancel = true)}>{m.common_cancel()}</Button>
-		<Button variant="primary" disabled={answered} onclick={() => answer(true)}>{m.trust_accept()}</Button>
+		<Button variant="primary" disabled={answered} data-answers="approve" onclick={() => answer(true)}
+			>{m.trust_accept()}</Button
+		>
 	</div>
 </Card>
+</div>
 
 <ConfirmModal
 	bind:open={confirmCancel}
@@ -57,6 +72,9 @@
 />
 
 <style>
+	.guard {
+		display: contents;
+	}
 	.row {
 		display: flex;
 		align-items: center;

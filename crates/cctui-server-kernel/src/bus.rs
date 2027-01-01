@@ -61,11 +61,29 @@ type TranscriptAuditOutcome = Result<TranscriptAuditReport, String>;
 /// before giving up. Staging is local filesystem work after a small base64
 /// decode, so this is generous-but-bounded.
 const STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Slowest link a file is still fetched over in time.
+const FETCH_BYTES_PER_SEC: u64 = 512 * 1024;
+
+/// [`STAGE_TIMEOUT`] plus the time the daemon may take to fetch what `uploads`
+/// only names.
+#[must_use]
+pub fn stage_timeout(uploads: &[BootstrapFile]) -> std::time::Duration {
+    let fetched: u64 = uploads.iter().filter_map(|u| u.blob.as_ref()).map(|b| b.size).sum();
+    STAGE_TIMEOUT + std::time::Duration::from_secs(fetched / FETCH_BYTES_PER_SEC)
+}
 
 /// How long [`Bus::request_daemon`] waits for the daemon's `ListDirsResult`.
 /// Autocomplete is interactive — better to fail fast than to hold the
 /// typeahead open.
 const LIST_DIRS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long a daemon has to answer a ping while a person waits, for a start that can be queued: an
+/// answer that comes later gets it out of the queue, see [`Bus::resolve_pong`].
+pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The same for any other start. A link that steadily needs longer than [`ANSWER_TIMEOUT`] would
+/// never get one otherwise.
+pub const PATIENT_ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long [`Bus::request_daemon`] waits for the daemon's `ReadFileResult`.
 /// A large file is PUT to the blob store before the reply, so this is sized
@@ -171,6 +189,9 @@ pub enum DaemonRequest {
     Diagnose { adapter_id: String, local_id: String },
     /// Local transcript audit, rewriting unless `dry_run` → `TranscriptAuditResult`.
     TranscriptAudit { dry_run: bool },
+    /// A WebSocket ping behind every frame queued so far. The daemon handles a frame before it
+    /// reads the next, so the pong says that it took them all. `session` picks the connection.
+    Answer { session: Option<String>, within: std::time::Duration },
 }
 
 /// Reply to a [`DaemonRequest`], variant-matched to the request.
@@ -182,6 +203,15 @@ pub enum DaemonResponse {
     File(ReadFileOk),
     Diagnose(Box<SessionDiagnose>),
     TranscriptAudit(Box<TranscriptAuditReport>),
+    Answered(Answered),
+}
+
+/// The connection a pong came over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Answered {
+    pub conn: Uuid,
+    /// Its daemon recognises a start it was sent before.
+    pub knows_repeats: bool,
 }
 
 /// Everything the bus publishes cluster-wide: an envelope over the per-session
@@ -210,49 +240,44 @@ pub enum VoiceEvent {
         session_id: String,
         watcher: Uuid,
         on: bool,
+        /// With `on` false: the reader may be back soon, so what is written
+        /// meanwhile is kept for it.
+        #[serde(default)]
+        lingers: bool,
     },
+    /// What an answer under way said before `watcher` came. A block that is
+    /// over is left out: its finished message says it.
+    SoFar(Box<SoFar>),
     Request {
         session_id: String,
         request_id: String,
         user_text: String,
+        /// Hidden by the user in this conversation, so an echo of one is masked.
+        #[serde(default)]
+        literals: Vec<String>,
     },
     /// `item_id` is `gw:{request_id}:{block index}`.
-    Delta {
-        session_id: String,
-        item_id: String,
-        delta: String,
-    },
+    Delta { session_id: String, item_id: String, delta: String },
+    /// The block is over. A stream that breaks off has none.
+    DeltaEnd { session_id: String, item_id: String },
     /// The session has something to say to the user when it is quiet.
-    Queued {
-        session_id: String,
-        note_id: String,
-        text: String,
-        urgent: bool,
-        replaces: bool,
-    },
+    Queued { session_id: String, note_id: String, text: String, urgent: bool, replaces: bool },
     /// A live voice conversation goes on in a connection to pod `from`: the pod
     /// that held it lets go, and answers with `TakenOver` for this `claim`.
-    TakeOver {
-        from: Uuid,
-        claim: Uuid,
-        scope: String,
-        conversation: String,
-    },
+    TakeOver { from: Uuid, claim: Uuid, scope: String, conversation: String },
     /// The device that speaks for a user from now on: the greatest `ticket`
     /// wins, and a pod that knows of a greater one answers with that.
-    Speaks {
-        from: Uuid,
-        scope: String,
-        conversation: String,
-        ticket: i64,
-        device: Option<String>,
-    },
+    Speaks { from: Uuid, scope: String, conversation: String, ticket: i64, device: Option<String> },
     /// The user ended this call, on the device that spoke.
-    Ended {
-        from: Uuid,
-        scope: String,
-        conversation: String,
-    },
+    Ended { from: Uuid, scope: String, conversation: String },
+    /// A call that goes on, told again and again by the pod that holds it. It
+    /// counts as gone after `for_ms` without another word of it.
+    Call(Box<RunningCall>),
+    /// The user ended this call from device `by`: for `for_ms` it is not let in
+    /// again.
+    HungUp { from: Uuid, scope: String, conversation: String, by: Option<String>, for_ms: u64 },
+    /// News of an app that can be lent.
+    Lending(Box<crate::lending::News>),
     /// What the device before had not said yet, for the one of `scope` that
     /// speaks now.
     HandOff {
@@ -267,11 +292,12 @@ pub enum VoiceEvent {
     TakenOver {
         claim: Uuid,
         utterances: Option<u32>,
+        /// With the count: what was not heard yet. Only the voice connections read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left: Option<serde_json::Value>,
     },
     /// The daemon has the message kept under `id` and waits for its agent to take it.
-    Held {
-        id: Uuid,
-    },
+    Held { id: Uuid },
     /// What became of a message `scope` said, which was kept under `id`.
     Settled {
         scope: String,
@@ -297,6 +323,41 @@ pub enum VoiceFate {
 pub const VOICE_WATCH_REFRESH: std::time::Duration = std::time::Duration::from_secs(20);
 /// A crashed pod's watch lapses after this.
 const VOICE_WATCH_TTL: std::time::Duration = std::time::Duration::from_mins(1);
+/// How long after its last reader a session's answers are still kept.
+const VOICE_LINGER: std::time::Duration = std::time::Duration::from_mins(10);
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RunningCall {
+    pub from: Uuid,
+    pub scope: String,
+    pub conversation: String,
+    pub ticket: i64,
+    pub device: Option<String>,
+    pub session: String,
+    pub for_ms: u64,
+}
+
+/// What a reader that came in the middle of an answer missed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SoFar {
+    pub watcher: Uuid,
+    pub session_id: String,
+    pub request_id: String,
+    pub user_text: String,
+    #[serde(default)]
+    pub literals: Vec<String>,
+    /// The open block's `gw:{request_id}:{block index}` and its text.
+    pub open: Option<(String, String)>,
+}
+
+/// One reader of a session's text.
+#[derive(Debug)]
+struct VoiceWatch {
+    watcher: Uuid,
+    until: std::time::Instant,
+    /// Gone, but its answers are still kept for it.
+    reads: bool,
+}
 
 /// A [`ServerEvent`] with its JSON wire form, encoded once at publish so every
 /// socket relays the same bytes instead of re-serializing per subscriber.
@@ -427,6 +488,11 @@ struct Inner {
     /// Each connection's priority lane, keyed by connection id: frames its
     /// outbound pump sends before anything queued on the ordinary channel.
     priority: DashMap<Uuid, mpsc::Sender<DaemonFrameDown>>,
+    /// Each connection's pings, sent once its ordinary channel is empty.
+    pings: DashMap<Uuid, mpsc::Sender<Uuid>>,
+    pending_pongs: DashMap<Uuid, oneshot::Sender<()>>,
+    /// Connections whose daemon recognises a repeated start.
+    knows_repeats: DashMap<Uuid, ()>,
     /// Connection ids per machine, so a shared identity can be recognised as
     /// ambiguous instead of silently resolving to whichever pod connected last.
     machine_conns: DashMap<Uuid, std::collections::HashSet<Uuid>>,
@@ -471,8 +537,14 @@ struct Inner {
     text_watchers: DashMap<String, usize>,
     /// Sockets on this pod with each session open, by session id.
     view_watchers: DashMap<String, usize>,
-    voice_watches: DashMap<String, Vec<(Uuid, std::time::Instant)>>,
+    /// Those of `view_watchers` nobody is at.
+    away_watchers: DashMap<String, usize>,
+    voice_watches: DashMap<String, Vec<VoiceWatch>>,
     voice_tx: broadcast::Sender<VoiceEvent>,
+    lending: crate::lending::Lending,
+    closing: tokio::sync::watch::Sender<bool>,
+    /// Counts the connections daemons made.
+    registered: tokio::sync::watch::Sender<u64>,
     transport: Box<dyn Transport>,
 }
 
@@ -492,6 +564,9 @@ impl Bus {
                 daemons: DashMap::new(),
                 conns: DashMap::new(),
                 priority: DashMap::new(),
+                pings: DashMap::new(),
+                pending_pongs: DashMap::new(),
+                knows_repeats: DashMap::new(),
                 machine_conns: DashMap::new(),
                 exclusive: DashMap::new(),
                 session_conn: DashMap::new(),
@@ -508,8 +583,12 @@ impl Bus {
                 pty_watchers: DashMap::new(),
                 text_watchers: DashMap::new(),
                 view_watchers: DashMap::new(),
+                away_watchers: DashMap::new(),
                 voice_watches: DashMap::new(),
                 voice_tx: broadcast::channel(CHANNEL_CAPACITY * 4).0,
+                lending: crate::lending::Lending::default(),
+                closing: tokio::sync::watch::Sender::new(false),
+                registered: tokio::sync::watch::Sender::new(0),
                 transport,
             }),
         }
@@ -525,6 +604,7 @@ impl Bus {
         self.inner.conns.insert(conn_id, (machine, tx.clone()));
         self.inner.machine_conns.entry(machine).or_default().insert(conn_id);
         self.inner.daemons.insert(machine, tx);
+        self.inner.registered.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     /// [`Self::register_daemon`] for a machine identity no other daemon shares.
@@ -540,6 +620,110 @@ impl Bus {
 
     pub fn register_daemon_priority(&self, conn_id: Uuid, tx: mpsc::Sender<DaemonFrameDown>) {
         self.inner.priority.insert(conn_id, tx);
+    }
+
+    pub fn register_daemon_pings(&self, conn_id: Uuid, tx: mpsc::Sender<Uuid>) {
+        self.inner.pings.insert(conn_id, tx);
+    }
+
+    /// Whether this is news.
+    pub fn note_knows_repeats(&self, conn_id: Uuid) -> bool {
+        self.inner.knows_repeats.insert(conn_id, ()).is_none()
+    }
+
+    /// `false` when nobody waits for this pong any more: the daemon was only slow, and what was
+    /// held back from it can go out.
+    pub fn resolve_pong(&self, ping: Uuid) -> bool {
+        answer(&self.inner.pending_pongs, ping, ())
+    }
+
+    /// Pings `tx`'s connection, or the one that replaces it meanwhile: a daemon that reconnects
+    /// leaves the old one open until it times out.
+    #[tracing::instrument(target = "otel", skip_all)]
+    async fn ping(
+        &self,
+        tx: &mpsc::Sender<DaemonFrameDown>,
+        within: std::time::Duration,
+    ) -> Result<Answered, BusError> {
+        let answered = async {
+            let mut registered = self.inner.registered.subscribe();
+            let mut tx = tx.clone();
+            loop {
+                let (conn, machine) = self.conn_of(&tx).ok_or(BusError::Closed)?;
+                tokio::select! {
+                    biased;
+                    pong = self.pong(conn, &tx) => {
+                        pong?;
+                        let knows_repeats = self.inner.knows_repeats.contains_key(&conn);
+                        return Ok(Answered { conn, knows_repeats });
+                    }
+                    newer = self.replaced(machine, &tx, &mut registered) => tx = newer,
+                }
+            }
+        };
+        tokio::time::timeout(within, answered).await.map_err(|_| BusError::Timeout)?
+    }
+
+    fn conn_of(&self, tx: &mpsc::Sender<DaemonFrameDown>) -> Option<(Uuid, Uuid)> {
+        self.inner
+            .conns
+            .iter()
+            .find(|e| e.value().1.same_channel(tx))
+            .map(|e| (*e.key(), e.value().0))
+    }
+
+    #[tracing::instrument(target = "otel", skip_all)]
+    async fn pong(&self, conn: Uuid, tx: &mpsc::Sender<DaemonFrameDown>) -> Result<(), BusError> {
+        // Cloned out: a guard of the map must not be held while waiting.
+        let lane = self.inner.pings.get(&conn).map(|r| r.clone());
+        let Some(lane) = lane else { return Ok(()) };
+        let ping = Uuid::new_v4();
+        let (pong_tx, pong_rx) = oneshot::channel();
+        self.inner.pending_pongs.insert(ping, pong_tx);
+        let _pending = PendingReply { map: &self.inner.pending_pongs, request_id: ping };
+        lane.send(ping).await.map_err(|_| BusError::Closed)?;
+        unless_closed(tx, pong_rx).await.map_err(|_| BusError::Closed)
+    }
+
+    /// Waits for a newer connection than `tx` of a machine that has one at a time.
+    #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
+    async fn replaced(
+        &self,
+        machine: Uuid,
+        tx: &mpsc::Sender<DaemonFrameDown>,
+        registered: &mut tokio::sync::watch::Receiver<u64>,
+    ) -> mpsc::Sender<DaemonFrameDown> {
+        loop {
+            registered.borrow_and_update();
+            let newest = self.inner.daemons.get(&machine).map(|r| r.clone());
+            if self.inner.exclusive.contains_key(&machine)
+                && let Some(newest) = newest.filter(|newest| !newest.same_channel(tx))
+            {
+                return newest;
+            }
+            if registered.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// Asks the daemon that a frame for `session`, or else for `machine`, would go to.
+    #[tracing::instrument(target = "otel", skip_all, fields(machine_id = %machine))]
+    pub async fn daemon_answers(
+        &self,
+        machine: Uuid,
+        session: Option<&str>,
+        within: std::time::Duration,
+    ) -> Result<Answered, BusError> {
+        let request = DaemonRequest::Answer { session: session.map(str::to_owned), within };
+        let answer = match session {
+            Some(session) => self.request_daemon_for_session(machine, session, request).await?,
+            None => self.request_daemon(machine, request).await?,
+        };
+        match answer {
+            DaemonResponse::Answered(answered) => Ok(answered),
+            other => Err(BusError::Transport(format!("unexpected answer: {other:?}"))),
+        }
     }
 
     /// Drop a closing connection: its own entry and its session bindings
@@ -559,6 +743,8 @@ impl Bus {
     ) -> bool {
         self.inner.conns.remove(&conn_id);
         self.inner.priority.remove(&conn_id);
+        self.inner.pings.remove(&conn_id);
+        self.inner.knows_repeats.remove(&conn_id);
         let shared = !self.inner.exclusive.contains_key(&machine);
         let last = self.inner.machine_conns.remove_if_mut(&machine, |_, conns| {
             conns.remove(&conn_id);
@@ -689,10 +875,11 @@ impl Bus {
             .map_err(|_| BusError::Closed)
     }
 
-    /// Whether THIS pod terminates `machine`'s daemon WS.
+    /// Whether THIS pod terminates `machine`'s daemon WS. One that closed stays in the map
+    /// until its task has cleaned up.
     #[must_use]
     pub fn daemon_connected(&self, machine: Uuid) -> bool {
-        self.inner.daemons.contains_key(&machine)
+        self.inner.daemons.get(&machine).is_some_and(|tx| !tx.is_closed())
     }
 
     /// The connection behind `machine`'s entry on THIS pod.
@@ -774,6 +961,34 @@ impl Bus {
         watch_dec(&self.inner.view_watchers, session)
     }
 
+    /// Counts a socket that has the session open as one nobody is at, or no longer.
+    pub fn view_away(&self, session: &str, away: bool) {
+        if away {
+            watch_inc(&self.inner.away_watchers, session);
+        } else {
+            watch_dec(&self.inner.away_watchers, session);
+        }
+    }
+
+    /// Whether somebody is at one of this pod's sockets with the session open.
+    #[must_use]
+    pub fn attended(&self, session: &str) -> bool {
+        let count = |watchers: &DashMap<String, usize>| watchers.get(session).map_or(0, |n| *n);
+        count(&self.inner.view_watchers) > count(&self.inner.away_watchers)
+    }
+
+    /// The pod stops. An endless HTTP answer would hold the drain to its limit,
+    /// where a `WebSocket` does not.
+    pub fn close_streams(&self) {
+        self.inner.closing.send_replace(true);
+    }
+
+    /// Resolves once [`Self::close_streams`] was called.
+    pub async fn streams_close(&self) {
+        let mut closing = self.inner.closing.subscribe();
+        let _ = closing.wait_for(|closing| *closing).await;
+    }
+
     /// Sessions some socket on this pod has open.
     #[must_use]
     pub fn viewed_sessions(&self) -> Vec<String> {
@@ -802,9 +1017,18 @@ impl Bus {
         self.voice_watched_at(session, std::time::Instant::now())
     }
 
+    /// Who reads `session` now, without those that only linger.
+    #[must_use]
+    pub fn voice_watchers(&self, session: &str) -> Vec<Uuid> {
+        let now = std::time::Instant::now();
+        let reads = |w: &&VoiceWatch| w.reads && w.until > now;
+        let watches = self.inner.voice_watches.get(session);
+        watches.map(|w| w.iter().filter(reads).map(|w| w.watcher).collect()).unwrap_or_default()
+    }
+
     fn voice_watched_at(&self, session: &str, now: std::time::Instant) -> bool {
-        let live = |w: &mut Vec<(Uuid, std::time::Instant)>| {
-            w.retain(|(_, until)| *until > now);
+        let live = |w: &mut Vec<VoiceWatch>| {
+            w.retain(|w| w.until > now);
             !w.is_empty()
         };
         let watched =
@@ -815,11 +1039,42 @@ impl Bus {
         watched
     }
 
-    fn note_voice_watch(&self, session: &str, watcher: Uuid, on: bool, now: std::time::Instant) {
+    #[must_use]
+    pub fn lending(&self) -> &crate::lending::Lending {
+        &self.inner.lending
+    }
+
+    /// Every pod hears the same news and tells its own sockets.
+    fn note_lending(&self, event: &VoiceEvent) {
+        if let VoiceEvent::Lending(news) = event {
+            self.tell_lending(news);
+        }
+    }
+
+    fn tell_lending(&self, news: &crate::lending::News) {
+        if let Some(c) = self.inner.lending.note(news, std::time::Instant::now()) {
+            // The pod that holds the machine's connection passes it on; the others have none.
+            if let Some(daemon) = self.inner.daemons.get(&c.at.machine)
+                && daemon.try_send(c.ticket()).is_err()
+            {
+                tracing::warn!(machine = %c.at.machine, "a loan was not told to its machine");
+            }
+            self.deliver_local(BusEvent::Server(c.told()));
+        }
+    }
+
+    fn note_voice_watch(
+        &self,
+        session: &str,
+        watcher: Uuid,
+        (on, lingers): (bool, bool),
+        now: std::time::Instant,
+    ) {
         let mut entry = self.inner.voice_watches.entry(session.to_owned()).or_default();
-        entry.retain(|(w, _)| *w != watcher);
-        if on {
-            entry.push((watcher, now + VOICE_WATCH_TTL));
+        entry.retain(|w| w.watcher != watcher);
+        if on || lingers {
+            let keep = if on { VOICE_WATCH_TTL } else { VOICE_LINGER };
+            entry.push(VoiceWatch { watcher, until: now + keep, reads: on });
         }
         let empty = entry.is_empty();
         drop(entry);
@@ -979,9 +1234,10 @@ impl Bus {
         let inner = &self.inner;
         match request {
             DaemonRequest::StageFiles { adapter_id, local_id, uploads } => {
+                let budget = stage_timeout(&uploads);
                 let frame =
                     DaemonFrameDown::StageFiles { request_id, adapter_id, local_id, uploads };
-                round_trip(&tx, &inner.pending_stage, request_id, frame, STAGE_TIMEOUT)
+                round_trip(&tx, &inner.pending_stage, request_id, frame, budget)
                     .await?
                     .map(DaemonResponse::StagedFiles)
                     .map_err(BusError::Staging)
@@ -1014,6 +1270,9 @@ impl Bus {
                     .await?
                     .map(|report| DaemonResponse::TranscriptAudit(Box::new(report)))
                     .map_err(BusError::TranscriptAudit)
+            }
+            DaemonRequest::Answer { within, .. } => {
+                self.ping(&tx, within).await.map(DaemonResponse::Answered)
             }
             DaemonRequest::Diagnose { adapter_id, local_id } => {
                 // Rides the generic Command frame: only the adapter's driver
@@ -1167,9 +1426,11 @@ impl Bus {
                 }
             }
             BusEvent::Voice(voice_event) => {
-                if let VoiceEvent::Watch { session_id, watcher, on } = &voice_event {
-                    self.note_voice_watch(session_id, *watcher, *on, std::time::Instant::now());
+                if let VoiceEvent::Watch { session_id, watcher, on, lingers } = &voice_event {
+                    let how = (*on, *lingers);
+                    self.note_voice_watch(session_id, *watcher, how, std::time::Instant::now());
                 }
+                self.note_lending(&voice_event);
                 let _ = self.inner.voice_tx.send(voice_event);
             }
         }
@@ -1420,6 +1681,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 command_id: None,
                 turn_id: None,
+                prompt_id: None,
             }),
             trace: None,
         }
@@ -1937,27 +2199,44 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(!bus.any_voice_watch());
         assert!(!bus.voice_watched_at("s", t0));
-        bus.note_voice_watch("s", a, true, t0);
-        bus.note_voice_watch("s", b, true, t0 + VOICE_WATCH_REFRESH);
+        bus.note_voice_watch("s", a, (true, false), t0);
+        bus.note_voice_watch("s", b, (true, false), t0 + VOICE_WATCH_REFRESH);
         assert!(bus.any_voice_watch());
         assert!(bus.voice_watched_at("s", t0));
         assert!(!bus.voice_watched_at("other", t0));
-        bus.note_voice_watch("s", b, false, t0);
+        bus.note_voice_watch("s", b, (false, false), t0);
         assert!(bus.voice_watched_at("s", t0), "a's watch still holds");
         assert!(!bus.voice_watched_at("s", t0 + VOICE_WATCH_TTL), "an unrefreshed watch lapses");
         assert!(!bus.any_voice_watch(), "a lapsed session is dropped");
-        bus.note_voice_watch("s", a, true, t0);
-        bus.note_voice_watch("s", a, true, t0 + VOICE_WATCH_TTL);
+        bus.note_voice_watch("s", a, (true, false), t0);
+        bus.note_voice_watch("s", a, (true, false), t0 + VOICE_WATCH_TTL);
         assert!(bus.voice_watched_at("s", t0 + VOICE_WATCH_TTL), "a refresh extends it");
-        bus.note_voice_watch("s", a, false, t0);
+        bus.note_voice_watch("s", a, (false, false), t0);
         assert!(!bus.any_voice_watch());
+    }
+
+    #[test]
+    fn a_reader_that_left_lingers_without_reading() {
+        let bus = bus();
+        let (a, t0) = (Uuid::new_v4(), std::time::Instant::now());
+        bus.note_voice_watch("s", a, (true, false), t0);
+        assert_eq!(bus.voice_watchers("s"), [a]);
+        bus.note_voice_watch("s", a, (false, true), t0);
+        assert!(bus.voice_watchers("s").is_empty());
+        assert!(bus.voice_watched_at("s", t0 + VOICE_LINGER / 2), "its answers are kept");
+        assert!(!bus.voice_watched_at("s", t0 + VOICE_LINGER));
     }
 
     #[tokio::test]
     async fn a_published_voice_watch_reaches_the_watched_set_and_subscribers() {
         let bus = bus();
         let mut rx = bus.subscribe_voice();
-        let watch = VoiceEvent::Watch { session_id: "s".into(), watcher: Uuid::new_v4(), on: true };
+        let watch = VoiceEvent::Watch {
+            session_id: "s".into(),
+            watcher: Uuid::new_v4(),
+            on: true,
+            lingers: false,
+        };
         bus.deliver_local(BusEvent::Voice(watch.clone()));
         assert!(bus.voice_watched("s"));
         assert_eq!(rx.try_recv().unwrap(), watch);
@@ -1986,7 +2265,9 @@ mod tests {
         let machine = Uuid::new_v4();
         let (tx, rx) = mpsc::channel(1);
         bus.register_daemon(machine, Uuid::new_v4(), tx);
+        assert!(bus.daemon_connected(machine));
         drop(rx);
+        assert!(!bus.daemon_connected(machine), "nobody takes anything from it any more");
         let err = bus
             .command_daemon(
                 machine,

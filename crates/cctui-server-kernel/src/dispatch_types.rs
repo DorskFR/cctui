@@ -28,6 +28,7 @@ pub fn derive_liveness(last_seen_at: DateTime<Utc>) -> MachineLiveness {
 }
 
 /// The authorized target and prepared worker input, without workspace storage.
+#[derive(Clone)]
 pub struct MachineSpawn {
     pub machine_id: Uuid,
     pub command_id: Uuid,
@@ -37,6 +38,8 @@ pub struct MachineSpawn {
     /// Deliver on the connection that announced this session, not the
     /// machine's newest one: dispatched workers share one machine identity.
     pub route_session: Option<String>,
+    /// How long the machine has to answer before the start and after it.
+    pub answer_within: std::time::Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +48,12 @@ pub enum LaunchError {
     Storage(#[from] sqlx::Error),
     #[error(transparent)]
     Delivery(#[from] BusError),
+    /// Asked before the start was sent, so nothing was.
+    #[error("the machine does not answer")]
+    NoAnswer,
+    /// The start went out and the connection died before the daemon was known to have it.
+    #[error("the machine did not confirm the start")]
+    Unconfirmed,
     #[error("the daemon refused the spawn: {0}")]
     Refused(String),
     #[error("hook policy: {0}")]
@@ -60,6 +69,10 @@ pub fn spawn_ids(adapter_id: &str, command_id: Uuid) -> (Option<Uuid>, Uuid) {
     let pre_session_id = (adapter_id == "claude-code").then(Uuid::new_v4);
     (pre_session_id, pre_session_id.unwrap_or(command_id))
 }
+
+/// Why a start failed whose daemon took it, or may have, and never said so.
+pub const NEVER_CONFIRMED: &str =
+    "the machine never confirmed this start; it may have started there";
 
 /// What a launch tells the user when the daemon's machine is offline.
 pub const DAEMON_OFFLINE: &str = "daemon for that machine is offline — start `cctui-daemon` first";

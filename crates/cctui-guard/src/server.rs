@@ -47,9 +47,9 @@ async fn health() -> impl IntoResponse {
     Json(json!({ "status": "ok" }))
 }
 
-/// Which harnesses ask the guard, and what became of the calls that were only watched.
+/// Which harnesses ask the guard, what was refused, and the lists that refused it.
 async fn get_calls(State(engine): State<Engine>) -> impl IntoResponse {
-    Json(engine.tally().report())
+    Json(engine.calls())
 }
 
 async fn get_state(State(engine): State<Engine>) -> impl IntoResponse {

@@ -26,6 +26,7 @@ fn request(title: &str, blocking: bool) -> AddUserActionRequest {
         detail: Some("plug it in".to_owned()),
         kind: UserActionKind::Action,
         blocking,
+        ..Default::default()
     }
 }
 
@@ -128,6 +129,7 @@ async fn a_blocking_user_action_schedules_a_delayed_push_and_a_plain_one_never_p
             title: "Plug the yubikey",
             detail: None,
             blocking,
+            choice: false,
         };
         let n = user_action_added(&state.pool, routing, &added).await.unwrap().unwrap();
         let rows: Vec<(String, i32, bool)> = sqlx::query_as(

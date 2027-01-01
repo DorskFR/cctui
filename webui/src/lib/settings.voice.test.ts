@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_VOICE, mergeDefaults, mergeVoice } from "./settings.svelte";
+import {
+  BARGE_IN_RANGE,
+  DEFAULT_VOICE,
+  END_OF_TURN_RANGE,
+  mergeDefaults,
+  mergeVoice,
+  type MsRange,
+  REPLY_DELAY_RANGE,
+} from "./settings.svelte";
 
 describe("voice preferences", () => {
   it("defaults when absent", () => {
@@ -15,7 +23,9 @@ describe("voice preferences", () => {
       bargeIn: false,
       autoPlayVoiceNotes: true,
       replyDelayMs: 99_999,
-      endOfTurnMs: 2500,
+      endOfTurnMs: 2600,
+      bargeInMs: 450,
+      bargeInLevel: "loud" as never,
     });
     expect(v).toEqual({ ...DEFAULT_VOICE, bargeIn: false, autoPlayVoiceNotes: true });
   });
@@ -48,7 +58,29 @@ describe("voice preferences", () => {
     expect(mergeVoice({ replyDelayMs: "800" as never }).replyDelayMs).toBe(800);
   });
 
-  it("keeps an end-of-turn pause among its choices, 2 s by default", () => {
+  it("takes every step a slider offers, and keeps what was picked from the few there were", () => {
+    const steps = ({ min, max, step }: MsRange) =>
+      Array.from({ length: (max - min) / step + 1 }, (_, i) => min + i * step);
+    for (const ms of [...steps(END_OF_TURN_RANGE), 1500, 2000, 3000, 4000])
+      expect(mergeVoice({ endOfTurnMs: ms }).endOfTurnMs).toBe(ms);
+    for (const ms of [...steps(REPLY_DELAY_RANGE), 0, 500, 1000, 2000, 3000, 5000])
+      expect(mergeVoice({ replyDelayMs: ms }).replyDelayMs).toBe(ms);
+    for (const ms of steps(BARGE_IN_RANGE)) expect(mergeVoice({ bargeInMs: ms }).bargeInMs).toBe(ms);
+    expect(steps(BARGE_IN_RANGE)).toEqual(expect.arrayContaining([200, 400, 600, 1000]));
+    for (const bargeInMs of [0, 50, 2100, Number.NaN]) expect(mergeVoice({ bargeInMs }).bargeInMs).toBe(400);
+  });
+
+  it("has settings for talking over a reply that a page from before them did not", () => {
+    const old = mergeVoice({ bargeIn: true, voiceMute: false });
+    expect(old).toMatchObject({ bargeIn: true, bargeInMs: 400, bargeInLevel: "normal" });
+    expect(old.stopWords).toEqual(["stop", "wait", "hold on", "arrête", "attends"]);
+    expect(mergeVoice({ bargeInLevel: "any" }).bargeInLevel).toBe("any");
+    expect([old.muteCue, mergeVoice({ muteCue: "none" }).muteCue, mergeVoice({ muteCue: "ring" as never }).muteCue]).toEqual(["say", "none", "say"]);
+    expect(mergeVoice({ stopWords: [] }).stopWords, "none, on purpose").toEqual([]);
+    expect(mergeVoice({ stopWords: [" Basta ", "", 7, "basta!", "x".repeat(41)] as never }).stopWords).toEqual(["Basta"]);
+  });
+
+  it("keeps an end-of-turn pause on its steps, 2 s by default", () => {
     expect(DEFAULT_VOICE.endOfTurnMs).toBe(2000);
     expect(mergeVoice({ endOfTurnMs: 1500 }).endOfTurnMs).toBe(1500);
     expect(mergeVoice({ endOfTurnMs: "4000" as never }).endOfTurnMs).toBe(4000);

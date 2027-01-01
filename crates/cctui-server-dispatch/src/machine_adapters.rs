@@ -33,11 +33,15 @@ pub fn missing_binary(binaries: &Binaries, adapter_id: &str) -> Option<String> {
     binaries.get(adapter_id).and_then(|b| b.refusal(adapter_id))
 }
 
-/// The refusal for a spawn on a machine whose daemon reports a dropped
-/// privacy grant. A daemon that does not probe refuses nothing.
+/// The refusal for a spawn in `working_dir` on a machine whose daemon reports a
+/// dropped privacy grant. A daemon that does not probe refuses nothing.
 #[must_use]
-pub fn denied_health(report: Option<&HarnessReport>, machine: &str) -> Option<String> {
-    report?.health.as_ref()?.refusal(machine)
+pub fn denied_health(
+    report: Option<&HarnessReport>,
+    machine: &str,
+    working_dir: &str,
+) -> Option<String> {
+    report?.health.as_ref()?.refusal(machine, working_dir)
 }
 
 /// Every spawn refusal the stored report implies, missing binary first.
@@ -46,9 +50,12 @@ pub fn spawn_refusal(
     report: Option<&HarnessReport>,
     machine: &str,
     adapter_id: &str,
+    working_dir: &str,
 ) -> Option<String> {
     let binaries = report.map(|r| &r.binaries);
-    binaries.and_then(|b| missing_binary(b, adapter_id)).or_else(|| denied_health(report, machine))
+    binaries
+        .and_then(|b| missing_binary(b, adapter_id))
+        .or_else(|| denied_health(report, machine, working_dir))
 }
 
 /// Harness enablement/configuration and live reconciliation shared by both hosts.

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import feed from './EventFeed.svelte?raw';
 import panel from '../conversation/SessionEventsPanel.svelte?raw';
-import pane from '../ConversationPane.svelte?raw';
+import bar from '../conversation/ActivityBanner.svelte?raw';
 import machines from '../access/AccessMachinesTab.svelte?raw';
 import row from './EventRow.svelte?raw';
 
@@ -16,7 +16,7 @@ describe('the events surfaces stay live and scoped', () => {
 	it('the session panel only takes rows for its own session, by id or by the detail fallback', () => {
 		expect(panel).toContain('sessionIdOf(ev) !== sessionId');
 		expect(panel).toContain('qk.sessionEvents(sessionId)');
-		expect(pane).toContain('<SessionEventsPanel sessionId={id} />');
+		expect(bar).toContain('<SessionEventsPanel {sessionId} id={eventsId} />');
 	});
 
 	it('the machine history is a modal that mounts its query only when opened', () => {

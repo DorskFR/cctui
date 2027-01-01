@@ -3,7 +3,9 @@ import { Dictation, METER_RESUME_MS, SPEECH_RMS } from './dictation';
 import { isDictating } from './playback';
 import { WHISPER_RMS } from './whisper';
 
+const { wake } = vi.hoisted(() => ({ wake: vi.fn() }));
 vi.mock('#lib/api.ts', () => ({ api: {} }));
+vi.mock('./wakeSpeech', () => ({ wakeSpeech: wake }));
 
 function stubMic() {
 	const track = { stop: vi.fn() };
@@ -34,7 +36,10 @@ function stubMic() {
 }
 
 describe('Dictation', () => {
-	afterEach(() => vi.unstubAllGlobals());
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		wake.mockClear();
+	});
 
 	it('never records when cancelled before the microphone opens', async () => {
 		const mic = stubMic();
@@ -46,6 +51,7 @@ describe('Dictation', () => {
 		expect(d.recording).toBe(false);
 		expect(mic.recorders).toHaveLength(0);
 		expect(mic.track.stop).toHaveBeenCalled();
+		expect(wake).not.toHaveBeenCalled();
 	});
 
 	it('records once the microphone opens, and has it to itself meanwhile', async () => {
@@ -57,9 +63,35 @@ describe('Dictation', () => {
 		mic.grant();
 		await started;
 		expect(d.recording).toBe(true);
+		expect(wake, 'the model loads while one speaks').toHaveBeenCalledTimes(1);
 		d.cancel();
 		expect(isDictating()).toBe(false);
 		expect(mic.track.stop).toHaveBeenCalled();
+	});
+
+	it('keeps one microphone open when cancelled and begun again before the first opened', async () => {
+		stubMic();
+		const grants: (() => { stop: ReturnType<typeof vi.fn> })[] = [];
+		const getUserMedia = () =>
+			new Promise((resolve) =>
+				grants.push(() => {
+					const track = { stop: vi.fn() };
+					resolve({ getTracks: () => [track] });
+					return track;
+				})
+			);
+		vi.stubGlobal('navigator', { mediaDevices: { getUserMedia } });
+		const d = new Dictation();
+		const first = d.start();
+		d.cancel();
+		const second = d.start();
+		const [one, two] = grants.map((grant) => grant());
+		await Promise.all([first, second]);
+		expect([one.stop.mock.calls.length, two.stop.mock.calls.length, d.recording]).toEqual([1, 0, true]);
+		expect(isDictating()).toBe(true);
+		d.cancel();
+		expect(two.stop).toHaveBeenCalledOnce();
+		expect(isDictating()).toBe(false);
 	});
 
 	it('opens the microphone picked in settings', async () => {

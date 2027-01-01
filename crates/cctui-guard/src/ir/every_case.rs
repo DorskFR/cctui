@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::parser::parse_guard_rules_str;
-use crate::rules::{check_rules, names_only_tools};
+use crate::rules::check_rules;
 use serde_json::{Value, json};
 
 fn sequences<T: Copy>(blocks: &[T], most: usize) -> Vec<Vec<T>> {
@@ -222,10 +222,6 @@ fn decisions(calls: &[&str]) {
             let (allowed, disallowed) =
                 (rule(&allow).expand_allowed(&sets), rule(&deny).expand(&sets));
             for call in calls {
-                // A step of tool names alone says nothing about the shell: lint warns.
-                if COMMANDS.contains(call) && names_only_tools(&allowed) {
-                    continue;
-                }
                 cases += 1;
                 let named = allow.iter().any(|(_, names)| names.contains(call));
                 let want = if star(&deny) {

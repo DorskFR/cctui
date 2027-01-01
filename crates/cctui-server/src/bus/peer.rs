@@ -38,15 +38,17 @@ use cctui_server_kernel::bus::{
 /// Timeout for a forwarded fire-and-forget command (the peer only has to drop
 /// the frame on a local channel).
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-/// Timeout for a forwarded stage-files round-trip: the peer's own in-bus wait
-/// is `STAGE_TIMEOUT` (30s), plus headroom for the upload body transfer.
-const STAGE_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
+/// What a forwarded stage-files round-trip gets on top of the peer's own in-bus
+/// wait, for the transfer of the upload body.
+const STAGE_FORWARD_HEADROOM: std::time::Duration = std::time::Duration::from_secs(10);
 /// Timeout for a forwarded list-dirs round-trip (peer waits 3s).
 const LIST_DIRS_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// Timeout for a forwarded session-diagnose round-trip (peer waits 10s).
 const DIAGNOSE_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Outlasts the bus's 60 s `READ_FILE_TIMEOUT`.
 const READ_FILE_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(70);
+/// On top of the time the daemon has to answer a ping.
+const ANSWER_FORWARD_HEADROOM: std::time::Duration = std::time::Duration::from_secs(2);
 const TRANSCRIPT_AUDIT_FORWARD_TIMEOUT: std::time::Duration =
     cctui_server_kernel::bus::TRANSCRIPT_AUDIT_TIMEOUT
         .saturating_add(std::time::Duration::from_secs(10));
@@ -152,6 +154,11 @@ pub enum RouteRequest {
         machine: Uuid,
         dry_run: bool,
     },
+    DaemonAnswer {
+        machine: Uuid,
+        session: Option<String>,
+        within: std::time::Duration,
+    },
     DispatcherCommand {
         dispatcher: Uuid,
         frame: DispatcherFrameDown,
@@ -175,6 +182,7 @@ impl RouteRequest {
             | Self::DaemonGitInfo { machine, .. }
             | Self::DaemonReadFile { machine, .. }
             | Self::DaemonDiagnose { machine, .. }
+            | Self::DaemonAnswer { machine, .. }
             | Self::DaemonTranscriptAudit { machine, .. } => Some(*machine),
             Self::DispatcherCommand { .. } | Self::DispatcherRequest { .. } => None,
         }
@@ -187,6 +195,7 @@ impl RouteRequest {
             Self::DaemonStageFiles { local_id, .. } | Self::DaemonDiagnose { local_id, .. } => {
                 Some(local_id)
             }
+            Self::DaemonAnswer { session, .. } => session.as_deref(),
             _ => None,
         }
     }
@@ -219,6 +228,9 @@ pub enum RouteResponse {
     },
     DispatcherReply {
         frame: DispatcherFrameUp,
+    },
+    Answered {
+        answered: cctui_server_kernel::bus::Answered,
     },
     Err {
         code: WireErrorCode,
@@ -567,12 +579,13 @@ impl PeerHttpTransport {
                     kind = target.kind.as_str(),
                     "peer bus route failed"
                 );
-                if err.is_timeout() && is_reply(request) {
-                    // A pod that died without a word has passed nothing on.
-                    return if self.listens(&owner.ip).await {
-                        Err(BusError::Unanswered)
-                    } else {
+                if is_reply(request) {
+                    // A pod that died without a word has passed nothing on. One that broke the
+                    // connection off may have.
+                    return if err.is_timeout() && !self.listens(&owner.ip).await {
                         Ok(None)
+                    } else {
+                        Err(BusError::Unanswered)
                     };
                 }
                 return Err(Self::miss(target.kind, target.id));
@@ -607,6 +620,9 @@ impl PeerHttpTransport {
             Ok(ok) => Ok(Some(ok)),
             Err(err) => {
                 tracing::warn!(%err, owner = %owner.ip, "peer bus route response unreadable");
+                if is_reply(request) {
+                    return Err(BusError::Unanswered);
+                }
                 Err(BusError::Transport(format!("peer response unreadable: {err}")))
             }
         }
@@ -701,14 +717,16 @@ impl Transport for PeerHttpTransport {
         let session = match &request {
             DaemonRequest::StageFiles { local_id, .. }
             | DaemonRequest::Diagnose { local_id, .. } => Some(local_id.clone()),
+            DaemonRequest::Answer { session, .. } => session.clone(),
             _ => None,
         };
         let target = Target::machine(machine, session.as_deref());
         let (request, timeout) = match request {
-            DaemonRequest::StageFiles { adapter_id, local_id, uploads } => (
-                RouteRequest::DaemonStageFiles { machine, adapter_id, local_id, uploads },
-                STAGE_FORWARD_TIMEOUT,
-            ),
+            DaemonRequest::StageFiles { adapter_id, local_id, uploads } => {
+                let budget =
+                    cctui_server_kernel::bus::stage_timeout(&uploads) + STAGE_FORWARD_HEADROOM;
+                (RouteRequest::DaemonStageFiles { machine, adapter_id, local_id, uploads }, budget)
+            }
             DaemonRequest::ListDirs { path } => {
                 (RouteRequest::DaemonListDirs { machine, path }, LIST_DIRS_FORWARD_TIMEOUT)
             }
@@ -724,6 +742,10 @@ impl Transport for PeerHttpTransport {
                 RouteRequest::DaemonDiagnose { machine, adapter_id, local_id },
                 DIAGNOSE_FORWARD_TIMEOUT,
             ),
+            DaemonRequest::Answer { session, within } => (
+                RouteRequest::DaemonAnswer { machine, session, within },
+                within + ANSWER_FORWARD_HEADROOM,
+            ),
             DaemonRequest::TranscriptAudit { dry_run } => (
                 RouteRequest::DaemonTranscriptAudit { machine, dry_run },
                 TRANSCRIPT_AUDIT_FORWARD_TIMEOUT,
@@ -738,6 +760,7 @@ impl Transport for PeerHttpTransport {
             RouteResponse::TranscriptAudit { report } => {
                 Ok(DaemonResponse::TranscriptAudit(report))
             }
+            RouteResponse::Answered { answered } => Ok(DaemonResponse::Answered(answered)),
             other => Err(BusError::Transport(format!("unexpected peer reply: {other:?}"))),
         }
     }
@@ -1260,6 +1283,81 @@ mod tests {
         ));
     }
 
+    /// News of a lent app that a pod before it doesn't know costs only itself.
+    #[test]
+    fn unknown_news_of_a_loan_is_skipped_alone() {
+        use cctui_server_kernel::lending::{At, News};
+        let at = At { machine: uuid::Uuid::nil(), app: "demo".into() };
+        let over = News::Over { at, loan: uuid::Uuid::nil() };
+        let known = BusEvent::Voice(VoiceEvent::Lending(Box::new(over)));
+        let known = serde_json::to_string(&WireBusEvent::from(&known)).unwrap();
+        let later = known.replace("\"over\"", "\"of_a_later_version\"");
+        assert_ne!(later, known);
+        let batch = batch_body(&[later.into(), known.into()]);
+        let events: Vec<RelayedEvent> = serde_json::from_str(&batch).unwrap();
+        assert!(matches!(events[..], [RelayedEvent::Unknown(_), RelayedEvent::Known(_)]));
+    }
+
+    /// During a rollout a pod without `delta_end` and `literals` reads the batch of
+    /// one that has them, and the other way round.
+    #[test]
+    fn a_pod_before_the_end_of_a_block_reads_the_words_around_it() {
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum OldVoice {
+            Request { user_text: String },
+            Delta { delta: String },
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OldKnown {
+            Voice { event: OldVoice },
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OldRelayed {
+            Known(Box<OldKnown>),
+            Unknown(serde::de::IgnoredAny),
+        }
+        let s = || "s".to_owned();
+        let delta = |item_id: &str, delta: &str| VoiceEvent::Delta {
+            session_id: s(),
+            item_id: item_id.into(),
+            delta: delta.into(),
+        };
+        let sent = [
+            VoiceEvent::Request {
+                session_id: s(),
+                request_id: "r".into(),
+                user_text: "go".into(),
+                literals: vec!["hush".into()],
+            },
+            delta("gw:r:0", "Hi"),
+            VoiceEvent::DeltaEnd { session_id: s(), item_id: "gw:r:0".into() },
+            delta("gw:r:1", "there"),
+        ]
+        .map(|e| serde_json::to_string(&WireBusEvent::from(&BusEvent::Voice(e))).unwrap().into());
+        let read: Vec<OldRelayed> = serde_json::from_str(&batch_body(&sent)).unwrap();
+        let read: Vec<_> = read
+            .into_iter()
+            .map(|e| match e {
+                OldRelayed::Known(known) => match *known {
+                    OldKnown::Voice { event: OldVoice::Request { user_text } } => user_text,
+                    OldKnown::Voice { event: OldVoice::Delta { delta } } => delta,
+                },
+                OldRelayed::Unknown(_) => "skipped".into(),
+            })
+            .collect();
+        assert_eq!(read, ["go", "Hi", "skipped", "there"]);
+
+        let old = r#"[{"kind":"voice","event":{"op":"request","session_id":"s","request_id":"r","user_text":"go"}}]"#;
+        let read: Vec<RelayedEvent> = serde_json::from_str(old).unwrap();
+        let [RelayedEvent::Known(known)] = &read[..] else { panic!("{read:?}") };
+        assert!(
+            matches!(&**known, WireBusEvent::Voice { event: VoiceEvent::Request { literals, .. } } if literals.is_empty())
+        );
+    }
+
     /// Cross-replica forwarding keys on the session, so a machine-scoped
     /// frame and a session-scoped one must be told apart from the frame alone.
     #[test]
@@ -1274,6 +1372,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 command_id: None,
                 turn_id: None,
+                prompt_id: None,
             }),
             trace: None,
         };
@@ -1702,6 +1801,7 @@ mod tests {
                 env: std::collections::BTreeMap::new(),
                 command_id: None,
                 turn_id: None,
+                prompt_id: None,
             }),
             trace: None,
         }
@@ -1732,6 +1832,38 @@ mod tests {
         }
         assert!(matches!(got[0], Err(BusError::Unanswered)), "{:?}", got[0]);
         assert!(matches!(got[1], Err(BusError::NoDaemon(_))), "{:?}", got[1]);
+    }
+
+    /// The connection breaks off after the pod has read the request, or in its answer.
+    #[tokio::test]
+    async fn a_reply_whose_answer_broke_off_is_no_miss() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let Some(pool) = presence_pool().await else { return };
+        for answer in ["", "HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{"] {
+            let peer = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = peer.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = peer.accept().await {
+                    let mut request = [0_u8; 8192];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                }
+            });
+            let transport = PeerHttpTransport::new(
+                pool.clone(),
+                crate::build_http_client(),
+                "broken-self".into(),
+                port,
+                "s".into(),
+            );
+            let machine = Uuid::new_v4();
+            let owner = Owner { kind: Kind::Daemon, id: machine, ip: "127.0.0.1".into() };
+            let request = RouteRequest::DaemonCommand { machine, frame: reply_frame() };
+            let wait = std::time::Duration::from_secs(5);
+            let got =
+                transport.post(&owner, Target::machine(machine, None), &request, wait, false).await;
+            assert!(matches!(got, Err(BusError::Unanswered)), "{answer:?}: {got:?}");
+        }
     }
 
     /// The pod took the request and died: what it held goes to the pod the
@@ -1821,6 +1953,7 @@ mod tests {
                 effort: None,
             },
             route_session: None,
+            answer_within: cctui_server_kernel::bus::ANSWER_TIMEOUT,
         }
     }
 

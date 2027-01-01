@@ -18,6 +18,7 @@
 		placement="bottom-end"
 		bare
 		hitArea="compact"
+		panelStyle="max-width:min(30rem, calc(100vw - 2 * var(--sp-3)))"
 	>
 		{#snippet trigger()}
 			<span class="gauge" data-tone={w.tone}>

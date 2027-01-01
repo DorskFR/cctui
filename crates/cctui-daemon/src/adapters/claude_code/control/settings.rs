@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use cctui_proto::adapter::PermissionMode;
 use cctui_proto::hook_policy::{HookPolicy, HookPolicyStatus, SessionHookPolicy};
 use cctui_proto::injected::SESSION_CONTEXT;
 
@@ -183,15 +184,13 @@ impl Drop for ConfigRootOverride {
 
 /// A native respawn changes `source` away from cctui. The private settings
 /// file's session binding is the durable evidence that this remains our job.
-pub(super) fn is_managed_gateway_settings(path: &std::path::Path, session_id: &str) -> bool {
+pub(super) fn is_managed_settings(path: &std::path::Path, session_id: &str) -> bool {
     if !std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink()) {
         return false;
     }
     let Ok(bytes) = std::fs::read(path) else { return false };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
     value["env"]["CCTUI_SESSION_ID"].as_str() == Some(session_id)
-        && value["env"]["ANTHROPIC_AUTH_TOKEN"].as_str().is_some_and(|t| t.starts_with("cctui_s_"))
-        && value["env"]["ANTHROPIC_BASE_URL"].as_str().is_some_and(|u| !u.trim().is_empty())
 }
 
 pub(super) fn hook_settings_path(file: &str) -> Option<PathBuf> {
@@ -282,6 +281,9 @@ pub(in crate::adapters::claude_code) fn merge_account_under_managed(
 pub(in crate::adapters::claude_code) struct LaunchPolicy<'a> {
     pub policy: Option<&'a HookPolicy>,
     pub seal_key: Option<&'a str>,
+    /// Goes into the settings file: Claude Code drops `--permission-mode` when it restarts a
+    /// worker, which then runs under the machine's own default.
+    pub mode: Option<&'a str>,
 }
 
 /// The per-session `--settings` file, or the hook policy it carries, could
@@ -398,6 +400,13 @@ fn ensure_hook_settings_in(
     )
 }
 
+/// When Claude Code ends a permission hook by itself: later than the daemon lets go of it.
+const PERM_HOOK_SECS: u64 = 25 * 60 * 60;
+
+/// The built-in tools whose permission is asked for before they run.
+const PERM_TOOLS: &str =
+    "Bash|Edit|MultiEdit|Write|NotebookEdit|WebFetch|Task|KillShell|BashOutput";
+
 #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
 fn write_hook_settings_in(
     root: &std::path::Path,
@@ -435,14 +444,10 @@ fn write_hook_settings_in(
     // Distinct from the `AskUserQuestion` matcher above so both PreToolUse hooks
     // can coexist. The hook BLOCKS, long-polls the daemon for the human's
     // decision, and returns an allow/deny `permissionDecision` — no keystroke in
-    // the common case. The `timeout` is deliberately high (the daemon resolves
-    // the hook with a `defer` well before this fires, on its own bounded wait);
-    // a hook that overran *its* timeout would be treated by Claude Code as a
-    // hard deny, which we must never do to a slow human.
-    let perm_matcher = "Bash|Edit|MultiEdit|Write|NotebookEdit|WebFetch|Task|KillShell|BashOutput";
+    // the common case.
     let perm_hook = json!({
-        "matcher": perm_matcher,
-        "hooks": command_hook(&ask_hook_command(&exe, "perm", &sock, false), 600),
+        "matcher": PERM_TOOLS,
+        "hooks": command_hook(&ask_hook_command(&exe, "perm", &sock, false), PERM_HOOK_SECS),
     });
     // EnterPlanMode guard. Registered UNCONDITIONALLY of the whip
     // flag: the deny is decided at runtime from the payload's live
@@ -488,6 +493,12 @@ fn write_hook_settings_in(
     let mut hooks = json!({
         "PreToolUse": pre_hooks,
         "PostToolUse": [hook("post")],
+        // Fires only when Claude Code shows its dialog. MCP tools alone: the others would get a
+        // second card besides their `PreToolUse` one.
+        "PermissionRequest": [{
+            "matcher": "mcp__.*",
+            "hooks": command_hook(&ask_hook_command(&exe, "perm-ask", &sock, false), PERM_HOOK_SECS),
+        }],
         "Stop": stop_hooks,
     });
     let mut session_start = vec![canary_hook(&exe, &sock)];
@@ -505,7 +516,10 @@ fn write_hook_settings_in(
         session_start.extend(account.iter().cloned());
     }
     finish_hooks(&ClaudeCode, root, short, &mut hooks, session_start, hook_policy)?;
-    let managed = managed_settings(hooks, gateway_env, model, effort);
+    let mut managed = managed_settings(hooks, gateway_env, model, effort);
+    if let Some(mode) = hook_policy.mode {
+        managed["permissions"] = json!({ "defaultMode": mode });
+    }
     // Layer the server-provided per-account settings UNDERNEATH the managed
     // settings: account keys are merged in, but the managed keys
     // (hooks, gateway env, model/effort) always win so they can never be
@@ -779,7 +793,7 @@ fn policy_mac(key: &str, short: &str, policy: &serde_json::Value) -> [u8; 32] {
     hmac_sha256(key.as_bytes(), &[b"cctui-hook-policy\0", short.as_bytes(), b"\0", &body])
 }
 
-fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
+pub(super) fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
     use hmac::Mac as _;
     let mut mac =
         hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC takes any key length");
@@ -789,8 +803,264 @@ fn hmac_sha256(key: &[u8], message: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-fn same_mac(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn same_mac(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The flags each `-p` turn and each relaunch repeats: a `claude` started
+/// without them runs under the machine's own default mode and model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(in crate::adapters::claude_code) struct LaunchFlags {
+    pub permission_flag: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl LaunchFlags {
+    fn of(spec: &cctui_proto::adapter::SessionSpec) -> Self {
+        let args = super::LaunchArgs::from_spec(spec, None);
+        Self { permission_flag: args.permission_flag, model: args.model, effort: args.effort }
+    }
+}
+
+fn launch_flags_path(root: &std::path::Path, short: &str) -> PathBuf {
+    root.join(format!("hook-launch-{short}.json"))
+}
+
+fn launch_flags_mac(key: &str, short: &str, flags: &LaunchFlags) -> [u8; 32] {
+    let body = serde_json::to_vec(flags).unwrap_or_default();
+    hmac_sha256(key.as_bytes(), &[b"cctui-hook-launch\0", short.as_bytes(), b"\0", &body])
+}
+
+/// Keep `flags` for a relaunch after a daemon restart, sealed like the policy.
+/// Without a key nothing is kept.
+fn keep_launch_flags(
+    root: &std::path::Path,
+    short: &str,
+    flags: &LaunchFlags,
+    seal_key: Option<&str>,
+) {
+    let path = launch_flags_path(root, short);
+    let Some(key) = seal_key else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let mac = hex::encode(launch_flags_mac(key, short, flags));
+    let written = serde_json::to_vec(&json!({ "flags": flags, "mac": mac }))
+        .map_err(std::io::Error::other)
+        .and_then(|doc| cctui_proto::util::write_private(&path, &doc));
+    if let Err(err) = written {
+        tracing::warn!(%short, %err, path = %path.display(), "launch flags not kept on disk");
+    }
+}
+
+/// Keep what `spec` launches with, for a cold resume of a session the claude daemon hosts.
+pub(super) fn keep_spec_flags(
+    short: &str,
+    spec: &cctui_proto::adapter::SessionSpec,
+    seal_key: Option<&str>,
+) {
+    if let Some(root) = config_root() {
+        keep_launch_flags(&root, short, &LaunchFlags::of(spec), seal_key);
+    }
+}
+
+/// Claude Code's modes by what they let run unasked. `PermissionMode` has one name for edits
+/// alone and for `auto`, which runs commands too.
+pub(in crate::adapters::claude_code) fn freedom(flag: &str) -> u8 {
+    match flag {
+        "default" | "plan" => 0,
+        "acceptEdits" => 1,
+        "auto" => 2,
+        _ => 3,
+    }
+}
+
+/// The mode a cold resume relaunches in: the strictest of the chosen one, the one the server was
+/// last told and the one last followed into the settings file. The sealed choice counts before the
+/// server's, which has one name for `acceptEdits` and `auto`.
+pub(super) fn resume_mode(
+    short: &str,
+    seal_key: Option<&str>,
+    whip: bool,
+    launch: &super::LaunchEnv,
+) -> Result<Option<String>, TamperedPolicy> {
+    let chosen = if whip {
+        Some(PermissionMode::Whip.claude_flag().to_owned())
+    } else {
+        chosen_mode(short, seal_key)?
+            .or_else(|| launch.chosen_mode.map(|m| m.claude_flag().to_owned()))
+    };
+    let reported = launch.permission_mode.map(|m| m.claude_flag().to_owned());
+    let followed = hook_settings_path(&format!("hook-settings-{short}.json"))
+        .and_then(|path| restart_mode(&path));
+    let unknown = (!launch.pulled).then(|| PermissionMode::Ask.claude_flag().to_owned());
+    Ok(strictest([chosen, reported, followed]).or(unknown))
+}
+
+fn strictest(modes: [Option<String>; 3]) -> Option<String> {
+    modes.into_iter().flatten().min_by_key(|m| freedom(m))
+}
+
+/// The mode the person chose in cctui: at the launch, or on a plan card since.
+pub(super) fn chosen_mode(
+    short: &str,
+    seal_key: Option<&str>,
+) -> Result<Option<String>, TamperedPolicy> {
+    let Some(root) = config_root() else { return Ok(None) };
+    Ok(recover_launch_flags_in(&root, short, seal_key)?.and_then(|f| f.permission_flag))
+}
+
+pub(super) fn launched_effort(short: &str, seal_key: Option<&str>) -> Option<String> {
+    recover_launch_flags_in(&config_root()?, short, seal_key).ok()??.effort
+}
+
+/// The launch model where it names a variant (`[1m]`), which neither the conversation nor the
+/// server records. Not once the session runs on another model.
+pub(super) fn launched_variant(
+    short: &str,
+    seal_key: Option<&str>,
+    running: Option<&str>,
+) -> Option<String> {
+    let model = recover_launch_flags_in(&config_root()?, short, seal_key).ok()??.model?;
+    let (base, _) = model.split_once('[')?;
+    let running = running?;
+    (running == base || running == model || is_alias_of(base, running)).then_some(model)
+}
+
+/// Whether `alias` (`opus`) is the family of the full name `model` (`claude-opus-5-6`).
+fn is_alias_of(alias: &str, model: &str) -> bool {
+    model
+        .strip_prefix("claude-")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(f, _)| f == alias)
+}
+
+/// The first answer of a plan card is a choice made in cctui, like the launch mode: `mode`, which
+/// Claude Code goes on in, outlives a restart.
+pub(super) fn choose_mode(short: &str, mode: &str, seal_key: Option<&str>) {
+    if let Some(root) = config_root() {
+        choose_mode_in(&root, short, mode, seal_key);
+    }
+}
+
+fn choose_mode_in(root: &std::path::Path, short: &str, mode: &str, seal_key: Option<&str>) {
+    let Ok(Some(mut flags)) = recover_launch_flags_in(root, short, seal_key) else { return };
+    if flags.permission_flag.as_deref().is_some_and(|m| freedom(m) < freedom(mode)) {
+        flags.permission_flag = Some(mode.to_owned());
+        keep_launch_flags(root, short, &flags, seal_key);
+    }
+}
+
+/// What the first answer of the plan dialog on `screen` goes on in. Unread, the stricter.
+pub(super) fn plan_mode_on_screen(screen: Option<&str>) -> &'static str {
+    // The marked option; the plan above it may have a list of its own. The words are placed by
+    // cursor moves, so their spaces may be missing.
+    let tight = |line: &str| line.split_whitespace().collect::<String>();
+    let first = screen.and_then(|s| s.lines().map(tight).rfind(|l| l.starts_with("❯1.")));
+    if first.is_some_and(|l| l.contains("useautomode")) { "auto" } else { "acceptEdits" }
+}
+
+/// Follow a mode the running worker reports into its settings file, so a restart by Claude Code
+/// comes back as strict as the person last had it, and never freer than they chose in cctui.
+pub(super) fn follow_mode(short: &str, reported: &str, seal_key: Option<&str>) {
+    let Some(path) = hook_settings_path(&format!("hook-settings-{short}.json")) else { return };
+    let chosen = chosen_mode(short, seal_key)
+        .unwrap_or_else(|_| Some(PermissionMode::Ask.claude_flag().to_owned()));
+    if let Err(err) = follow_mode_in(&path, chosen, reported) {
+        tracing::warn!(%short, %err, "permission mode not written to the settings file");
+    }
+}
+
+fn follow_mode_in(
+    path: &std::path::Path,
+    chosen: Option<String>,
+    reported: &str,
+) -> std::io::Result<()> {
+    let kept = PINNED_SETTINGS.lock().unwrap_or_else(PoisonError::into_inner).get(path).cloned();
+    let Some(bytes) = kept.or_else(|| std::fs::read(path).ok()) else { return Ok(()) };
+    let mut settings: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let written = settings["permissions"]["defaultMode"].as_str().map(str::to_owned);
+    let ceiling = chosen.or_else(|| written.clone());
+    let want = strictest([ceiling, Some(reported.to_owned()), None]);
+    if written == want {
+        return Ok(());
+    }
+    settings["permissions"]["defaultMode"] = json!(want);
+    write_pinned(path, &serde_json::to_vec_pretty(&settings)?)
+}
+
+/// Give a session launched by an older daemon, whose settings file names no mode, the one it
+/// runs in.
+pub(super) fn fill_mode(path: &std::path::Path, running: &str) -> std::io::Result<bool> {
+    let bytes = std::fs::read(path)?;
+    let mut settings: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if settings.pointer("/permissions/defaultMode").is_some() {
+        return Ok(false);
+    }
+    settings["permissions"]["defaultMode"] = json!(running);
+    write_pinned(path, &serde_json::to_vec_pretty(&settings)?).map(|()| true)
+}
+
+/// The mode Claude Code restarts a worker in, from its settings file.
+pub(super) fn restart_mode(path: &std::path::Path) -> Option<String> {
+    let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    settings.pointer("/permissions/defaultMode")?.as_str().map(str::to_owned)
+}
+
+/// Said when a restart takes back a freer mode than the person chose in cctui.
+pub(super) fn stricter_again(before: &str, now: &str) -> Option<String> {
+    let how = match freedom(now) {
+        0 => "asks for permission again",
+        1 => "asks for all but file edits again",
+        2 => "is back in auto mode",
+        _ => return None,
+    };
+    (freedom(now) < freedom(before)).then(|| {
+        format!(
+            "Claude was restarted, so this session {how}, as you chose in cctui. A freer mode set \
+             in the terminal does not outlive a restart. To go on in another mode, start a \
+             follow-up with it."
+        )
+    })
+}
+
+/// When a resume of cctui's own last explained a session's mode: the poll sees the same restart.
+static MODE_SAID: LazyLock<Mutex<HashMap<String, std::time::Instant>>> =
+    LazyLock::new(Default::default);
+
+/// False when `short`'s mode was explained in the last minute.
+pub(super) fn say_mode(short: &str) -> bool {
+    let now = std::time::Instant::now();
+    let mut said = MODE_SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    said.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_mins(1));
+    said.insert(short.to_owned(), now).is_none()
+}
+
+pub(super) fn mode_marker(text: &str) -> serde_json::Value {
+    json!({ "role": "system_marker", "marker": "cctui/permission-mode", "text": text })
+}
+
+/// `Ok(None)` when nothing was kept: a launch by an older daemon.
+fn recover_launch_flags_in(
+    root: &std::path::Path,
+    short: &str,
+    seal_key: Option<&str>,
+) -> Result<Option<LaunchFlags>, TamperedPolicy> {
+    let bytes = match std::fs::read(launch_flags_path(root, short)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(TamperedPolicy),
+    };
+    let key = seal_key.ok_or(TamperedPolicy)?;
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| TamperedPolicy)?;
+    let flags: LaunchFlags =
+        serde_json::from_value(doc["flags"].clone()).map_err(|_| TamperedPolicy)?;
+    let mac = doc["mac"].as_str().and_then(|m| hex::decode(m).ok()).ok_or(TamperedPolicy)?;
+    if !same_mac(&mac, &launch_flags_mac(key, short, &flags)) {
+        return Err(TamperedPolicy);
+    }
+    Ok(Some(flags))
 }
 
 /// What a `-p` turn or a child relaunch regenerates its `--settings` file
@@ -799,6 +1069,9 @@ fn same_mac(a: &[u8], b: &[u8]) -> bool {
 pub(in crate::adapters::claude_code) struct HookPosture {
     pub whip: bool,
     pub policy: Option<HookPolicy>,
+    /// Without a kept record of the mode, all but whip go on asking: the machine's own default can
+    /// be freer than what the session was started with.
+    pub flags: LaunchFlags,
 }
 
 impl HookPosture {
@@ -806,6 +1079,7 @@ impl HookPosture {
         Self {
             whip: spec.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip),
             policy: spec.hook_policy.clone(),
+            flags: LaunchFlags::of(spec),
         }
     }
 
@@ -823,7 +1097,16 @@ impl HookPosture {
         let whip = recover_whip(short, seal_key)?.unwrap_or_else(|| {
             launch.permission_mode.is_some_and(cctui_proto::adapter::PermissionMode::is_whip)
         });
-        Ok(Self { whip, policy })
+        let flags = match config_root() {
+            Some(root) => recover_launch_flags_in(&root, short, seal_key)?,
+            None => None,
+        };
+        let flags = flags.unwrap_or_else(|| LaunchFlags {
+            permission_flag: (!whip)
+                .then(|| cctui_proto::adapter::PermissionMode::Ask.claude_flag().to_owned()),
+            ..LaunchFlags::default()
+        });
+        Ok(Self { whip, policy, flags })
     }
 
     pub(in crate::adapters::claude_code) fn write(
@@ -850,7 +1133,7 @@ impl HookPosture {
         launch: &super::LaunchEnv,
         seal_key: Option<&str>,
     ) -> Result<String, HookSettingsError> {
-        write_hook_settings_in(
+        let path = write_hook_settings_in(
             root,
             sock,
             self.whip,
@@ -861,9 +1144,10 @@ impl HookPosture {
             None,
             launch.whip_phrases.as_ref(),
             None,
-            LaunchPolicy { policy: self.policy.as_ref(), seal_key },
-        )
-        .map(|p| p.to_string_lossy().into_owned())
+            LaunchPolicy { policy: self.policy.as_ref(), seal_key, mode: None },
+        )?;
+        keep_launch_flags(root, short, &self.flags, seal_key);
+        Ok(path.to_string_lossy().into_owned())
     }
 }
 
@@ -953,8 +1237,9 @@ pub(in crate::adapters::claude_code) fn ensure_agent_mcp_config(
     short: &str,
     session_id: &str,
     capability: Option<&cctui_proto::api::SpawnCapability>,
+    lent: &[crate::lent_tool::LentTool],
 ) -> Option<PathBuf> {
-    ensure_agent_mcp_config_in(&config_root()?, short, session_id, capability)
+    ensure_agent_mcp_config_in(&config_root()?, short, session_id, capability, lent)
 }
 
 fn ensure_agent_mcp_config_in(
@@ -962,6 +1247,7 @@ fn ensure_agent_mcp_config_in(
     short: &str,
     session_id: &str,
     capability: Option<&cctui_proto::api::SpawnCapability>,
+    lent: &[crate::lent_tool::LentTool],
 ) -> Option<PathBuf> {
     if capability.is_none_or(cctui_proto::api::SpawnCapability::is_empty) {
         return None;
@@ -971,12 +1257,16 @@ fn ensure_agent_mcp_config_in(
         tracing::warn!("CctuiAgent: cannot resolve the daemon executable");
         return None;
     };
-    let config = crate::mcp::mcp_config(
+    let sock = crate::agenttool::socket_for_launch();
+    let mut config = crate::mcp::mcp_config(
         &exe,
         session_id,
-        crate::agenttool::socket_for_launch(),
+        sock,
         crate::mcp::tools_arg(crate::serverfeatures::current()).as_deref(),
     );
+    for tool in lent {
+        tool.add_to_claude(&mut config["mcpServers"], session_id, sock);
+    }
     if let Some(Err(err)) = path.parent().map(std::fs::create_dir_all) {
         tracing::warn!(%err, "CctuiAgent: cannot create mcp config dir");
         return None;
@@ -998,8 +1288,9 @@ pub(super) fn agent_relay_config(
     short: &str,
     session_id: &str,
     capability: Option<&cctui_proto::api::SpawnCapability>,
+    lent: &[crate::lent_tool::LentTool],
 ) -> Option<String> {
-    let mcp = ensure_agent_mcp_config(short, session_id, capability)?;
+    let mcp = ensure_agent_mcp_config(short, session_id, capability, lent)?;
     crate::mcpready::note_launch(session_id);
     Some(mcp.to_string_lossy().into_owned())
 }
@@ -1184,23 +1475,258 @@ mod tests {
         assert_eq!(isolation(&[], None, Some(&json!({"worktree": {"bgIsolation": "off"}}))), None);
     }
 
+    fn written_mode(path: &std::path::Path) -> serde_json::Value {
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        settings["permissions"].clone()
+    }
+
     #[test]
-    fn only_the_matching_gateway_session_settings_authorize_a_respawn_repair() {
+    fn the_settings_file_carries_the_mode_beside_the_accounts_own_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let account =
+            json!({"permissions": {"defaultMode": "bypassPermissions", "deny": ["Read(x)"]}});
+        for (mode, want) in [
+            (PermissionMode::Ask, "default"),
+            (PermissionMode::Auto, "auto"),
+            (PermissionMode::Whip, "bypassPermissions"),
+        ] {
+            let mode = mode.claude_flag();
+            let path = write_hook_settings_in(
+                tmp.path(),
+                std::path::Path::new("/run/c.sock"),
+                false,
+                "mode0001",
+                Some(&account),
+                &std::collections::BTreeMap::new(),
+                None,
+                None,
+                None,
+                None,
+                LaunchPolicy { mode: Some(mode), ..LaunchPolicy::default() },
+            )
+            .unwrap();
+            assert_eq!(written_mode(&path), json!({"defaultMode": want, "deny": ["Read(x)"]}));
+        }
+    }
+
+    #[test]
+    fn a_restart_follows_a_stricter_mode_and_never_a_freer_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hook-settings-foll0001.json");
+        follow_mode_in(&path, None, "default").unwrap();
+        assert!(!path.exists(), "no file of ours, none made");
+        write_pinned(&path, br#"{"permissions":{"defaultMode":"auto","deny":["Read(x)"]}}"#)
+            .unwrap();
+        for (reported, want) in [
+            ("bypassPermissions", "auto"),
+            ("default", "default"),
+            ("acceptEdits", "acceptEdits"),
+            ("bypassPermissions", "auto"),
+        ] {
+            follow_mode_in(&path, Some("auto".to_owned()), reported).unwrap();
+            assert_eq!(written_mode(&path), json!({"defaultMode": want, "deny": ["Read(x)"]}));
+        }
+        assert!(!restore_pinned_settings(&path).unwrap(), "the pinned copy moved along");
+        forget_session_file(&path);
+        follow_mode_in(&path, Some("auto".to_owned()), "default").unwrap();
+        assert_eq!(written_mode(&path)["defaultMode"], "default", "also after a daemon restart");
+    }
+
+    #[test]
+    fn the_answer_to_a_plan_counts_as_chosen_and_lowers_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = Some(SEAL_KEY);
+        for (short, launched, picked, want) in [
+            ("plan0001", Some("default"), "auto", Some("auto")),
+            ("plan0002", Some("default"), "acceptEdits", Some("acceptEdits")),
+            ("plan0003", Some("bypassPermissions"), "auto", Some("bypassPermissions")),
+            ("plan0004", Some("auto"), "acceptEdits", Some("auto")),
+            ("plan0005", None, "auto", None),
+        ] {
+            let flags = LaunchFlags {
+                permission_flag: launched.map(str::to_owned),
+                model: Some("m".to_owned()),
+                ..LaunchFlags::default()
+            };
+            keep_launch_flags(tmp.path(), short, &flags, key);
+            choose_mode_in(tmp.path(), short, picked, key);
+            let got = recover_launch_flags_in(tmp.path(), short, key).unwrap().unwrap();
+            assert_eq!(got.permission_flag.as_deref(), want, "{short}");
+            assert_eq!(got.model.as_deref(), Some("m"));
+        }
+        choose_mode_in(tmp.path(), "plan0006", "auto", key);
+        assert_eq!(recover_launch_flags_in(tmp.path(), "plan0006", key), Ok(None));
+    }
+
+    #[test]
+    fn the_plan_dialog_says_which_mode_its_first_answer_means() {
+        let dialog = |first: &str| {
+            format!(
+                "Ready to code?\nPlan\n❯1.useautomode\nWouldyouliketoproceed?\n{first}\n\
+                 2.Yes,manuallyapproveedits\n3.TellClaudewhattochange"
+            )
+        };
+        for (screen, want) in [
+            (Some(dialog("❯1.Yes,anduseautomode")), "auto"),
+            (Some(dialog(" ❯ 1. Yes, and use auto mode")), "auto"),
+            (Some(dialog("❯1.Yes,auto-acceptedits")), "acceptEdits"),
+            (Some(dialog("❯1. Yes, and switch to BYPASS PERMISSIONS")), "acceptEdits"),
+            (Some("use auto mode".to_owned()), "acceptEdits"),
+            (None, "acceptEdits"),
+        ] {
+            assert_eq!(plan_mode_on_screen(screen.as_deref()), want, "{screen:?}");
+        }
+    }
+
+    #[test]
+    fn the_launch_effort_is_kept_for_a_server_that_names_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let flags = LaunchFlags { effort: Some("max".to_owned()), ..LaunchFlags::default() };
+        keep_launch_flags(tmp.path(), "effo0001", &flags, Some(SEAL_KEY));
+        assert_eq!(launched_effort("effo0001", Some(SEAL_KEY)).as_deref(), Some("max"));
+        assert_eq!(launched_effort("effo0001", Some("another key")), None);
+        assert_eq!(launched_effort("effo0002", Some(SEAL_KEY)), None);
+    }
+
+    #[test]
+    fn a_model_variant_comes_back_while_the_model_is_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        for (short, launched, running, want) in [
+            ("vari0001", "opus[1m]", Some("opus"), Some("opus[1m]")),
+            ("vari0002", "opus[1m]", Some("sonnet"), None),
+            ("vari0003", "opus[1m]", None, None),
+            ("vari0004", "opus", Some("opus"), None),
+            ("vari0005", "opus[1m]", Some("claude-opus-5-6"), Some("opus[1m]")),
+            ("vari0006", "opus[1m]", Some("claude-sonnet-5-6"), None),
+            (
+                "vari0007",
+                "claude-opus-5-6[1m]",
+                Some("claude-opus-5-6"),
+                Some("claude-opus-5-6[1m]"),
+            ),
+        ] {
+            let flags = LaunchFlags { model: Some(launched.to_owned()), ..LaunchFlags::default() };
+            keep_launch_flags(tmp.path(), short, &flags, Some(SEAL_KEY));
+            let got = launched_variant(short, Some(SEAL_KEY), running);
+            assert_eq!(got.as_deref(), want, "{launched} {running:?}");
+        }
+    }
+
+    #[test]
+    fn a_restart_is_explained_once() {
+        assert!(say_mode("said0001"));
+        assert!(!say_mode("said0001"));
+        assert!(say_mode("said0002"));
+    }
+
+    #[test]
+    fn an_older_sessions_file_gets_its_running_mode_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hook-settings-old00001.json");
+        std::fs::write(&path, br#"{"hooks":{},"permissions":{"deny":["Read(x)"]}}"#).unwrap();
+        assert!(fill_mode(&path, "default").unwrap());
+        assert_eq!(written_mode(&path), json!({"defaultMode": "default", "deny": ["Read(x)"]}));
+        assert!(!fill_mode(&path, "bypassPermissions").unwrap(), "a named mode stays");
+        assert_eq!(restart_mode(&path).as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn only_a_mode_taken_back_is_explained() {
+        for (before, now, want) in [
+            ("bypassPermissions", "default", "asks for permission again"),
+            ("auto", "acceptEdits", "all but file edits"),
+            ("bypassPermissions", "auto", "back in auto"),
+        ] {
+            assert!(stricter_again(before, now).unwrap().contains(want), "{before} {now}");
+        }
+        for (before, now) in [
+            ("default", "default"),
+            ("default", "auto"),
+            ("bypassPermissions", "bypassPermissions"),
+        ] {
+            assert_eq!(stricter_again(before, now), None, "{before} {now}");
+        }
+    }
+
+    #[test]
+    fn a_cold_resume_takes_the_strictest_mode_on_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let key = Some(SEAL_KEY);
+        let ask = "default";
+        for (n, (chosen, row, file, want)) in [
+            (Some(ask), Some(PermissionMode::Yolo), None, Some(ask)),
+            (Some("bypassPermissions"), Some(PermissionMode::Ask), None, Some(ask)),
+            (Some("acceptEdits"), Some(PermissionMode::Auto), None, Some("acceptEdits")),
+            (Some("auto"), Some(PermissionMode::Auto), Some("acceptEdits"), Some("acceptEdits")),
+            (None, Some(PermissionMode::Yolo), None, Some("bypassPermissions")),
+            (None, None, None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let short = format!("wake000{n}");
+            if let Some(chosen) = chosen {
+                let flags = LaunchFlags {
+                    permission_flag: Some(chosen.to_owned()),
+                    ..LaunchFlags::default()
+                };
+                keep_launch_flags(tmp.path(), &short, &flags, key);
+            }
+            if let Some(file) = file {
+                let settings = json!({"permissions": {"defaultMode": file}});
+                let path = tmp.path().join(format!("hook-settings-{short}.json"));
+                std::fs::write(path, settings.to_string()).unwrap();
+            }
+            let launch = super::super::LaunchEnv {
+                permission_mode: row,
+                pulled: true,
+                ..Default::default()
+            };
+            assert_eq!(resume_mode(&short, key, false, &launch).unwrap().as_deref(), want, "{n}");
+        }
+        // The server's record of the choice: only where nothing is sealed.
+        for (n, sealed, want) in [(10, None, "default"), (11, Some("acceptEdits"), "acceptEdits")] {
+            let short = format!("wake00{n}");
+            if let Some(sealed) = sealed {
+                let flags = LaunchFlags {
+                    permission_flag: Some(sealed.to_owned()),
+                    ..LaunchFlags::default()
+                };
+                keep_launch_flags(tmp.path(), &short, &flags, key);
+            }
+            let launch = super::super::LaunchEnv {
+                permission_mode: Some(PermissionMode::Auto),
+                chosen_mode: Some(PermissionMode::Ask),
+                pulled: true,
+                ..Default::default()
+            };
+            assert_eq!(resume_mode(&short, key, false, &launch).unwrap().as_deref(), Some(want));
+        }
+        let unasked = super::super::LaunchEnv::default();
+        assert_eq!(resume_mode("wake0009", key, false, &unasked).unwrap().as_deref(), Some(ask));
+    }
+
+    #[test]
+    fn only_the_matching_session_settings_authorize_a_respawn_repair() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("settings.json");
-        std::fs::write(&file, json!({"env": {"CCTUI_SESSION_ID":"ours", "ANTHROPIC_AUTH_TOKEN":"cctui_s_example", "ANTHROPIC_BASE_URL":"https://gateway.test"}}).to_string()).unwrap();
-        assert!(is_managed_gateway_settings(&file, "ours"));
-        assert!(!is_managed_gateway_settings(&file, "another"));
+        std::fs::write(&file, json!({"env": {"CCTUI_SESSION_ID":"ours"}}).to_string()).unwrap();
+        assert!(is_managed_settings(&file, "ours"));
+        assert!(!is_managed_settings(&file, "another"));
         std::fs::write(&file, "{}").unwrap();
-        assert!(!is_managed_gateway_settings(&file, "ours"));
+        assert!(!is_managed_settings(&file, "ours"));
     }
 
     #[test]
     fn no_capability_means_no_mcp_config_and_so_no_tool() {
-        assert!(ensure_agent_mcp_config("aaaaaaa1", "sess-1", None).is_none());
+        assert!(ensure_agent_mcp_config("aaaaaaa1", "sess-1", None, &[]).is_none());
         let empty = cctui_proto::api::SpawnCapability::default();
         assert!(
-            ensure_agent_mcp_config("aaaaaaa1", "sess-1", Some(&empty)).is_none(),
+            ensure_agent_mcp_config("aaaaaaa1", "sess-1", Some(&empty), &[]).is_none(),
             "an empty adapter list grants nothing, so the tool must not be registered"
         );
     }
@@ -1214,7 +1740,8 @@ mod tests {
             ..Default::default()
         };
         let short = format!("{:08x}", std::process::id());
-        let Some(path) = ensure_agent_mcp_config(&short, "sess-42", Some(&cap)) else {
+        let lent = [crate::lent_tool::LentTool::sample()];
+        let Some(path) = ensure_agent_mcp_config(&short, "sess-42", Some(&cap), &lent) else {
             return; // no writable config dir in this environment
         };
         let written: serde_json::Value =
@@ -1222,6 +1749,9 @@ mod tests {
         let args = written["mcpServers"]["cctui"]["args"].as_array().unwrap().clone();
         assert!(args.contains(&json!("mcp-agent")));
         assert!(args.contains(&json!("sess-42")), "the session id is fixed in argv");
+        let tool = &written["mcpServers"]["lent-demo"];
+        assert_eq!(tool["args"], json!(["tools", "lent"]));
+        assert_eq!(tool["env"]["CCTUI_SESSION_ID"], "sess-42");
         assert!(path.to_string_lossy().contains(&short), "config must be per-session");
         std::fs::remove_file(path).ok();
     }
@@ -1235,8 +1765,8 @@ mod tests {
             ..Default::default()
         };
         let short = format!("{:08x}", std::process::id() ^ 0x5eed);
-        assert!(agent_relay_config(&short, "sess-1", None).is_none());
-        let Some(path) = agent_relay_config(&short, "sess-1", Some(&cap)) else {
+        assert!(agent_relay_config(&short, "sess-1", None, &[]).is_none());
+        let Some(path) = agent_relay_config(&short, "sess-1", Some(&cap), &[]) else {
             return; // no writable config dir in this environment
         };
         assert!(path.contains(&short));
@@ -1342,6 +1872,25 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_hook_asks_for_mcp_tools_and_the_built_in_ones_keep_theirs() {
+        let written = written_settings("kkkkkkk1", None);
+        let ask = &written["hooks"]["PermissionRequest"];
+        assert_eq!(ask.as_array().map(Vec::len), Some(1), "{ask}");
+        assert_eq!(ask[0]["matcher"], "mcp__.*");
+        let command = ask[0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.contains("ask-hook --event perm-ask --sock"), "{command}");
+        assert_eq!(ask[0]["hooks"][0]["timeout"], 90_000);
+        let perm = written["hooks"]["PreToolUse"].as_array().unwrap().iter().find(|h| {
+            h["hooks"][0]["command"].as_str().is_some_and(|c| c.contains("--event perm --sock"))
+        });
+        assert_eq!(perm.unwrap()["hooks"][0]["timeout"], 90_000);
+        assert_eq!(
+            perm.unwrap()["matcher"],
+            "Bash|Edit|MultiEdit|Write|NotebookEdit|WebFetch|Task|KillShell|BashOutput"
+        );
+    }
+
+    #[test]
     fn every_session_installs_exactly_one_stop_hook() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("cctui");
@@ -1423,10 +1972,10 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", None).is_none(),
+            ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", None, &[]).is_none(),
             "no capability writes no file"
         );
-        let path = ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", Some(&cap))
+        let path = ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", Some(&cap), &[])
             .expect("the injected root is writable");
         assert_eq!(path, root.join("mcp-agent-ccccccc3.json"));
         assert_eq!(mode_of(&path), 0o600, "the relay session key must never be readable");
@@ -1435,7 +1984,8 @@ mod tests {
         assert_eq!(written["mcpServers"]["cctui"]["args"][2], json!("sess-3"));
 
         chmod(&path, 0o666);
-        ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", Some(&cap)).expect("rewritten");
+        ensure_agent_mcp_config_in(&root, "ccccccc3", "sess-3", Some(&cap), &[])
+            .expect("rewritten");
         assert_eq!(mode_of(&path), 0o600, "a rewrite must restore 0600");
     }
 
@@ -1764,7 +2314,7 @@ mod tests {
             None,
             None,
             None,
-            LaunchPolicy { policy, seal_key: Some(SEAL_KEY) },
+            LaunchPolicy { policy, seal_key: Some(SEAL_KEY), mode: None },
         )
     }
 
@@ -1907,7 +2457,7 @@ mod tests {
             None,
             None,
             None,
-            LaunchPolicy { policy: Some(&policy), seal_key: Some(SEAL_KEY) },
+            LaunchPolicy { policy: Some(&policy), seal_key: Some(SEAL_KEY), mode: None },
         )
         .unwrap_err();
         assert_names_policy_path(&err, &root, "unwrit02");
@@ -1917,7 +2467,7 @@ mod tests {
     fn a_turn_posture_refuses_an_unwritable_config_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let root = blocked_root(tmp.path());
-        let posture = HookPosture { whip: false, policy: Some(stop_policy()) };
+        let posture = HookPosture { policy: Some(stop_policy()), ..HookPosture::default() };
         let launch = super::super::LaunchEnv::default();
         let sock = std::path::Path::new("/run/c.sock");
         let err = posture.write_in(&root, sock, "unwrit03", &launch, Some(SEAL_KEY)).unwrap_err();
@@ -2061,7 +2611,7 @@ mod tests {
             None,
             None,
             None,
-            LaunchPolicy { policy: Some(&policy), seal_key: None },
+            LaunchPolicy { policy: Some(&policy), seal_key: None, mode: None },
         )
         .unwrap_err();
         let HookSettingsError::PolicyNotKept { path, .. } = &err else { panic!("{err}") };
@@ -2087,7 +2637,7 @@ mod tests {
                 None,
                 None,
                 None,
-                LaunchPolicy { policy, seal_key: None },
+                LaunchPolicy { policy, seal_key: None, mode: None },
             )
             .unwrap();
         }
@@ -2136,7 +2686,7 @@ mod tests {
             "noseam01",
             &mut hooks,
             Vec::new(),
-            LaunchPolicy { policy: Some(&policy), seal_key: Some(SEAL_KEY) },
+            LaunchPolicy { policy: Some(&policy), seal_key: Some(SEAL_KEY), mode: None },
         )
         .unwrap_err();
         assert!(matches!(err, HookSettingsError::PolicyNotApplied { .. }), "{err}");
@@ -2149,7 +2699,7 @@ mod tests {
             "noseam02",
             &mut hooks,
             Vec::new(),
-            LaunchPolicy { policy: Some(&empty), seal_key: None },
+            LaunchPolicy { policy: Some(&empty), seal_key: None, mode: None },
         )
         .expect("an empty policy never reaches the sink");
     }
@@ -2189,7 +2739,8 @@ mod tests {
     fn a_turn_posture_rewrites_the_settings_and_its_policy_every_time() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = std::path::Path::new("/run/c.sock");
-        let posture = HookPosture { whip: true, policy: Some(stop_policy()) };
+        let posture =
+            HookPosture { whip: true, policy: Some(stop_policy()), ..HookPosture::default() };
         let launch = super::super::LaunchEnv::default();
         let path = posture.write_in(tmp.path(), sock, "turn0001", &launch, Some(SEAL_KEY)).unwrap();
         let first = std::fs::read(&path).unwrap();
@@ -2453,7 +3004,7 @@ mod tests {
         // First upload stages report.pdf.
         let first = stage_mid_chat_files(
             &session_id,
-            &[BootstrapFile { name: "report.pdf".into(), content_b64: b64("one") }],
+            &[BootstrapFile { name: "report.pdf".into(), content_b64: b64("one"), blob: None }],
         )
         .expect("stage ok");
         assert_eq!(first, vec![dir.join("report.pdf").to_string_lossy().into_owned()]);
@@ -2462,8 +3013,8 @@ mod tests {
         let second = stage_mid_chat_files(
             &session_id,
             &[
-                BootstrapFile { name: "report.pdf".into(), content_b64: b64("two") },
-                BootstrapFile { name: "report.pdf".into(), content_b64: b64("three") },
+                BootstrapFile { name: "report.pdf".into(), content_b64: b64("two"), blob: None },
+                BootstrapFile { name: "report.pdf".into(), content_b64: b64("three"), blob: None },
             ],
         )
         .expect("stage ok");
@@ -2608,7 +3159,7 @@ mod tests {
             recover_whip_in(tmp.path(), short, Some(SEAL_KEY))
         };
 
-        let whip = HookPosture { whip: true, policy: None };
+        let whip = HookPosture { whip: true, ..HookPosture::default() };
         let path = whip.write_in(tmp.path(), sock, "whip0001", &launch, Some(SEAL_KEY)).unwrap();
         std::fs::write(&path, br#"{"hooks":{"Stop":[]}}"#).unwrap();
         assert_eq!(
@@ -2668,6 +3219,43 @@ mod tests {
     }
 
     #[test]
+    fn a_relaunch_after_a_restart_keeps_the_mode_and_model_of_the_launch() {
+        use cctui_proto::adapter::PermissionMode;
+        let tmp = tempfile::tempdir().unwrap();
+        let _root = ConfigRootOverride::set(tmp.path());
+        let sock = std::path::Path::new("/run/c.sock");
+        let launch = super::super::LaunchEnv::default();
+        let recover = |short: &str, key| HookPosture::recover(short, key, &launch).map(|p| p.flags);
+
+        let spec = cctui_proto::adapter::SessionSpec {
+            permission_mode: Some(PermissionMode::Ask),
+            ..launch_argv_spec()
+        };
+        HookPosture::of(&spec).write(sock, "mode0001", &launch, Some(SEAL_KEY)).unwrap();
+        let kept = LaunchFlags {
+            permission_flag: Some("default".into()),
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+        };
+        assert_eq!(recover("mode0001", Some(SEAL_KEY)), Ok(kept));
+
+        let path = launch_flags_path(tmp.path(), "mode0001");
+        let edited =
+            std::fs::read_to_string(&path).unwrap().replace("default", "bypassPermissions");
+        std::fs::write(&path, edited).unwrap();
+        assert_eq!(
+            recover("mode0001", Some(SEAL_KEY)),
+            Err(UnrecoverablePosture::Tampered),
+            "an agent cannot lift its own mode"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        let asks =
+            LaunchFlags { permission_flag: Some("default".into()), ..LaunchFlags::default() };
+        assert_eq!(recover("mode0001", Some(SEAL_KEY)), Ok(asks), "nothing kept: it asks");
+    }
+
+    #[test]
     fn a_changed_settings_file_is_put_back_before_a_native_respawn_reads_it() {
         let tmp = tempfile::tempdir().unwrap();
         let path = write_account_and_policy(tmp.path(), "pin00001", None, None).unwrap();
@@ -2706,7 +3294,7 @@ mod tests {
             .write_in(tmp.path(), sock, "pin00002", &launch, Some(SEAL_KEY))
             .unwrap();
         let first = std::fs::read(&path).unwrap();
-        HookPosture { whip: true, policy: None }
+        HookPosture { whip: true, ..HookPosture::default() }
             .write_in(tmp.path(), sock, "pin00002", &launch, Some(SEAL_KEY))
             .unwrap();
         let second = std::fs::read(&path).unwrap();

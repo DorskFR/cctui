@@ -1,5 +1,5 @@
-import { attachFiles, fileCapError, maskedPaste, MAX_TOTAL_BYTES, normalizePicked } from '#lib/attachments.ts';
-import { attachmentStore, restoreDraftTokens } from '#lib/attachmentStore.ts';
+import { attachFiles, fileCapError, maskedPaste, normalizePicked } from '#lib/attachments.ts';
+import { attachmentStore, MAX_KEPT_BYTES, restoreDraftTokens } from '#lib/attachmentStore.ts';
 import { insertBlock } from '#lib/components/organisms/conversation/insertText.ts';
 import { compressImage } from '#lib/compressImage.ts';
 import { composerKey, drafts } from '#lib/drafts.ts';
@@ -27,7 +27,7 @@ export async function putIntoDraft(
 	const text = paste || !prompt ? draft : insertBlock(draft, prompt).value;
 	const next = attachFiles(stored.files, text, incoming);
 
-	const caps = { ...uploadCaps, max_total_bytes: Math.min(uploadCaps.max_total_bytes, MAX_TOTAL_BYTES) };
+	const caps = { ...uploadCaps, max_total_bytes: Math.min(uploadCaps.max_total_bytes, MAX_KEPT_BYTES) };
 	const tooMuch = incoming.length ? fileCapError(next.files, caps) : null;
 	if (tooMuch) return tooMuch;
 

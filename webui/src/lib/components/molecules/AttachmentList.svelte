@@ -2,6 +2,7 @@
 	import { fileCapError, isMaskedPaste } from '#lib/attachments.ts';
 	import { previewFile } from '#lib/fileviewer.ts';
 	import { uploadCaps } from '#lib/uploadCaps.svelte.ts';
+	import { uploads } from '#lib/uploads.svelte.ts';
 	import type { PromptAttachments } from '#lib/promptAttachments.svelte.ts';
 	import { AttachmentList, Button } from '@dorsk/tsumikit';
 	import Error from '#lib/components/atoms/Error.svelte';
@@ -23,6 +24,8 @@
 		openLabel={m.common_open()}
 		onremove={(i) => att.remove(att.files[i].name)}
 		onopen={(i) => previewFile(att.files[i])}
+		progress={(f) => uploads.progress(f)}
+		onretry={(i) => uploads.retry(att.files[i])}
 	/>
 {/if}
 {#if pastes.length}

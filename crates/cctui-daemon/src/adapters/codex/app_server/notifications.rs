@@ -233,6 +233,49 @@ pub(super) fn sandbox_failure_notice(local_id: &str, marker: &str) -> AdapterEve
     codex_notice(local_id, "warning", "sandbox/failed", &text, &json!({ "marker": marker }))
 }
 
+/// What Codex says of a request it tries again by itself; `None` for anything
+/// else, a final error included.
+pub(super) fn retried_error(v: &Value) -> Option<String> {
+    if v.get("method").and_then(Value::as_str) != Some("error")
+        || v.pointer("/params/willRetry").and_then(Value::as_bool) != Some(true)
+    {
+        return None;
+    }
+    let part = |key| {
+        v.pointer("/params/error")?.get(key)?.as_str().map(str::trim).filter(|t| !t.is_empty())
+    };
+    let message = part("message")?;
+    Some(
+        part("additionalDetails")
+            .map_or_else(|| message.to_owned(), |why| format!("{message} ({why})")),
+    )
+}
+
+pub(super) fn trying_again_notice(local_id: &str, error: &str) -> AdapterEvent {
+    let text = format!("a request to the model failed and Codex keeps trying: {error}");
+    codex_notice(local_id, "warning", "error", &text, &Value::Null)
+}
+
+/// Whether this frame shows that requests get through again, or that no turn
+/// waits for one any more. The user's own message and the output of a command
+/// also come while the model is out of reach.
+pub(super) fn ends_outage(v: &Value) -> bool {
+    match v.get("method").and_then(Value::as_str) {
+        Some("turn/started" | "turn/completed" | "thread/tokenUsage/updated") => true,
+        Some("item/started") => {
+            v.pointer("/params/item/type").and_then(Value::as_str) != Some("userMessage")
+        }
+        _ => false,
+    }
+}
+
+/// Said once a thread comes back whose permission mode nobody recorded.
+pub(in crate::adapters::codex) fn unknown_mode_notice(local_id: &str) -> AdapterEvent {
+    let text = "Nobody recorded which permission mode this session had, so it asks before it runs \
+                commands or writes files. Fork it to choose another mode.";
+    codex_notice(local_id, "warning", "permissions/unknown", text, &Value::Null)
+}
+
 /// Best-effort human summary of a notice: the schema's `message` or `summary`
 /// field where there is one, else a compact rendering of the params.
 fn notice_text(method: &str, params: Option<&Value>) -> String {
@@ -606,6 +649,18 @@ mod tests {
             }
             other => panic!("expected Message, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_unknown_mode_is_said_in_the_conversation() {
+        let AdapterEvent::Message { local_id, payload, .. } = unknown_mode_notice("t1") else {
+            panic!("expected Message");
+        };
+        assert_eq!((local_id.as_str(), &payload["type"]), ("t1", &json!("codexNotice")));
+        assert!(
+            payload["text"].as_str().is_some_and(|t| t.contains("permission mode")),
+            "{payload}"
+        );
     }
 
     #[test]

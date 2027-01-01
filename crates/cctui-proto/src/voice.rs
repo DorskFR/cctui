@@ -77,6 +77,36 @@ pub struct VoiceQueued {
     pub urgent: bool,
 }
 
+/// A running call, wherever it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct VoiceCall {
+    /// As in the `resume` of its page: two devices may have one name.
+    pub conversation: String,
+    pub device: Option<String>,
+    pub session_id: String,
+    /// Unix milliseconds.
+    pub since: i64,
+    /// The caller's own; else another user's with a session the caller may
+    /// write to.
+    pub own: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct VoiceCalls {
+    pub calls: Vec<VoiceCall>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct VoiceCallEnd {
+    pub conversation: String,
+    /// What to call the device that ends it.
+    #[serde(default)]
+    pub device: Option<String>,
+}
+
 /// Said to the page itself, not to a session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -84,6 +114,18 @@ pub struct VoiceQueued {
 pub enum VoiceCommand {
     Mute,
     Unmute,
+}
+
+/// Why talking over a reply did not stop it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum NotStopped {
+    /// The user has it switched off.
+    Off,
+    TooShort,
+    /// Not louder than the reply's own echo.
+    TooQuiet,
 }
 
 /// Browser → server.
@@ -113,6 +155,35 @@ pub enum VoiceClientMsg {
     /// nothing of it is kept, sent on or told. Only to a server that said
     /// `commands`.
     Peek {},
+    /// The next binary frame is what was said over a reply, only to tell whether
+    /// it is one of the `stop_words`, or takes back what is lent. Else as `peek`;
+    /// only to a server that said `stop_words`.
+    StopPeek {},
+    /// The user talked over a reply for a while and it went on: numbers for the
+    /// server's log. Levels are thousandths of full scale.
+    TalkedOver {
+        reason: NotStopped,
+        talked_ms: u32,
+        /// The most of it that counted at a time.
+        counted_ms: u32,
+        needed_ms: u32,
+        heard: u32,
+        reply: u32,
+        /// The echo's share of what is played, in thousandths, once known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        echo: Option<u32>,
+    },
+    /// Nothing was read aloud from the first sound of the utterance that ends
+    /// with the next audio to its last: the user said it themselves. Without
+    /// this it may be the echo of a reply. An app that is lent acts only on what
+    /// is surely theirs.
+    Quiet {
+        /// What was read out in the seconds before: some speakers sound later
+        /// than the page knows.
+        #[serde(default)]
+        after: Vec<String>,
+    },
     /// The streamed utterance ended with no more audio to send.
     UtteranceEnd {},
     /// The user started talking: a message held for more speech keeps waiting.
@@ -203,6 +274,10 @@ pub enum VoiceClientMsg {
         /// An utterance that is only a [`VoiceCommand`] to mute is one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commands: Option<bool>,
+        /// Said alone over a reply, one of these stops it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional))]
+        stop_words: Option<Vec<String>>,
     },
 }
 
@@ -220,6 +295,12 @@ pub enum VoiceServerMsg {
     /// What a `peek` or an utterance was, and nothing else.
     Command {
         command: VoiceCommand,
+    },
+    /// This server knows `stop_peek`. Answers a `mode` with `stop_words`.
+    StopWords {},
+    /// What a `stop_peek` was: this one of the `stop_words`, and nothing else.
+    Stop {
+        word: String,
     },
     State {
         state: VoiceState,
@@ -344,6 +425,10 @@ pub enum VoiceServerMsg {
     /// Another device of the user speaks from now on; this one is to be quiet.
     Moved {
         device: Option<String>,
+        /// The user ended this call from there, and nobody speaks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(test, ts(as = "Option<bool>", optional))]
+        ended: bool,
     },
     /// How often to send parts of an utterance: every `part_ms` of speech
     /// when the server transcribes live, else at the first pause after
@@ -375,7 +460,8 @@ mod tests {
                 spoken_style: Some(SpokenStyle::Verbose),
                 voice: None,
                 language: None,
-                commands: None
+                commands: None,
+                stop_words: None,
             }
         );
         let legacy: VoiceClientMsg =
@@ -387,7 +473,8 @@ mod tests {
                 spoken_style: None,
                 voice: Some("harper".into()),
                 language: None,
-                commands: None
+                commands: None,
+                stop_words: None,
             }
         );
         let state =
@@ -434,6 +521,10 @@ mod tests {
         let command = VoiceServerMsg::Command { command: VoiceCommand::Unmute };
         let command = serde_json::to_string(&command).unwrap();
         assert_eq!(command, r#"{"type":"command","command":"unmute"}"#);
+        let stop: VoiceClientMsg = serde_json::from_str(r#"{"type":"stop_peek"}"#).unwrap();
+        assert_eq!(stop, VoiceClientMsg::StopPeek {});
+        let stop = serde_json::to_string(&VoiceServerMsg::Stop { word: "attends".into() }).unwrap();
+        assert_eq!(stop, r#"{"type":"stop","word":"attends"}"#);
         let end: VoiceClientMsg = serde_json::from_str(r#"{"type":"utterance_end"}"#).unwrap();
         assert_eq!(end, VoiceClientMsg::UtteranceEnd {});
         let now = serde_json::to_string(&VoiceClientMsg::SendNow {}).unwrap();

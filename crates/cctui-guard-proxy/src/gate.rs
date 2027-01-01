@@ -10,7 +10,9 @@ use std::borrow::Cow;
 
 use serde_json::Value;
 
-use crate::gate_rules::{Check, HostKind, HostRules, Push, RuleBook, RuleSet, UNENFORCED};
+use crate::gate_rules::{
+    Check, HostKind, HostRules, Push, RuleBook, RuleSet, UNENFORCED, repo_prefix,
+};
 use crate::inject::{Framing, header_value};
 
 pub const MAX_REVIEW_BYTES: usize = 1024 * 1024;
@@ -79,6 +81,55 @@ pub enum Review {
     NeedBody,
 }
 
+/// The default branch of the repository a request writes to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DefaultBranch {
+    /// The request names no repository to ask about; the list alone decides.
+    #[default]
+    NotAsked,
+    Named(String),
+    /// Only a branch the request creates is certain not to be the default one.
+    Unknown,
+}
+
+/// The request that tells a repository's default branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultBranchQuery {
+    /// Git's ref listing, which says what `HEAD` points to.
+    GitRefs(String),
+    /// The API's repository object.
+    RepoObject(String),
+}
+
+impl DefaultBranchQuery {
+    #[must_use]
+    pub fn target(&self) -> &str {
+        match self {
+            Self::GitRefs(target) | Self::RepoObject(target) => target,
+        }
+    }
+
+    /// The branch in the decoded answer so far; `None` until it is there.
+    #[must_use]
+    pub fn read(&self, body: &[u8]) -> Option<String> {
+        let name = match self {
+            Self::GitRefs(_) => {
+                // No ref name can contain a colon, so only the server writes this.
+                const HEAD: &[u8] = b"symref=HEAD:refs/heads/";
+                let at = body.windows(HEAD.len()).position(|w| w == HEAD)? + HEAD.len();
+                let end = body[at..].iter().position(|b| matches!(b, b' ' | b'\n' | 0))?;
+                std::str::from_utf8(&body[at..at + end]).ok()?.to_owned()
+            }
+            Self::RepoObject(_) => serde_json::from_slice::<Value>(body)
+                .ok()?
+                .get("default_branch")?
+                .as_str()?
+                .to_owned(),
+        };
+        (!name.is_empty()).then_some(name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Open,
@@ -105,6 +156,7 @@ enum State {
 struct Enforced {
     name: String,
     rules: RuleSet,
+    default_branch: DefaultBranch,
 }
 
 impl GatePolicy {
@@ -135,7 +187,11 @@ impl GatePolicy {
             (Some(UNENFORCED), Some(_)) => State::Unenforced,
             (Some(name), Some(book)) => book.get(name).map_or(State::Unparseable, |rules| {
                 let rules = rules.clone().with_protected(extra_protected);
-                State::Enforced(Enforced { name: name.to_owned(), rules })
+                State::Enforced(Enforced {
+                    name: name.to_owned(),
+                    rules,
+                    default_branch: DefaultBranch::NotAsked,
+                })
             }),
         };
         Self { state }
@@ -184,6 +240,37 @@ impl GatePolicy {
                 gate.name
             )
         })
+    }
+
+    /// How to learn the default branch this request must not write to; `None`
+    /// when the verdict does not hang on it.
+    #[must_use]
+    pub fn default_branch_query(&self, host: &str, head: &[u8]) -> Option<DefaultBranchQuery> {
+        let rules = self.enforced()?.rules.host(host.trim())?;
+        let call = Call::parse(head)?;
+        if !call.writes() {
+            return None;
+        }
+        if rules.kind == HostKind::Git {
+            let (_, repo) = call.segments.split_last()?;
+            let target = format!("{}/info/refs?service=git-upload-pack", encoded_path(repo));
+            return (rules.push == Push::UnprotectedBranches)
+                .then_some(DefaultBranchQuery::GitRefs(target));
+        }
+        let repo = repo_prefix(&call.lower)?;
+        rules
+            .checks_branch(&call.method, &call.lower)
+            .then(|| DefaultBranchQuery::RepoObject(encoded_path(&call.segments[..repo])))
+    }
+
+    /// The same gate for a request to a repository with this default branch.
+    #[must_use]
+    pub fn with_default_branch(&self, default_branch: DefaultBranch) -> Self {
+        let mut policy = self.clone();
+        if let State::Enforced(gate) = &mut policy.state {
+            gate.default_branch = default_branch;
+        }
+        policy
     }
 
     #[must_use]
@@ -263,7 +350,7 @@ impl Enforced {
             match &rule.check {
                 None => return Review::Allow,
                 Some(Check::BranchInPath) => {
-                    match self.branch_verdict(&call.segments[tail..].join("/")) {
+                    match self.branch_verdict(&call.segments[tail..].join("/"), false) {
                         Review::Allow => return Review::Allow,
                         verdict => {
                             refusal.get_or_insert(verdict);
@@ -318,7 +405,8 @@ impl Enforced {
                 .and_then(|r| r.strip_prefix("refs/heads/"))
                 .map_or_else(
                     || self.refuse("a write to a ref that is not a branch"),
-                    |branch| self.branch_verdict(branch),
+                    // GitHub refuses to create a ref that exists
+                    |branch| self.branch_verdict(branch, true),
                 ),
         }
     }
@@ -327,18 +415,28 @@ impl Enforced {
     fn named_branch(&self, name: Option<&str>) -> Review {
         name.map_or_else(
             || self.refuse("a write to the default branch"),
-            |name| self.branch_verdict(name.strip_prefix("refs/heads/").unwrap_or(name)),
+            |name| self.branch_verdict(name.strip_prefix("refs/heads/").unwrap_or(name), false),
         )
     }
 
-    fn branch_verdict(&self, name: &str) -> Review {
+    /// `creates`: the host refuses the write if the branch exists already.
+    fn branch_verdict(&self, name: &str, creates: bool) -> Review {
         if name.is_empty() {
             return self.refuse("a write to an unnamed branch");
         }
         if self.rules.is_protected(name) {
             return self.refuse(&format!("a write to protected branch `{name}`"));
         }
-        Review::Allow
+        match &self.default_branch {
+            DefaultBranch::Named(default) if default.eq_ignore_ascii_case(name) => {
+                self.refuse(&format!("a write to `{name}`, the repository's default branch"))
+            }
+            DefaultBranch::Unknown if !creates => self.refuse(&format!(
+                "a write to existing branch `{name}`: the repository's default branch could not \
+                 be found out, so only a new branch can be pushed"
+            )),
+            _ => Review::Allow,
+        }
     }
 
     fn git_head(&self, push_rule: Push, call: &Call) -> Review {
@@ -357,11 +455,11 @@ impl Enforced {
     fn push_body(&self, body: &[u8], complete: bool) -> Review {
         match push_refs(body) {
             PktScan::Refs(refs) => {
-                for full in refs {
+                for PushRef { name: full, creates } in refs {
                     let Some(name) = full.strip_prefix("refs/heads/") else {
                         return self.refuse(&format!("a push to `{full}`, which is not a branch"));
                     };
-                    if let Review::Refuse(reason) = self.branch_verdict(name) {
+                    if let Review::Refuse(reason) = self.branch_verdict(name, creates) {
                         return Review::Refuse(reason);
                     }
                 }
@@ -583,8 +681,14 @@ fn skip_string(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct PushRef {
+    name: String,
+    creates: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum PktScan {
-    Refs(Vec<String>),
+    Refs(Vec<PushRef>),
     Incomplete,
     Malformed,
 }
@@ -621,7 +725,8 @@ fn push_refs(body: &[u8]) -> PktScan {
         let mut parts = line.split(' ');
         match (parts.next(), parts.next(), parts.next(), parts.next()) {
             (Some(old), Some(new), Some(name), None) if is_oid(old) && is_oid(new) => {
-                refs.push(name.to_owned());
+                let creates = old.bytes().all(|b| b == b'0');
+                refs.push(PushRef { name: name.to_owned(), creates });
             }
             _ => return PktScan::Malformed,
         }
@@ -703,6 +808,23 @@ impl Call {
     fn describe(&self) -> String {
         format!("{} /{}", self.method, self.segments.join("/"))
     }
+}
+
+/// `segments` as a request path.
+fn encoded_path(segments: &[String]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for segment in segments {
+        out.push('/');
+        for b in segment.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                out.push(char::from(b));
+            } else {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 fn percent_decode(s: &str) -> Option<String> {
@@ -923,6 +1045,99 @@ mod tests {
         let extra = GatePolicy::new(gate, &["release".to_owned()]);
         let push = push_body(&["refs/heads/release"]);
         assert!(refused(&review(&extra, "github.com", "POST", RECEIVE, &push)));
+    }
+
+    fn on(default: DefaultBranch) -> GatePolicy {
+        policy(HumanGate::DraftPrOnly).with_default_branch(default)
+    }
+
+    fn update(branch: &str) -> Vec<u8> {
+        format!("{}0000", pkt(&format!("{NEW} {NEW} refs/heads/{branch}\0report-status\n")))
+            .into_bytes()
+    }
+
+    #[test]
+    fn the_real_default_branch_is_protected_whatever_its_name() {
+        let p = on(DefaultBranch::Named("develop".to_owned()));
+        let push = |body: &[u8]| review(&p, "github.com", "POST", RECEIVE, body);
+        assert!(refused(&push(&update("develop"))));
+        assert!(refused(&push(&update("Develop"))));
+        assert!(refused(&push(&push_body(&["refs/heads/feature", "refs/heads/develop"]))));
+        assert!(refused(&push(&update("main"))), "the list still counts");
+        assert_eq!(push(&update("feature")), Review::Allow);
+        for (method, target, body) in [
+            ("PATCH", "/repos/o/r/git/refs/heads/develop", &br"{}"[..]),
+            ("PUT", "/repos/o/r/contents/a.md", br#"{"branch":"develop"}"#),
+            ("POST", "/repos/o/r/merges", br#"{"base":"develop","head":"f"}"#),
+            ("POST", "/repos/o/r/git/refs", br#"{"ref":"refs/heads/develop"}"#),
+        ] {
+            assert!(refused(&api(&p, method, target, body)), "{method} {target}");
+        }
+        assert_eq!(
+            api(&p, "PUT", "/repos/o/r/contents/a.md", br#"{"branch":"feature"}"#),
+            Review::Allow
+        );
+    }
+
+    #[test]
+    fn an_unknown_default_branch_leaves_only_new_branches() {
+        let p = on(DefaultBranch::Unknown);
+        let push = |body: &[u8]| review(&p, "github.com", "POST", RECEIVE, body);
+        assert_eq!(push(&push_body(&["refs/heads/feature"])), Review::Allow);
+        assert!(refused(&push(&update("feature"))));
+        assert!(refused(&push(&push_body(&["refs/heads/main"]))));
+        let new = br#"{"ref":"refs/heads/feature"}"#;
+        assert_eq!(api(&p, "POST", "/repos/o/r/git/refs", new), Review::Allow);
+        assert!(refused(&api(&p, "PATCH", "/repos/o/r/git/refs/heads/feature", br"{}")));
+        assert!(refused(&api(&p, "PUT", "/repos/o/r/contents/a", br#"{"branch":"feature"}"#)));
+    }
+
+    #[test]
+    fn only_a_write_that_hangs_on_the_branch_asks_for_the_default_one() {
+        let query = |gate, host: &str, method: &str, target: &str| {
+            policy(gate).default_branch_query(host, &head(host, method, target))
+        };
+        let draft = HumanGate::DraftPrOnly;
+        assert_eq!(
+            query(draft, "github.com", "POST", "/O/r%20x.git/git-receive-pack"),
+            Some(DefaultBranchQuery::GitRefs(
+                "/O/r%20x.git/info/refs?service=git-upload-pack".to_owned()
+            ))
+        );
+        for target in ["/repos/o/r/contents/a/b", "/repos/o/r/git/refs", "/repos/o/r/merges"] {
+            assert_eq!(
+                query(draft, "api.github.com", "POST", target),
+                Some(DefaultBranchQuery::RepoObject("/repos/o/r".to_owned())),
+                "{target}"
+            );
+        }
+        for (gate, host, method, target) in [
+            (HumanGate::NoPush, "github.com", "POST", RECEIVE),
+            (draft, "github.com", "GET", "/o/r.git/info/refs?service=git-receive-pack"),
+            (draft, "api.github.com", "GET", "/repos/o/r/contents/a"),
+            (draft, "api.github.com", "POST", "/repos/o/r/pulls"),
+            (draft, "api.github.com", "POST", "/graphql"),
+            (draft, "example.com", "POST", RECEIVE),
+        ] {
+            assert_eq!(query(gate, host, method, target), None, "{method} {host}{target}");
+        }
+    }
+
+    #[test]
+    fn the_default_branch_is_read_from_the_answer() {
+        let refs = DefaultBranchQuery::GitRefs(String::new());
+        let line = format!("{NEW} HEAD\0multi_ack symref=HEAD:refs/heads/dev/x agent=git\n");
+        let listing = format!("001e# service=git-upload-pack\n0000{}", pkt(&line));
+        assert_eq!(refs.read(listing.as_bytes()).as_deref(), Some("dev/x"));
+        let cut = listing.find("/x agent").unwrap();
+        assert_eq!(refs.read(&listing.as_bytes()[..cut]), None, "half a name is no answer");
+        assert_eq!(refs.read(b"0000"), None);
+
+        let repo = DefaultBranchQuery::RepoObject(String::new());
+        let json = br#"{"parent":{"default_branch":"up"},"default_branch":"dev"}"#;
+        assert_eq!(repo.read(json).as_deref(), Some("dev"));
+        assert_eq!(repo.read(&json[..json.len() - 1]), None);
+        assert_eq!(repo.read(br#"{"message":"Not Found"}"#), None);
     }
 
     #[test]

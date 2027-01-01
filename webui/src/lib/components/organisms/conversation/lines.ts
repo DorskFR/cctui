@@ -33,7 +33,10 @@ import { redactUserSpans } from "#lib/redactTag.ts";
 
 export interface LineBuildCtx {
   visible: (c: MsgCategory) => boolean;
-  renderMarkdown: (s: string) => string;
+  /** `sessionId`: whose pictures and files the text names, when not this session's. */
+  renderMarkdown: (s: string, sessionId?: string) => string;
+  /** The same for what the person wrote; without it `renderMarkdown` serves. */
+  renderOwn?: (s: string) => string;
   renderCode: (text: string, lang: string) => string;
   prettyJson: boolean;
   prettyDiff: boolean;
@@ -108,6 +111,10 @@ export function breaksPollRun(e: AgentEvent): boolean {
   }
 }
 
+// The mic's own wrappers are not context worth a line.
+export const worthALine = (b: InjectedBlock): boolean =>
+  b.attrs.voice !== "spoken" && b.attrs.input !== "dictated";
+
 // The blocks cctui injects ahead of the human's words become `context` lines;
 // the prose after them is classified on its own.
 function userTurn(
@@ -120,12 +127,9 @@ function userTurn(
   scheduledAt?: string | null,
 ): Line[] {
   const { blocks: all, prose } = splitInjected(content);
-  // The mic's own wrappers are not context worth a line.
   const spoken = all.some((b) => b.attrs.voice === "spoken");
   const dictated = all.some((b) => b.attrs.input === "dictated");
-  const blocks = all.filter(
-    (b) => b.attrs.voice !== "spoken" && b.attrs.input !== "dictated",
-  );
+  const blocks = all.filter(worthALine);
   const meta = mayBeMeta && looksMeta(prose);
   const body = prose.trim()
     ? userOrSystem(prose, ts, meta, ctx, poll, turnId, scheduledAt)
@@ -153,7 +157,7 @@ function contextLine(
   return {
     role: "context",
     ts,
-    html: ctx.renderMarkdown(b.body),
+    html: ctx.renderMarkdown(b.body, b.attrs.id || undefined),
     text: b.body,
     context: {
       kind: b.kind,
@@ -263,6 +267,8 @@ function userOrSystem(
     role = "poll";
   }
   if (!ctx.visible(role)) return null;
+  const render =
+    role === "user" ? (ctx.renderOwn ?? ctx.renderMarkdown) : ctx.renderMarkdown;
   // Claude's synthetic `[Image: source: …]` turn carries no human content; it
   // exists only to echo what it ingested, and rendering it duplicates the turn.
   if (isSyntheticImageNotice(content)) return null;
@@ -271,7 +277,7 @@ function userOrSystem(
   return {
     role,
     ts,
-    html: prose ? ctx.renderMarkdown(prose) : "",
+    html: prose ? render(prose) : "",
     text: prose,
     uploads:
       uploads.names.length || uploads.unnamedImages ? uploads : undefined,
@@ -760,6 +766,27 @@ function markDelivery(ln: Line, delivery: DeliveryState | undefined): void {
   if (reason !== undefined) ln.failed = reason;
 }
 
+const eventId = (e: { seq?: unknown; ts: unknown }): string =>
+  `${e.seq ?? ""}|${e.ts}`;
+
+/** The queued prompts no delivered turn stands for, by event, with the words
+ *  the thread shows for them. */
+export function openPrompts(
+  events: AgentEvent[],
+): (e: AgentEvent) => string | undefined {
+  const open = new Map<string, string>();
+  const plain: LineBuildCtx = {
+    visible: () => true,
+    renderMarkdown: () => "",
+    renderCode: () => "",
+    prettyJson: false,
+    prettyDiff: false,
+  };
+  for (const l of buildLines(events, plain))
+    if (l.queued) open.set(eventId(l), l.text ?? "");
+  return (e) => ("ts" in e ? open.get(eventId(e)) : undefined);
+}
+
 export function buildLines(
   events: AgentEvent[],
   ctx: LineBuildCtx,
@@ -826,7 +853,7 @@ export function buildLines(
         role: "user",
         ts: Number(e.ts),
         text: body,
-        html: ctx.renderMarkdown(body),
+        html: (ctx.renderOwn ?? ctx.renderMarkdown)(body),
         queued: true,
       };
       if (typeof e.seq === "number") ln.seq = e.seq;
@@ -984,7 +1011,16 @@ export function createLineBuilder(): typeof buildLines {
     };
     const memoCtx: LineBuildCtx = Object.create(ctx, {
       renderMarkdown: {
-        value: (s: string) => memo(md, nextMd, s, () => ctx.renderMarkdown(s)),
+        value: (s: string, sessionId?: string) =>
+          memo(md, nextMd, sessionId ? `${sessionId}\u0000${s}` : s, () =>
+            ctx.renderMarkdown(s, sessionId),
+          ),
+      },
+      renderOwn: {
+        value: (s: string) =>
+          memo(md, nextMd, `own\u0000${s}`, () =>
+            (ctx.renderOwn ?? ctx.renderMarkdown)(s),
+          ),
       },
       renderCode: {
         value: (text: string, lang: string) =>

@@ -310,6 +310,8 @@ describe('parseToolBlock', () => {
 		const text =
 			'⛔ cctui blocked a Bash call: it contains a forbidden term ("a****e"). Rewrite it without internal references.';
 		expect(parseToolBlock(text)).toEqual({ tool: 'Bash', term: 'a****e' });
+		const held = '⛔ Your Bash call was held back before it ran.\n';
+		expect(parseToolBlock(held + text)).toEqual({ tool: 'Bash', term: 'a****e' });
 	});
 
 	it('ignores prose that merely mentions a block', () => {

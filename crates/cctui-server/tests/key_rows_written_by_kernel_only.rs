@@ -8,10 +8,11 @@ const KERNEL: &str = "cctui-server-kernel";
 const KEY_AUTHORITY: &str = "cctui-server-kernel/src/key_authority.rs";
 
 /// Grants no caller's credential bounds: each is minted only where its policy lives.
-const SERVER_ISSUED: [(&str, &[&str]); 7] = [
+const SERVER_ISSUED: [(&str, &[&str]); 8] = [
     ("bootstrap_admin", &["cctui-server-kernel/src/auth.rs"]),
     ("primary", &["cctui-server-accounts/src/identity/admin.rs"]),
     ("browser_login", &["cctui-server-accounts/src/routes/auth.rs"]),
+    ("client", &["cctui-server-accounts/src/identity/client_key.rs"]),
     ("device_login", &["cctui-server-accounts/src/routes/device_auth.rs"]),
     ("machine_rotation", &["cctui-server-accounts/src/identity/admin.rs"]),
     ("plugin_host", &["cctui-server-extras/src/plugin_host_token.rs"]),
@@ -75,7 +76,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "cctui-server-dispatch/src/targets/enrollment.rs",
         "machines credential",
-        "insert into machines (id, user_id, name, key_hash, kind, key_preview) values ($1, $2, $3, $4, $5, $6)",
+        "insert into machines (id, user_id, name, key_hash, kind, key_preview, isolated) values ($1, $2, $3, $4, $5, $6, exists ( select 1 from machines where user_id = $2 and name = $3 and isolated))",
         "the machine row carries the hash its auth_keys row authenticates, inserted in the enroll transaction after enrollment_grant",
     ),
     (
@@ -189,7 +190,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "cctui-server-accounts/src/relying_party.rs",
         "webauthn_credentials write",
-        "insert into webauthn_credentials (user_id, credential_id, passkey, label) values ($1, $2, $3, $4) returning id",
+        "insert into webauthn_credentials (user_id, credential_id, passkey, label, counts_from) values ($1, $2, $3, $4, now() + case when $5 then 0 else $6::int end * interval '1 day') returning id",
         "registering a passkey stores its credential",
     ),
     (
@@ -261,7 +262,7 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
     (
         "cctui-server-accounts/src/routes/passkeys.rs",
         "webauthn_credentials write",
-        "update webauthn_credentials set discoverable = $2 where id = $1 returning created_at",
+        "update webauthn_credentials set discoverable = $2 where id = $1 returning created_at, counts_from > now()",
         "a registered passkey records whether it is discoverable",
     ),
     (

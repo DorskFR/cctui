@@ -17,7 +17,9 @@ describe('voice tones', () => {
 	for (const [name, taps] of Object.entries(TONES)) {
 		it(`"${name}" is short, low and soft, and starts and ends without a click`, () => {
 			const s = renderTone(taps, RATE);
-			expect(s.length).toBeLessThan(ms(450));
+			const long = name === 'mute' || name === 'unmute';
+			expect(s.length).toBeLessThan(ms(long ? 800 : 450));
+			if (long) expect(s.length, 'nobody takes it for another').toBeGreaterThan(ms(700));
 			const peak = Math.max(...s.map(Math.abs));
 			expect(peak).toBeGreaterThan(0.1);
 			expect(peak).toBeLessThan(0.3);

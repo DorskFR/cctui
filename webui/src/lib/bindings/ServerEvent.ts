@@ -22,7 +22,7 @@ export type ServerEvent = { "type": "stream", session_id: string, data: AgentEve
 /**
  * Assistant text preceding the question in the same turn.
  */
-preamble?: string | null, } | { "type": "ask_resolved", session_id: string, } | { "type": "plan_request", session_id: string, plan: string, preamble?: string | null, } | { "type": "plan_resolved", session_id: string, } | { "type": "prompts_replayed", session_id: string, } | { "type": "prompts_synced", } | { "type": "command_result", command_id: string, ok: boolean, error?: string | null, 
+preamble?: string | null, prompt_id?: string | null, } | { "type": "ask_resolved", session_id: string, } | { "type": "plan_request", session_id: string, plan: string, preamble?: string | null, prompt_id?: string | null, } | { "type": "plan_resolved", session_id: string, } | { "type": "prompts_replayed", session_id: string, } | { "type": "prompts_synced", } | { "type": "command_result", command_id: string, ok: boolean, error?: string | null, 
 /**
  * Scopes delivery to the session owner.
  */
@@ -47,8 +47,12 @@ user_id: string, } | { "type": "cctuiverse_changed", session_id?: string | null,
 /**
  * The link's owner; scopes delivery.
  */
-user_id: string, } | { "type": "hidden_owners_changed", user_id: string, } | { "type": "user_actions", session_id: string, actions: Array<UserAction>, } | { "type": "session_outcome", session_id: string, outcome: SessionOutcome, } | { "type": "notification", notification: Notification, } | { "type": "notifications_unread", user_id: string, count: number, } | { "type": "event", event: EventRecord, } | { "type": "session_superseded", followup_id: string, from: string, to: string, reason: FollowupReason, instruction: string, archived: boolean, archive_error: string | null, 
+user_id: string, } | { "type": "hidden_owners_changed", user_id: string, } | { "type": "lending_changed", user_id: string, 
+/**
+ * The id of its plugin.
+ */
+app: string, machine_id: string, session_id: string | null, } | { "type": "user_actions", session_id: string, actions: Array<UserAction>, } | { "type": "session_outcome", session_id: string, outcome: SessionOutcome, } | { "type": "notification", notification: Notification, } | { "type": "notifications_unread", user_id: string, count: number, } | { "type": "event", event: EventRecord, } | { "type": "session_superseded", followup_id: string, from: string, to: string, reason: FollowupReason, instruction: string, archived: boolean, archive_error: string | null, 
 /**
  * What became of the children of `from`.
  */
-children?: ChildrenHandedOver | null, at: string, } | { "type": "followup_failed", followup_id: string, from: string, reason: FollowupReason, instruction: string, error: string, } | { "type": "heartbeat", } | { "type": "resync", session_id?: string | null, };
+children?: ChildrenHandedOver | null, at: string, } | { "type": "followup_failed", followup_id: string, from: string, reason: FollowupReason, instruction: string, error: string, } | { "type": "voice_calls_changed", session_id: string, } | { "type": "heartbeat", } | { "type": "resync", session_id?: string | null, };

@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use cctui_proto::api::presets::{LaunchPreset, LaunchPresetRequest, PresetRun, RepeatDraftRequest};
 
-use crate::auth::{AuthContext, Scope};
+use crate::auth::{AuthContext, KeyKind, Scope};
 use crate::context::SessionsContext;
 use crate::error::AppError;
 use crate::presets::store::{self, WriteError};
@@ -27,7 +27,7 @@ pub fn write_error(e: WriteError) -> AppError {
     }
 }
 
-fn writable(ctx: &AuthContext, req: &LaunchPresetRequest) -> ApiResult<ValidPreset> {
+pub(crate) fn writable(ctx: &AuthContext, req: &LaunchPresetRequest) -> ApiResult<ValidPreset> {
     ctx.requires(Scope::Spawn)
         .map_err(|code| AppError::new(code, "changing a preset needs the spawn scope"))?;
     let preset = validate(req).map_err(AppError::bad_request)?;
@@ -79,7 +79,7 @@ pub async fn update<S: SessionsContext>(
     Json(req): Json<LaunchPresetRequest>,
 ) -> ApiResult<Json<LaunchPreset>> {
     let preset = writable(&ctx, &req)?;
-    store::update_written(state.pool(), ctx.owner_filter(), id, &preset, Some(&ctx))
+    store::update_written(state.pool(), ctx.owner_filter(), id, &preset, Some(&ctx), None)
         .await
         .map_err(write_error)?
         .map(Json)
@@ -113,7 +113,12 @@ pub async fn put_attachments<S: SessionsContext>(
     ctx.requires(Scope::Spawn)
         .map_err(|code| AppError::new(code, "changing a preset needs the spawn scope"))?;
     let caps = state.cached_upload_caps();
-    let parsed = crate::uploads::parse_upload_multipart(multipart, caps).await?;
+    let parsed = crate::uploads::parse_upload_multipart(
+        multipart,
+        caps,
+        crate::uploads::Namer { pool: state.pool(), user: Some(ctx.user_id) },
+    )
+    .await?;
     store::set_files::<S>(state.pool(), ctx.owner_filter(), id, &parsed.raw)
         .await
         .map_err(write_error)?
@@ -139,11 +144,14 @@ pub async fn repeat_draft<S: SessionsContext>(
 pub async fn run<S: SessionsContext>(
     State(state): State<S>,
     Extension(ctx): Extension<AuthContext>,
+    kind: Option<Extension<KeyKind>>,
     Path(id): Path<Uuid>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<(StatusCode, Json<PresetRun>)> {
     ctx.requires(Scope::Spawn)
         .map_err(|code| AppError::new(code, "running a preset needs the spawn scope"))?;
+    let preset = store::get(state.pool(), ctx.owner_filter(), id).await?.ok_or_else(not_found)?;
+    crate::routes::spawn::refuse_wider(kind.as_deref(), &ctx, preset.permission_mode)?;
     let confirmed_machine = headers.get(SHARING_CONFIRM_HEADER).and_then(|v| v.to_str().ok());
     run_confirmed(&state, &ctx, id, confirmed_machine).await
 }
@@ -156,6 +164,18 @@ pub async fn run_confirmed<S: SessionsContext>(
     ctx: &AuthContext,
     id: Uuid,
     confirmed_machine: Option<&str>,
+) -> ApiResult<(StatusCode, Json<PresetRun>)> {
+    run_started(state, ctx, id, confirmed_machine, None).await
+}
+
+/// [`run_confirmed`], for a session that starts the run within its own limits.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id))]
+pub(crate) async fn run_started<S: SessionsContext>(
+    state: &S,
+    ctx: &AuthContext,
+    id: Uuid,
+    confirmed_machine: Option<&str>,
+    start: Option<&crate::inbox::schedule::Start>,
 ) -> ApiResult<(StatusCode, Json<PresetRun>)> {
     let preset = store::get(state.pool(), ctx.owner_filter(), id).await?.ok_or_else(not_found)?;
     if preset.dispatcher_id.is_some() {
@@ -171,9 +191,10 @@ pub async fn run_confirmed<S: SessionsContext>(
         )
         .await?;
     }
-    let (lane_id, event) = crate::inbox::schedule::run_now(state.pool(), ctx.owner_filter(), id)
-        .await?
-        .ok_or_else(not_found)?;
+    let (lane_id, event) =
+        crate::inbox::schedule::run_as(state.pool(), ctx.owner_filter(), id, start)
+            .await?
+            .ok_or_else(not_found)?;
     crate::inbox::deliver::wake_lane(state, lane_id);
     Ok((StatusCode::ACCEPTED, Json(PresetRun { event_id: event.id, lane_id })))
 }

@@ -344,6 +344,7 @@ async fn sequential_gateway_env(
             cctui_server_accounts::hook_policy::for_session(&state.pool, session_id).await.unwrap(),
         ),
         permission_mode: None,
+        chosen_mode: None,
         model: None,
         effort: None,
         deny_rules: Some(Vec::new()),
@@ -567,6 +568,7 @@ async fn gateway_env_serves_the_mode_and_model_the_session_last_reported() {
             model: Some("flash".to_owned()),
             effort: Some("high".to_owned()),
             permission_mode: Some(mode),
+            chosen_mode: None,
             children: Vec::new(),
         };
         cctui_server_sessions::routes::daemon::events::status::on_status_event(&state, status)

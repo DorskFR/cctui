@@ -12,10 +12,11 @@ use crate::routes::permissions::PendingPermission;
 use crate::ws::raised;
 use cctui_server_kernel::notify_types::PromptAnswered;
 
-/// Claude Code's permission hook waits five minutes for an answer, then lets the
-/// agent's own prompt take over. Its worker does not report `blocked` meanwhile
-/// and may have several hooks waiting, so only their age says they are over.
-const HOOK_WAIT_MINS: i32 = 6;
+/// Longer than the daemon's permission hook waits for an answer (`PERM_HOOK_WAIT`),
+/// which then lets the agent's own prompt take over. Its worker does not report
+/// `blocked` meanwhile and may have several hooks waiting, so only their age says
+/// they are over where the daemon did not.
+const HOOK_WAIT_HOURS: i32 = 25;
 /// Longest a prompt is kept with neither an answer nor the end of its session.
 const KEEP_DAYS: i32 = 7;
 
@@ -107,6 +108,23 @@ pub async fn settle<S: SessionsContext>(state: &S, event: ServerEvent) {
         tracing::error!("open prompt not removed: {e}");
     }
     publish(state, event).await;
+}
+
+/// Close the cards of `session_id`'s permission hooks that are not in `held`: their hooks ended
+/// while nobody could say so.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
+pub async fn settle_all_but<S: SessionsContext>(state: &S, session_id: &str, held: &[String]) {
+    let pending = state.permission_store().read().await.list_pending();
+    for card in pending {
+        if card.session_id == session_id
+            && worker_slot(&card.request_id).is_none()
+            && !held.contains(&card.request_id)
+        {
+            let (session_id, request_id) = (card.session_id, card.request_id);
+            tracing::info!(%session_id, %request_id, "no hook waits for this answer any more");
+            settle(state, ServerEvent::PermissionResolved { session_id, request_id }).await;
+        }
+    }
 }
 
 async fn publish<S: SessionsContext>(state: &S, event: ServerEvent) {
@@ -249,19 +267,23 @@ fn resolution(session_id: String, kind: &str, request_id: String) -> ServerEvent
 /// on without the daemon seeing the prompt close. A session whose daemon is
 /// away is still blocked when it returns, and its prompt is not raised again.
 /// Only Claude Code reports `blocked`, so for other agents a later message says
-/// nothing about the prompt.
+/// nothing about the prompt. A machine that is back for minutes without the session
+/// was restarted, and its hooks with it.
 #[tracing::instrument(target = "otel", skip_all)]
 async fn dead(pool: &PgPool) -> sqlx::Result<Vec<(String, String, String)>> {
     sqlx::query_as(
         "SELECT p.session_id, p.kind, p.request_id \
          FROM open_prompts p JOIN sessions s ON s.id = p.session_id \
+         LEFT JOIN machines m ON m.id = s.machine_uuid \
          WHERE s.status = 'archived' \
             OR (s.status IN ('ended', 'failed') \
                 AND COALESCE(s.end_reason, '') NOT IN ('daemon_lost', 'machine_offline')) \
             OR p.raised_at < now() - make_interval(days => $1) \
             OR (s.adapter_id = 'claude-code' AND p.kind = 'permission' \
                 AND p.request_id NOT LIKE '%#perm%' \
-                AND p.raised_at < now() - make_interval(mins => $3)) \
+                AND (p.raised_at < now() - make_interval(hours => $3) \
+                     OR (s.status = 'ended' \
+                         AND m.last_seen_at > s.ended_at + interval '5 minutes'))) \
             OR (p.request_id LIKE '%#perm%' AND p.event ->> 'tool_name' <> $2 \
                 AND s.tempo IS DISTINCT FROM 'blocked' \
                 AND p.raised_at < now() - interval '1 minute') \
@@ -276,7 +298,7 @@ async fn dead(pool: &PgPool) -> sqlx::Result<Vec<(String, String, String)>> {
     )
     .bind(KEEP_DAYS)
     .bind(WORKSPACE_TRUST_TOOL)
-    .bind(HOOK_WAIT_MINS)
+    .bind(HOOK_WAIT_HOURS)
     .fetch_all(pool)
     .await
 }

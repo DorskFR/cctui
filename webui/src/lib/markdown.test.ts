@@ -234,3 +234,78 @@ describe('renderMarkdown runaway output', () => {
 		expect(renderMarkdown('<functional> <invoker> <function-x>')).not.toContain('md-meta-tag');
 	});
 });
+
+describe('renderMarkdown quotes', () => {
+	const dom = (src: string) => {
+		const el = document.createElement('div');
+		el.innerHTML = renderMarkdown(src, { sessionId: 's1' });
+		return el;
+	};
+	const quote = (src: string) =>
+		src
+			.split('\n')
+			.map((l) => (l ? `> ${l}` : '>'))
+			.join('\n');
+
+	it('formats quoted markdown exactly as it is formatted unquoted', () => {
+		const src = [
+			'# Title',
+			'',
+			'Intro with **bold** and `code`:',
+			'',
+			'| | Plans | Campaign |',
+			'|---|---|---|',
+			'| **Who** | Everyone | Some |',
+			'',
+			'- one',
+			'- two',
+			'',
+			'1. The price.',
+			'',
+			'```ts',
+			'const a = 1;',
+			'',
+			'> not a quote',
+			'```',
+			'',
+			'![shot](cctui-img://img-1)',
+		].join('\n');
+		const el = dom(quote(src));
+		expect(el.children).toHaveLength(1);
+		expect(el.querySelector('blockquote.md-quote')?.innerHTML).toBe(dom(src).innerHTML);
+		expect(el.querySelector('table strong')?.textContent).toBe('Who');
+	});
+
+	it('leaves no marker behind after an empty quoted line', () => {
+		expect(dom('> a\n>\n> b').textContent).toBe('ab');
+	});
+
+	it('keeps the lines around a quote apart from it, without an extra line', () => {
+		expect(renderMarkdown('# T\n> q\n# U')).toBe(
+			'<span class="md-h">T</span><br /><blockquote class="md-quote">q</blockquote><span class="md-h">U</span>',
+		);
+	});
+
+	it('keeps a blank line on either side of a quote', () => {
+		expect(renderMarkdown('a\n\n> q\n\nb')).toBe(
+			'a<br /><br /><blockquote class="md-quote">q</blockquote><br />b',
+		);
+	});
+
+	it('nests, up to a limit', () => {
+		expect(dom('> a\n> > b').querySelector('blockquote blockquote')?.textContent).toBe('b');
+		expect(dom('>'.repeat(5000)).querySelectorAll('blockquote')).toHaveLength(8);
+	});
+
+	it('leaves `>` lines of code and of an unredacted span as written', () => {
+		expect(dom('```\n> x\n```').querySelector('code')?.textContent).toBe('> x');
+		expect(dom('<unredacted>a\n> b</unredacted>').querySelector('code')?.textContent).toBe(
+			'a\n> b',
+		);
+		expect(dom('``` open\n> x').querySelector('blockquote')?.textContent).toBe('x');
+	});
+
+	it('escapes HTML inside a quote', () => {
+		expect(dom('> <img src=x onerror=alert(1)>').querySelector('img')).toBeNull();
+	});
+});

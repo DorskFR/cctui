@@ -44,6 +44,24 @@ pub fn encode_cwd(cwd: &str) -> String {
         .collect()
 }
 
+/// The working dir a session was launched in, for a daemon that did not launch it: the one its
+/// transcript names and is filed under. The agent can write the file, so the two have to agree.
+#[must_use]
+pub fn launch_cwd(projects_root: &Path, session_id: &str) -> Option<String> {
+    use std::io::BufRead as _;
+    let plain = |path: &str| -> String {
+        path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    };
+    let path = newest_transcript_for_session(projects_root, session_id)?;
+    let filed = plain(path.parent()?.file_name()?.to_str()?);
+    let lines = std::io::BufReader::new(std::fs::File::open(&path).ok()?).lines();
+    lines.map_while(Result::ok).take(200).find_map(|line| {
+        let value: serde_json::Value = serde_json::from_str(&line).ok()?;
+        let cwd = value["cwd"].as_str()?;
+        (cwd.starts_with('/') && plain(cwd.trim_end_matches('/')) == filed).then(|| cwd.to_owned())
+    })
+}
+
 /// Resolve the transcript path for a session.
 #[must_use]
 pub fn transcript_path(projects_root: &Path, cwd: &str, session_id: &str) -> PathBuf {
@@ -576,13 +594,28 @@ fn session_status(
 /// Claude's `--permission-mode` vocabulary. `plan` has no [`PermissionMode`]
 /// counterpart, so it falls through to the marker path rather than being
 /// misreported as one of the postures cctui can actually spawn.
-fn permission_mode_from_claude(raw: &str) -> Option<PermissionMode> {
+pub(super) fn permission_mode_from_claude(raw: &str) -> Option<PermissionMode> {
     match raw {
         "bypassPermissions" => Some(PermissionMode::Yolo),
         "auto" | "acceptEdits" => Some(PermissionMode::Auto),
         "default" => Some(PermissionMode::Ask),
         _ => None,
     }
+}
+
+/// The mode the transcript at `path` last reports after `from`, in Claude's words; `plan` is none. Looks at its last 8 MiB only.
+pub(super) fn last_mode(path: &std::path::Path, from: u64) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(8 << 20).max(from);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    tail.rsplit(|b| *b == b'\n').find_map(|line| {
+        let line: Value = serde_json::from_slice(line).ok()?;
+        let mode = line.get("permissionMode")?.as_str()?;
+        permission_mode_from_claude(mode).map(|_| mode.to_owned())
+    })
 }
 
 /// Last-value-wins session state, not a timeline event. A value that does not
@@ -660,7 +693,7 @@ fn attachment_annotation(local_id: &str, line: &Value, out: &mut Vec<AdapterEven
         if let (Some(id), Some(obj)) = (id, payload.as_object_mut()) {
             obj.insert("line_id".to_owned(), Value::String(id.to_owned()));
         }
-        out.push(message(local_id, payload));
+        out.push(message(local_id, with_task_origin(payload, att)));
         return;
     }
     record_ignored(&format!("attachment/{kind}"));
@@ -1160,6 +1193,7 @@ fn compact_summary_text(line: &Value) -> String {
 /// Claude writes this user line when ESC (or ESC ESC) aborts a turn. It also
 /// means the TUI composer likely holds the restored previous prompt.
 const INTERRUPTED_MARKER: &str = "[Request interrupted by user";
+const TASK_ORIGIN: &str = "task-notification";
 
 fn interrupted_marker_payload(text: &str) -> Option<Value> {
     text.trim_start()
@@ -1186,6 +1220,19 @@ fn with_line_id(mut payload: Value, line: &Value) -> Value {
     payload
 }
 
+/// Claude marks beside the text that it wrote a turn itself because a task
+/// ended. The server takes this for a turn of nobody, so only this mark counts.
+fn with_task_origin(mut payload: Value, source: &Value) -> Value {
+    let kind = source.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str);
+    if kind == Some(TASK_ORIGIN)
+        && payload.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("origin".to_owned(), Value::String(TASK_ORIGIN.to_owned()));
+    }
+    payload
+}
+
 fn parse_user(local_id: &str, line: &Value, out: &mut Vec<AdapterEvent>) {
     // User lines can be plain text or carry tool_result blocks.
     let Some(content) = line.get("message").and_then(|m| m.get("content")) else {
@@ -1195,7 +1242,7 @@ fn parse_user(local_id: &str, line: &Value, out: &mut Vec<AdapterEvent>) {
         let payload = interrupted_marker_payload(text).unwrap_or_else(
             || json!({"role": "user", "text": text, "meta": user_text_is_meta(text)}),
         );
-        out.push(message(local_id, with_line_id(payload, line)));
+        out.push(message(local_id, with_task_origin(with_line_id(payload, line), line)));
         return;
     }
     let Some(blocks) = content.as_array() else { return };
@@ -1204,7 +1251,7 @@ fn parse_user(local_id: &str, line: &Value, out: &mut Vec<AdapterEvent>) {
         let payload = interrupted_marker_payload(&joined).unwrap_or_else(
             || json!({"role": "user", "text": joined, "meta": user_text_is_meta(&joined)}),
         );
-        out.push(message(local_id, with_line_id(payload, line)));
+        out.push(message(local_id, with_task_origin(with_line_id(payload, line), line)));
     }
     let blocked = super::auto_mode::blocked_notice(line);
     out.extend(tool_results.into_iter().map(|block| {
@@ -1235,6 +1282,25 @@ pub fn default_projects_root() -> PathBuf {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_session_is_found_again_in_the_folder_it_is_filed_under() {
+        let root = tempfile::tempdir().unwrap();
+        let file = |dir: &str, id: &str, lines: &str| {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join(format!("{id}.jsonl")), lines).unwrap();
+        };
+        let line = |cwd: &str| format!("{{\"type\":\"mode\"}}\n{{\"cwd\":\"{cwd}\"}}\n");
+        file("-home-me-my-app-v2", "a", &line("/home/me/my_app.v2"));
+        file("-home-me-x", "b", &line("/etc"));
+        file("-home-me-x", "c", &(line("/etc") + &line("/home/me/x")));
+        file("-home-me-x", "d", "no json\n");
+        let found = |id: &str| launch_cwd(root.path(), id);
+        assert_eq!(found("a").as_deref(), Some("/home/me/my_app.v2"));
+        assert_eq!(found("b"), None, "a folder that is not its own");
+        assert_eq!(found("c").as_deref(), Some("/home/me/x"));
+        assert_eq!((found("d"), found("e")), (None, None));
+    }
 
     #[test]
     fn encode_cwd_replaces_slash_and_dot() {
@@ -2263,6 +2329,37 @@ mod tests {
     }
 
     #[test]
+    fn only_claudes_own_mark_makes_a_turn_that_of_a_task() {
+        let note = "<task-notification><task-id>b1</task-id></task-notification>";
+        let origin = |line: Value| {
+            let mut out = Vec::new();
+            parse_line("s", &line, &mut out);
+            message_payloads(&out)[0].get("origin").cloned()
+        };
+        let user =
+            |origin: Value| json!({"type":"user","origin":origin,"message":{"content":note}});
+        let queued = |origin: Value| {
+            json!({"type":"attachment",
+                   "attachment":{"type":"queued_command","prompt":note,"origin":origin}})
+        };
+        let task = json!({"kind":"task-notification"});
+        assert_eq!(origin(user(task.clone())), Some(json!("task-notification")));
+        assert_eq!(origin(queued(task.clone())), Some(json!("task-notification")));
+        let blocks = json!({"type":"user","origin":task,
+                            "message":{"content":[{"type":"text","text":note}]}});
+        assert_eq!(origin(blocks), Some(json!("task-notification")));
+        for other in [
+            json!({"kind":"human"}),
+            json!({"kind":"new"}),
+            json!("task-notification"),
+            Value::Null,
+        ] {
+            assert_eq!(origin(user(other.clone())), None, "{other}");
+            assert_eq!(origin(queued(other.clone())), None, "{other}");
+        }
+    }
+
+    #[test]
     fn a_queued_command_attachment_becomes_a_user_event() {
         let mut out = Vec::new();
         parse_line(
@@ -2629,6 +2726,23 @@ mod tests {
                 out[0]
             );
         }
+    }
+
+    #[test]
+    fn the_last_reported_mode_is_the_top_level_one() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let lines = [
+            json!({"type":"permission-mode","permissionMode":"bypassPermissions"}),
+            json!({"type":"user","permissionMode":"default"}),
+            json!({"type":"user","permissionMode":"plan"}),
+            json!({"type":"assistant","message":{"permissionMode":"bypassPermissions"}}),
+        ];
+        let text = lines.map(|l| l.to_string()).join("\n");
+        std::fs::write(tmp.path(), format!("{text}\n{{\"permissionMode\":\"auto")).unwrap();
+        assert_eq!(last_mode(tmp.path(), 0).as_deref(), Some("default"));
+        assert_eq!(last_mode(tmp.path(), 90), None, "nothing new names a mode");
+        std::fs::write(tmp.path(), "").unwrap();
+        assert_eq!(last_mode(tmp.path(), 0), None);
     }
 
     #[test]

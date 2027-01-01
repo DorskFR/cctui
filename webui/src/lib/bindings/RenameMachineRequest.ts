@@ -9,4 +9,8 @@ display_name: string | null,
  * Badge hue override (0-359). `None` clears it (hash fallback).
  * The PATCH replaces both fields, so callers send the full pair.
  */
-hue: number | null, };
+hue: number | null, 
+/**
+ * Keep the machine to itself, or stop doing so. `None` leaves it as it is.
+ */
+isolated?: boolean, };

@@ -98,6 +98,38 @@ describe('ConversationComposer quote toggle', () => {
 	});
 });
 
+describe('ConversationComposer formatting', () => {
+	async function press(box: HTMLTextAreaElement, init: KeyboardEventInit) {
+		const e = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ctrlKey: true, ...init });
+		box.dispatchEvent(e);
+		await settle();
+		return e;
+	}
+	const chords = [
+		['bold', { key: 'b' }, 'a **foo** b'],
+		['italic', { key: 'i' }, 'a _foo_ b'],
+		['strikethrough', { key: 'X', shiftKey: true }, 'a ~~foo~~ b']
+	] as const;
+
+	it.each(chords)('%s: formats the selection, keeps it, and a second press takes it back', async (_name, init, want) => {
+		const box = await render('a foo b');
+		box.setSelectionRange(2, 5);
+		expect((await press(box, init)).defaultPrevented).toBe(true);
+		expect(box.value).toBe(want);
+		expect(selected(box)).toBe('foo');
+		await press(box, init);
+		expect(box.value).toBe('a foo b');
+		expect(selected(box)).toBe('foo');
+	});
+
+	it.each(chords)('%s: leaves the browser its shortcut when nothing is selected', async (_name, init) => {
+		const box = await render('a foo b');
+		box.setSelectionRange(3, 3);
+		expect((await press(box, init)).defaultPrevented).toBe(false);
+		expect(box.value).toBe('a foo b');
+	});
+});
+
 describe('ConversationComposer insert as text', () => {
 	const insert = () =>
 		[...document.querySelectorAll('button')].find((b) => b.textContent?.includes('as text'));

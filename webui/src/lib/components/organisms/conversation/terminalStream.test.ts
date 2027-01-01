@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PtyStream, loadTerminalFont } from './terminalStream.svelte';
 
 const bytes = (s: string) => new TextEncoder().encode(s);
@@ -52,22 +52,24 @@ describe('PtyStream', () => {
 });
 
 describe('loadTerminalFont', () => {
+	// Only the fonts: happy-dom still loads the document it made.
+	const stubFonts = (fonts: unknown) => Object.defineProperty(document, 'fonts', { configurable: true, value: fonts });
+	afterEach(() => Reflect.deleteProperty(document, 'fonts'));
+
 	it('resolves via the cap when the font never loads', async () => {
 		vi.useFakeTimers();
 		const fonts = { load: () => new Promise(() => {}) };
-		vi.stubGlobal('document', { fonts });
+		stubFonts(fonts);
 		const done = vi.fn();
 		void loadTerminalFont('JetBrains Mono', 500).then(done);
 		await vi.advanceTimersByTimeAsync(500);
 		expect(done).toHaveBeenCalled();
 		vi.useRealTimers();
-		vi.unstubAllGlobals();
 	});
 
 	it('resolves rather than throwing when the fonts API rejects', async () => {
 		const fonts = { load: () => Promise.reject(new Error('nope')) };
-		vi.stubGlobal('document', { fonts });
+		stubFonts(fonts);
 		await expect(loadTerminalFont('JetBrains Mono', 500)).resolves.toBeUndefined();
-		vi.unstubAllGlobals();
 	});
 });

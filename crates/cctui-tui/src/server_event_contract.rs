@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::app::Action;
 use crate::app::server_event::to_actions;
 
-const VARIANT_COUNT: usize = 43;
+const VARIANT_COUNT: usize = 45;
 
 fn uuid() -> Uuid {
     Uuid::nil()
@@ -86,6 +86,9 @@ fn user_action() -> UserAction {
         created_at: now(),
         resolved_at: None,
         resolved_by: None,
+        options: Vec::new(),
+        multi: false,
+        undo_until: None,
     }
 }
 
@@ -145,12 +148,14 @@ fn session_samples() -> Vec<ServerEvent> {
             question: "which one?".to_owned(),
             questions: Some(serde_json::json!([{"header": "Pick"}])),
             preamble: Some("before".to_owned()),
+            prompt_id: None,
         },
         ServerEvent::AskResolved { session_id: "s-1".to_owned() },
         ServerEvent::PlanRequest {
             session_id: "s-1".to_owned(),
             plan: "do the thing".to_owned(),
             preamble: None,
+            prompt_id: None,
         },
         ServerEvent::PlanResolved { session_id: "s-1".to_owned() },
         ServerEvent::CommandResult {
@@ -259,6 +264,7 @@ fn fleet_samples() -> Vec<ServerEvent> {
                 transitions: vec![3],
                 exit: true,
                 tools: Some(cctui_proto::guard_step::ToolRules::Watches),
+                calls: Some(cctui_proto::guard_step::GuardCalls::default()),
             },
         },
         ServerEvent::TextDelta {
@@ -280,6 +286,13 @@ fn fleet_samples() -> Vec<ServerEvent> {
             user_id: uuid(),
         },
         ServerEvent::HiddenOwnersChanged { user_id: uuid() },
+        ServerEvent::LendingChanged {
+            user_id: uuid(),
+            app: "demo".into(),
+            machine_id: uuid(),
+            session_id: Some("s-1".into()),
+        },
+        ServerEvent::VoiceCallsChanged { session_id: "s".into() },
         ServerEvent::UserActions { session_id: "s-1".to_owned(), actions: vec![user_action()] },
         ServerEvent::Event {
             event: cctui_proto::api::events::EventRecord {
@@ -336,6 +349,8 @@ fn variant_name(event: &ServerEvent) -> &'static str {
         ServerEvent::RoomMembers { .. } => "room_members",
         ServerEvent::CctuiverseChanged { .. } => "cctuiverse_changed",
         ServerEvent::HiddenOwnersChanged { .. } => "hidden_owners_changed",
+        ServerEvent::LendingChanged { .. } => "lending_changed",
+        ServerEvent::VoiceCallsChanged { .. } => "voice_calls_changed",
         ServerEvent::UserActions { .. } => "user_actions",
         ServerEvent::SessionOutcome { .. } => "session_outcome",
         ServerEvent::Notification { .. } => "notification",

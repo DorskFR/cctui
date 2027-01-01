@@ -152,6 +152,12 @@ pub async fn detach_child<S: SessionsContext>(
     if !own {
         return Err(AppError::not_found("no such child of this session"));
     }
+    cctui_server_kernel::isolation::refuse_apart_sessions(
+        state.pool(),
+        &parent.session_id,
+        &[child.to_owned()],
+    )
+    .await?;
     detach(&state, child, Actor::Agent(parent.session_id)).await?;
     Ok(Json(serde_json::json!({ "detached": child })))
 }

@@ -160,6 +160,12 @@ struct WatchState {
     stopped_at: Option<Instant>,
 }
 
+impl WatchState {
+    const fn at_prompt(&self) -> bool {
+        matches!(self.blocked_kind, Some(BlockKind::Ask | BlockKind::Plan | BlockKind::Permission))
+    }
+}
+
 struct Watch {
     state: WatchState,
     registered_at: Instant,
@@ -386,11 +392,7 @@ fn humanize_tokens(n: u64) -> String {
 
 fn queued_behind(state: &WatchState) -> Option<&'static str> {
     state.awaiting_prompt.as_ref()?;
-    let asks = state.prompt_open
-        || matches!(
-            state.blocked_kind,
-            Some(BlockKind::Ask | BlockKind::Plan | BlockKind::Permission)
-        );
+    let asks = state.prompt_open || state.at_prompt();
     Some(if asks {
         "a prompt the child has open: it goes on once that is answered, a question only by the user"
     } else {
@@ -931,8 +933,12 @@ const fn clear_text_tail(w: &mut Watch) {
 }
 
 fn set_blocked(w: &mut Watch, kind: BlockKind, reason: String) {
-    w.state.blocked = Some(reason);
-    w.state.blocked_kind = Some(kind);
+    // Claude Code's own "blocked" follows the prompt it stands at in the same
+    // poll; taking it over would hide from the parent that a prompt is open.
+    if kind != BlockKind::Status || !w.state.at_prompt() {
+        w.state.blocked = Some(reason);
+        w.state.blocked_kind = Some(kind);
+    }
     w.state.done_since = None;
     // A pending prompt makes the text before it a preamble, not an answer; a
     // self-reported block leaves the answer standing.
@@ -1189,6 +1195,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            chosen_mode: None,
             children: Vec::new(),
         }
     }
@@ -1565,6 +1572,7 @@ mod tests {
             question: "which database?".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         });
         assert!(
             matches!(asked.snapshot().unwrap().assess(later()), Assessment::Running(_)),
@@ -1806,6 +1814,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            chosen_mode: None,
             children: Vec::new(),
         });
         let out = finished(&h).expect("a blocked child with an answer has finished its turn");
@@ -1887,6 +1896,7 @@ mod tests {
             question: "Which database should the migration target?".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         });
         watch.observe(&status("child-1", None, Some("done"), Some("success")));
         let snap = h.snapshot().unwrap();
@@ -1910,6 +1920,7 @@ mod tests {
             question: "x".repeat(500),
             questions: None,
             preamble: None,
+            prompt_id: None,
         });
         let line = running_line(&h);
         assert!(line.contains('…'), "{line}");
@@ -1925,6 +1936,7 @@ mod tests {
             local_id: "child-1".into(),
             plan: "1. do the thing".into(),
             preamble: None,
+            prompt_id: None,
         });
         assert!(running_line(&h).contains("plan pending approval"));
         watch.observe(&AdapterEvent::PlanResolved { local_id: "child-1".into() });
@@ -1946,6 +1958,35 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_status_behind_an_open_prompt_leaves_the_prompt_standing() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register("child-1");
+        watch.observe(&started("child-1", None));
+        watch.observe(&AdapterEvent::PermissionRequest {
+            local_id: "child-1".into(),
+            request_id: "req-1".into(),
+            tool: "Folder to trust".into(),
+            input: json!(null),
+            options: Vec::new(),
+        });
+        watch.observe(&status("child-1", Some("blocked"), Some("blocked"), None));
+        assert_eq!(
+            h.snapshot().unwrap().pending_prompt(),
+            Some("permission: Folder to trust"),
+            "the parent still sees which prompt is open"
+        );
+        watch.observe(&AdapterEvent::PermissionResolved {
+            local_id: "child-1".into(),
+            request_id: "req-1".into(),
+        });
+        assert!(h.snapshot().unwrap().blocked.is_none());
+
+        watch.observe(&status("child-1", Some("blocked"), Some("blocked"), None));
+        let snap = h.snapshot().unwrap();
+        assert!(snap.blocked.is_some() && snap.pending_prompt().is_none());
+    }
+
+    #[test]
     fn a_resolution_only_clears_a_block_of_its_own_kind() {
         let watch = Arc::new(ChildWatch::default());
         let h = watch.register("child-1");
@@ -1955,6 +1996,7 @@ mod tests {
             question: "pick one".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         });
         watch.observe(&AdapterEvent::PermissionResolved {
             local_id: "child-1".into(),
@@ -1977,6 +2019,7 @@ mod tests {
             question: "pick one".into(),
             questions: None,
             preamble: None,
+            prompt_id: None,
         });
         watch.observe(&status("child-1", None, Some("done"), Some("success")));
         watch.observe(&AdapterEvent::AskResolved { local_id: "child-1".into() });

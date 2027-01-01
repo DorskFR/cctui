@@ -186,6 +186,7 @@ fn record(harness: &str, outcome: String) {
 /// ACP session after `initialize`, the periodic version refresh. Only a
 /// change bumps the report revision.
 pub fn record_version(harness: &str, version: HarnessVersion) {
+    let codex = harness == HARNESS_CODEX;
     let recheck = with_state(|s| {
         let recheck = local_network_recheck_due(harness, s.versions.get(harness), &version);
         s.record_version(harness, version).then_some(recheck)
@@ -196,18 +197,18 @@ pub fn record_version(harness: &str, version: HarnessVersion) {
         && cfg!(target_os = "macos")
         && let Ok(rt) = tokio::runtime::Handle::try_current()
     {
-        rt.spawn(crate::doctor::recheck_local_network());
+        rt.spawn(crate::doctor::recheck_local_network(codex));
     }
 }
 
 /// macOS keys claude's Local Network rule on its Mach-O UUID, which every
-/// new claude CLI changes.
+/// new claude CLI changes, and may judge a new codex anew.
 fn local_network_recheck_due(
     harness: &str,
     previous: Option<&HarnessVersion>,
     next: &HarnessVersion,
 ) -> bool {
-    harness == HARNESS_CLAUDE_CODE
+    matches!(harness, HARNESS_CLAUDE_CODE | HARNESS_CODEX)
         && next.cli.is_some()
         && previous.is_some_and(|p| p.cli.is_some() && p.cli != next.cli)
 }
@@ -841,7 +842,8 @@ esac
             "the first sighting is not a change"
         );
         assert!(!local_network_recheck_due(HARNESS_CLAUDE_CODE, Some(&old), &v(None, None)));
-        assert!(!local_network_recheck_due(HARNESS_CODEX, Some(&old), &updated));
+        assert!(local_network_recheck_due(HARNESS_CODEX, Some(&old), &updated));
+        assert!(!local_network_recheck_due("opencode", Some(&old), &updated));
     }
 
     /// The heartbeat carries `report()` on every ping; the revision is what

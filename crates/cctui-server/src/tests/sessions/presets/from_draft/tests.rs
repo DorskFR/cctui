@@ -19,6 +19,7 @@ async fn seed_draft(state: &AppState, machine: uuid::Uuid) -> (String, Option<St
         name: "brief.md".into(),
         bytes: b"# brief".to_vec().into(),
         content_type: Some("text/markdown".into()),
+        stored: None,
     };
     let draft = cctui_server_sessions::routes::spawn::store_spawn_row(
         state,

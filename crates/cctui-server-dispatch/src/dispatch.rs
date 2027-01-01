@@ -8,7 +8,7 @@ use cctui_proto::api::{ApiError, DispatchRequest, DispatchResponse};
 use cctui_server_kernel::accounts_types::{AccountResolutionContext, MintContext, ProviderRow};
 use cctui_server_kernel::auth::{AuthContext, Scope, machine_token, mint_secret, sha256_hex};
 use cctui_server_kernel::key_authority::{DispatchIssuer, Grant, ServerIssuer};
-use cctui_server_kernel::store::spawn_capabilities;
+use cctui_server_kernel::store::{chosen_mode, spawn_capabilities};
 use tracing::Instrument;
 
 /// What a dispatch notice reports; the host routes each event its own way.
@@ -19,6 +19,8 @@ pub enum DispatchEvent {
     Failed,
     /// The caller's URL never took the result of a run.
     CallbackLost,
+    /// The caller's URL is one the server may not post to.
+    CallbackRefused,
 }
 
 /// Optional host notification; the full host retains its configured delivery.
@@ -1189,6 +1191,11 @@ pub async fn persist_spawn_capability(
     if cap.max_permission_mode.is_none() {
         cap.max_permission_mode = Some(dispatch_ceiling(forwarded_payload));
     }
+    if let Some(mode) = named_mode(forwarded_payload)
+        && let Err(e) = chosen_mode::keep(state.dispatch_pool(), session_id, mode).await
+    {
+        tracing::error!(session = %session_id, error = %e, "the worker's chosen mode was not kept");
+    }
     if policy_bound {
         cap.max_children = Some(0);
     }
@@ -1220,11 +1227,14 @@ pub async fn persist_spawn_capability(
 /// that want a stricter tree set `spawn_capability.max_permission_mode`.
 #[must_use]
 pub fn dispatch_ceiling(payload: &serde_json::Value) -> cctui_proto::adapter::PermissionMode {
+    named_mode(payload).unwrap_or(cctui_proto::adapter::PermissionMode::Yolo)
+}
+
+fn named_mode(payload: &serde_json::Value) -> Option<cctui_proto::adapter::PermissionMode> {
     payload
         .get("permission_mode")
         .and_then(serde_json::Value::as_str)
         .and_then(cctui_proto::adapter::PermissionMode::from_session_label)
-        .unwrap_or(cctui_proto::adapter::PermissionMode::Yolo)
 }
 
 /// Forward the prepared dispatch, persist the returned handle and map a
@@ -1381,8 +1391,8 @@ pub struct Pending<'a> {
     pub dedup_key: Option<&'a str>,
 }
 
-/// Record a dispatch about to be sent, dropping pending rows no dispatcher
-/// answered within a day.
+/// Record a dispatch about to be sent. One never answered is settled by
+/// [`crate::unanswered::sweep`].
 #[tracing::instrument(
     target = "otel",
     skip_all,
@@ -1393,9 +1403,7 @@ pub async fn track_pending(
     p: &Pending<'_>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "WITH stale AS ( \
-           DELETE FROM dispatch_pending WHERE created_at < now() - interval '1 day') \
-         INSERT INTO dispatch_pending \
+        "INSERT INTO dispatch_pending \
            (request_id, session_id, dispatcher_name, dispatcher_id, dedup_key) \
          VALUES ($1, $2, $3, $4, $5)",
     )
@@ -1500,8 +1508,9 @@ pub async fn reconcile_unconfirmed(
         records::delete(&mut *tx, sid).await?;
     } else {
         let advanced = sqlx::query(
-            "UPDATE dispatch_records SET outcome = $2, detail = $3 \
-             WHERE session_id = $1 AND outcome = 'pending'",
+            // `failed` beside a pending row: reported lost, and answered after all.
+            "UPDATE dispatch_records SET outcome = $2, detail = $3, end_reason = NULL \
+             WHERE session_id = $1 AND outcome IN ('pending', 'failed')",
         )
         .bind(sid)
         .bind(if refused.is_some() { "refused" } else { "forwarded" })
@@ -1511,7 +1520,7 @@ pub async fn reconcile_unconfirmed(
         .rows_affected()
             > 0;
         if advanced && refused.is_none() {
-            records::set_queued(&mut *tx, sid, status == "queued").await?;
+            records::set_queued(&mut *tx, sid, status == "queued", None).await?;
             if let Some(exposure) = exposure {
                 records::set_exposure(&mut *tx, sid, *exposure).await?;
             }
@@ -1928,7 +1937,7 @@ async fn forward_recorded(
             let forwarded =
                 match records::set_outcome(state.dispatch_pool(), sid, "forwarded", None).await {
                     Ok(()) if r.status == "queued" => {
-                        records::set_queued(state.dispatch_pool(), sid, true).await.map(drop)
+                        records::set_queued(state.dispatch_pool(), sid, true, None).await.map(drop)
                     }
                     other => other,
                 };

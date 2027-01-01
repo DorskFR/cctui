@@ -99,7 +99,7 @@ fn register_settings(r: Routes) -> Routes {
         "/settings",
         put(cctui_server_sessions::routes::settings::put_settings::<crate::state::AppState>),
         Authn::Bearer,
-        Authz::Write,
+        super::SETTINGS_WRITE,
     )
     .add(
         &[GET],

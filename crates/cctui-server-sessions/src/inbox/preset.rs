@@ -1,6 +1,7 @@
 use axum::Json;
 use cctui_proto::api::presets::OnStale;
 use cctui_proto::api::{DispatchRequest, SpawnRequest};
+use cctui_server_kernel::store::chosen_mode;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -18,6 +19,8 @@ pub const WRITER_GONE: &str =
     "the key that saved this preset no longer exists; save the preset again to run it";
 pub const NO_SPAWN: &str = "this preset's scopes do not include spawn";
 pub const RESAVED: &str = "the preset was saved again while its run started";
+/// In a run's payload: the limits of the session that asked for it.
+pub const LIMITS: &str = "limits";
 const RELOADS: u8 = 3;
 
 pub type RunAs = Result<crate::auth::AuthContext, &'static str>;
@@ -201,6 +204,7 @@ struct SessionPreset {
     #[sqlx(flatten)]
     preset: Preset,
     launched_model: Option<String>,
+    chosen_mode: Option<String>,
 }
 
 const FROM_SESSION_SQL: &str = concat!(
@@ -226,7 +230,9 @@ const FROM_SESSION_SQL: &str = concat!(
                 NULL::text AS sealed_env, NULL::text AS sealed_prompt, '{}'::jsonb AS template, \
                 NULL::uuid AS writer_key_id, NULL::text[] AS writer_scopes, ",
     crate::followup::launched_model_sql!(),
-    " AS launched_model \
+    " AS launched_model, ",
+    cctui_server_kernel::chosen_mode_sql!("s"),
+    " AS chosen_mode \
      FROM sessions s \
      LEFT JOIN machines m ON m.id = s.machine_uuid \
           AND m.revoked_at IS NULL AND m.deleted_at IS NULL \
@@ -241,17 +247,16 @@ pub async fn from_session(
 ) -> sqlx::Result<Option<Preset>> {
     let found: Option<SessionPreset> =
         sqlx::query_as(FROM_SESSION_SQL).bind(session_id).bind(owner).fetch_optional(pool).await?;
-    Ok(found.map(|SessionPreset { preset: mut target, launched_model }| {
+    Ok(found.map(|SessionPreset { preset: mut target, launched_model, chosen_mode }| {
         target.model = cctui_proto::api::auto_followup::followup_model(
             target.model.as_deref(),
             launched_model.as_deref(),
         );
-        target.permission_mode = target
-            .permission_mode
-            .as_deref()
-            .and_then(cctui_proto::adapter::PermissionMode::from_session_label)
-            .and_then(|mode| serde_json::to_value(mode).ok())
-            .and_then(|v| v.as_str().map(ToOwned::to_owned));
+        target.permission_mode = cctui_proto::adapter::PermissionMode::to_give(
+            chosen_mode.as_deref(),
+            target.permission_mode.as_deref(),
+        )
+        .map(|mode| chosen_mode::label(mode).to_owned());
         // Bound to one member, it could not switch once that is used up.
         if target.pool_name.is_some() {
             target.account_name = None;
@@ -585,6 +590,25 @@ async fn take_over(
     Ok(())
 }
 
+/// What the run of a session may spend and start, when one asked for it. A
+/// payload may come from outside, the reservation of its event cannot.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn limits_of_starter(
+    pool: &PgPool,
+    batch_id: Uuid,
+) -> sqlx::Result<Option<cctui_proto::api::SpawnCapability>> {
+    let limits: Option<sqlx::types::Json<_>> = sqlx::query_scalar(
+        "SELECT e.payload->$2 FROM inbox_events e \
+           JOIN spawn_tree_grants g ON g.child_id = e.id::text \
+          WHERE e.batch_id = $1 AND e.payload ? $2 ORDER BY e.seq LIMIT 1",
+    )
+    .bind(batch_id)
+    .bind(LIMITS)
+    .fetch_optional(pool)
+    .await?;
+    Ok(limits.map(|limits| limits.0))
+}
+
 /// A parent that no longer exists degrades to a plain spawn prompt.
 pub async fn spawn_prompt(
     pool: &PgPool,
@@ -605,11 +629,13 @@ pub fn brief_upload(
     let encoded = cctui_proto::adapter::BootstrapFile {
         name: crate::brief::BRIEF_FILE_NAME.to_owned(),
         content_b64: base64::engine::general_purpose::STANDARD.encode(file.as_bytes()),
+        blob: None,
     };
     let raw = crate::uploads::RawUpload {
         name: crate::brief::BRIEF_FILE_NAME.to_owned(),
         bytes: file.into(),
         content_type: Some("text/markdown".to_owned()),
+        stored: None,
     };
     (encoded, raw)
 }
@@ -663,11 +689,13 @@ fn uploads(files: Vec<PayloadFile>) -> Files {
             let encoded = cctui_proto::adapter::BootstrapFile {
                 name: file.name.clone(),
                 content_b64: base64::engine::general_purpose::STANDARD.encode(&file.bytes),
+                blob: None,
             };
             let raw = crate::uploads::RawUpload {
                 name: file.name,
                 bytes: file.bytes.into(),
                 content_type: Some("application/json".to_owned()),
+                stored: None,
             };
             (encoded, raw)
         })
@@ -745,6 +773,9 @@ async fn spawn<S: SessionsContext>(
         return Ok(Outcome::Dead(MACHINE_GONE.to_owned()));
     };
     take_over(state.pool(), preset, plan, events, &mut req).await?;
+    if let Some(limits) = limits_of_starter(state.pool(), batch_id).await? {
+        req.spawn_capability = Some(limits);
+    }
     req.env = match run_env(preset, crate::crypto::vault_key) {
         Ok(env) => env,
         Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),
@@ -769,15 +800,24 @@ async fn spawn<S: SessionsContext>(
         Ok(ctx) => ctx,
         Err(reason) => return Ok(Outcome::Dead(reason.to_owned())),
     };
+    if matches!(plan, Plan::Followup { .. }) && !super::claim::batch_followup_is_fresh(events) {
+        return Ok(Outcome::Dead(super::claim::OVERDUE.into()));
+    }
     let op = match begin_followup(state.pool(), preset, plan, batch_id, &ask).await? {
         Ok(op) => op,
         Err(outcome) => return Ok(outcome),
     };
     crate::preset_runs::remember(state.pool(), batch_id, preset.id, &preset.name).await;
-    let sent =
-        crate::routes::spawn::try_dispatch_spawn_as(state, &ctx, req, files, raw_files, batch_id)
-            .await;
-    let (outcome, launched) = match sent {
+    let sent = crate::routes::spawn::try_dispatch_spawn_as(
+        state,
+        &ctx,
+        req,
+        files,
+        raw_files,
+        crate::routes::spawn::Ids::patient(batch_id),
+    )
+    .await;
+    let (outcome, launched) = match crate::routes::spawn::or_sent(sent) {
         Ok((_, Json(launched))) => {
             set_spawn(state.pool(), lane.id, Some(batch_id)).await?;
             let session_id =
@@ -851,7 +891,7 @@ async fn track_followup<S: SessionsContext>(
             crate::followup_op::watch(state, op);
             Ok(())
         }
-        (Outcome::Retry(error) | Outcome::Dead(error), None) => {
+        (Outcome::Retry(error) | Outcome::Wait(error) | Outcome::Dead(error), None) => {
             crate::followup_op::fail(state, op, error).await.map(|_| ())
         }
         (Outcome::Delivered { .. } | Outcome::Sent { .. } | Outcome::Skip, None) => {
@@ -886,6 +926,11 @@ async fn dispatch<S: SessionsContext>(
     };
     let mut req = dispatch_request(preset, dispatcher, batch_id, &instruction(preset, &text), &env);
     req.label_ids = run_labels(state, preset, events).await;
+    match limits_of_starter(state.pool(), batch_id).await {
+        Ok(Some(limits)) => req.payload["spawn_capability"] = serde_json::json!(limits),
+        Ok(None) => {}
+        Err(e) => return Outcome::Retry(e.to_string()),
+    }
     crate::preset_runs::remember(state.pool(), batch_id, preset.id, &preset.name).await;
     match state.execute_preset_dispatch(&ctx, req).await {
         Ok((_, Json(done))) => {

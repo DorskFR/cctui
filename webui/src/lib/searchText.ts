@@ -28,8 +28,9 @@ const ENTITIES: Record<string, string> = {
 export function markdownToSearchText(src: string): string {
 	const text = renderMarkdown(src, { sessionId: '-' })
 		.replace(/<button\b[\s\S]*?<\/button>/g, '')
+		.replace(/<span class="md-mark md-box"[^>]*>[^<]*<\/span>/g, '')
 		.replace(/<\/t[dh]>/g, ' ')
-		.replace(/<br \/>|<\/?(?:table|tr|div|pre)\b[^>]*>/g, '\n')
+		.replace(/<br \/>|<\/?(?:table|tr|div|pre|blockquote|ul|ol|li|hr)\b[^>]*>/g, '\n')
 		.replace(/<[^>]*>/g, '')
 		.replace(/&(?:amp|lt|gt|quot|#39|#x27);/g, (e) => ENTITIES[e] ?? e);
 	return foldSearchText(text);

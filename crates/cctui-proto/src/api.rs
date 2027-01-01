@@ -54,6 +54,7 @@ pub mod usage_history;
 pub mod version;
 pub mod waiting;
 pub mod webhooks;
+pub mod worker_jobs;
 
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -117,6 +118,9 @@ pub struct SpawnCapability {
     /// The gateway holds it to this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
+    /// Another session wrote this one's prompt, though it is no child of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_agent: bool,
 }
 
 impl SpawnCapability {
@@ -128,6 +132,19 @@ impl SpawnCapability {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.adapters.is_empty()
+    }
+
+    /// No children at all, as a decision: unlike an empty capability it is never
+    /// replaced by the default.
+    #[must_use]
+    pub fn none() -> Self {
+        Self { max_children: Some(0), max_depth: Some(0), ..Self::default() }
+    }
+
+    /// Whether this is [`Self::none`], whatever else was filled in since.
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        self.is_empty() && matches!(self.max_children, Some(0))
     }
 
     /// Default for an interactive machine spawn that names no capability: no
@@ -151,6 +168,7 @@ impl SpawnCapability {
             max_tree_budget_usd: None,
             tree_root: None,
             budget_usd: None,
+            by_agent: false,
         }
     }
 
@@ -190,6 +208,7 @@ impl SpawnCapability {
             max_tree_budget_usd: self.max_tree_budget_usd,
             tree_root: Some(self.tree_root.clone().unwrap_or_else(|| self_id.to_owned())),
             budget_usd: child_budget,
+            by_agent: self.by_agent,
         }
     }
 }
@@ -409,6 +428,9 @@ pub struct GatewayEnvResponse {
     /// or from a server that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<crate::adapter::PermissionMode>,
+    /// The mode chosen for the session in cctui; `None` when nobody recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_mode: Option<crate::adapter::PermissionMode>,
     /// The model the session last reported, as its agent names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -469,6 +491,18 @@ pub struct SessionPlugin {
     /// agent's environment. Names are validated on both ends.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub env: std::collections::BTreeMap<String, String>,
+    /// The tool of an app that can be lent to the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<SessionTool>,
+}
+
+/// A tool server the machine starts for a session. The program is the one of the plugin's own
+/// app: it is looked for only in the app's folders, never by a path from here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTool {
+    /// The app's name, which its folder has.
+    pub name: String,
+    pub args: Vec<String>,
 }
 
 /// Response for `GET /api/v1/daemon/sessions/{id}/token-valid?hash=<sha256hex>`.
@@ -623,6 +657,9 @@ pub struct SessionListItem {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// The mode cctui goes on in and starts others in, when it is not `permission_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_to_give: Option<String>,
     #[serde(default)]
     pub auto_approve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -737,6 +774,9 @@ pub struct SessionListItem {
     /// A person allowed this session to answer its children's permission prompts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answers_children: bool,
+    /// The workflow guard refuses the same call of this session again and again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_stuck: Option<crate::guard_step::GuardAgain>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -771,6 +811,13 @@ pub struct SessionKeepaliveRequest {
 
 pub const USER_ACTION_LIMIT: usize = 50;
 pub const USER_ACTION_TITLE_MAX: usize = 120;
+/// Choices on one item: with one there is nothing to choose, more belong on a page.
+pub const USER_ACTION_OPTIONS: std::ops::RangeInclusive<usize> = 2..=4;
+pub const USER_ACTION_OPTION_LABEL_MAX: usize = 60;
+pub const USER_ACTION_OPTION_DESCRIPTION_MAX: usize = 160;
+pub const USER_ACTION_ANSWER_MAX: usize = 4000;
+/// How long an answer can be taken back before it goes to the agent.
+pub const USER_ACTION_UNDO_SECS: i64 = 6;
 
 /// What the agent needs from the user.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -869,6 +916,46 @@ impl UserActionResolver {
     }
 }
 
+/// One choice of an item: a tap on it is the answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct UserActionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The agent's own pick; one item has at most one, unless several may be chosen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+    pub recommended: bool,
+}
+
+/// Body for `POST /api/v1/sessions/{id}/user-actions/{aid}/answer`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct AnswerUserActionRequest {
+    /// Positions of the chosen options. Empty for an answer in own words.
+    #[serde(default)]
+    pub picks: Vec<usize>,
+    /// Own words, or a note to the chosen options.
+    #[serde(default)]
+    #[cfg_attr(test, ts(optional))]
+    pub text: Option<String>,
+}
+
+/// What became of an answer, or of taking one back.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct UserActionAnswered {
+    #[serde(flatten)]
+    pub list: UserActionList,
+    /// False when somebody settled the item first, or when the answer to take
+    /// back had already gone to the agent.
+    pub applied: bool,
+    /// Whether the agent gets it as a message. An ended session does not: the
+    /// answer stays on its list.
+    pub sent: bool,
+}
+
 /// One thing the agent is waiting on from the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
@@ -888,6 +975,17 @@ pub struct UserAction {
     pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_by: Option<UserActionResolver>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<UserActionOption>>"))]
+    pub options: Vec<UserActionOption>,
+    /// Several options may be chosen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+    pub multi: bool,
+    /// The answer goes to the agent then, and can be taken back until it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub undo_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A session's whole list. Every mutation returns it, so the caller — model or
@@ -916,7 +1014,7 @@ pub struct UserActionResult {
 }
 
 /// Body for `POST /api/v1/daemon/sessions/{id}/user-actions`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct AddUserActionRequest {
     pub title: String,
@@ -926,6 +1024,12 @@ pub struct AddUserActionRequest {
     pub kind: UserActionKind,
     #[serde(default)]
     pub blocking: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<Vec<UserActionOption>>"))]
+    pub options: Vec<UserActionOption>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(test, ts(optional, as = "Option<bool>"))]
+    pub multi: bool,
 }
 
 /// Body for `POST /api/v1/daemon/sessions/{id}/user-actions/tick`.
@@ -1205,6 +1309,9 @@ pub struct MessageRequest {
     /// Client-minted `UUIDv7` echoed on every event of the turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<uuid::Uuid>,
+    /// The person typed or dictated all of it: nothing was pasted or put in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed: bool,
     /// RFC3339, at most 30 days ahead; the request is queued and returns 202.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver_at: Option<String>,
@@ -1460,6 +1567,18 @@ pub struct BatchArchiveResponse {
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct SessionThreadResponse {
     pub sessions: Vec<ThreadSession>,
+}
+
+/// An app of the caller's that can be lent on a machine, and the session that has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(TS), ts(export))]
+pub struct LentApp {
+    /// The id of its plugin.
+    pub app: String,
+    pub machine_id: uuid::Uuid,
+    pub session_id: Option<String>,
+    /// `false`: it is set up there but doesn't answer now, so it can't be lent.
+    pub runs: bool,
 }
 
 /// User/assistant transcript as markdown, oldest turns elided past the caps.

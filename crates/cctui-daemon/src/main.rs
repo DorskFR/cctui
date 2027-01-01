@@ -73,7 +73,8 @@ enum Cmd {
     AskHook {
         /// Hook phase: `pre` (question appeared), `post` (answered), or `perm`
         /// (a tool-permission `PreToolUse` hook that blocks and long-polls the
-        /// daemon for an allow/deny decision).
+        /// daemon for an allow/deny decision), or `perm-ask` (the same for a
+        /// `PermissionRequest` hook, while the dialog is on the screen).
         #[arg(long)]
         event: String,
         /// Daemon socket to deliver to.
@@ -481,8 +482,13 @@ fn run_preview(cmd: PreviewCmd) -> anyhow::Result<()> {
 }
 
 fn selfcheck() {
+    let provider = rustls::crypto::CryptoProvider::get_default().expect("a crypto provider");
     let roots = rustls::RootCertStore::empty();
-    let _ = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let _ = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("a usable crypto provider")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     println!("ok");
 }
 

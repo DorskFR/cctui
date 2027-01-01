@@ -89,6 +89,9 @@ pub fn delivery_text(
 }
 
 pub const KIND: &str = "scheduled_message";
+/// The `origin` of an answer to an item of the "needs you" list. It waits for
+/// seconds only, so that it can be taken back, and reads as any other message.
+pub const ANSWER: &str = "user_action";
 
 #[derive(sqlx::FromRow)]
 pub struct ClaimedRow {
@@ -104,6 +107,7 @@ pub struct ClaimedRow {
     pub session_status: Option<String>,
     pub session_tempo: Option<String>,
     pub claim_token: uuid::Uuid,
+    pub origin: Option<String>,
 }
 
 impl ClaimedRow {
@@ -117,7 +121,7 @@ const CLAIMED_SQL: &str = "\
     SELECT e.id, substr(l.key, 9) AS session_id, e.body, e.sealed_body, \
            e.payload->'ask_picks' AS ask_picks, e.attempts, e.batch_id AS turn_id, e.user_id, \
            e.not_before AS deliver_at, s.status AS session_status, s.tempo AS session_tempo, \
-           e.claim_token \
+           e.claim_token, e.payload->>'origin' AS origin \
     FROM inbox_events e \
     JOIN inbox_lanes l ON l.id = e.lane_id \
     LEFT JOIN sessions s ON s.id = l.session_id \
@@ -138,7 +142,7 @@ const CLAIM_ONE_SQL: &str = "\
     SELECT c.id, $2::text AS session_id, c.body, c.sealed_body, \
            c.payload->'ask_picks' AS ask_picks, c.attempts, c.batch_id AS turn_id, c.user_id, \
            c.not_before AS deliver_at, s.status AS session_status, s.tempo AS session_tempo, \
-           c.claim_token \
+           c.claim_token, c.payload->>'origin' AS origin \
     FROM claimed c LEFT JOIN sessions s ON s.id = c.lane_session";
 
 /// The scheduled message a lane worker just claimed, when it is the whole batch.
@@ -225,8 +229,17 @@ pub async fn deliver<S: SessionsContext>(
     mut row: ClaimedRow,
     caller: Option<&crate::auth::AuthContext>,
 ) -> Outcome {
+    let settled = match crate::schedule_tool::proposals::settle(state, &row).await {
+        Ok(settled) => settled,
+        Err(e) => return Outcome::RetryKept(e),
+    };
     if let Some(reason) = undeliverable_reason(row.session_status.as_deref()) {
-        return Outcome::Dead(reason.to_owned());
+        return match settled.filter(|settled| settled.approved) {
+            None => Outcome::Dead(reason.to_owned()),
+            // It may be read yet, when the session's machine comes back.
+            Some(settled) if settled.now => Outcome::Skip,
+            Some(_) => Outcome::Delivered { session_id: row.session_id, delivered_as: "applied" },
+        };
     }
     match crate::followup_op::in_progress(state.pool(), &row.session_id).await {
         Ok(false) => {}
@@ -236,6 +249,10 @@ pub async fn deliver<S: SessionsContext>(
     let text = match delivery_text(&row, crate::crypto::vault_key) {
         Ok(text) => text,
         Err(reason) => return Outcome::Dead(reason.to_owned()),
+    };
+    let text = match settled {
+        Some(settled) => format!("{text}\n\n{}", settled.text),
+        None => text,
     };
     let ask_picks: Option<Vec<Vec<usize>>> =
         row.ask_picks.take().and_then(|v| serde_json::from_value(v).ok());
@@ -255,7 +272,9 @@ pub async fn deliver<S: SessionsContext>(
         crate::inbox::verdict::dispatch(state, &row.session_id, row.held(), reply).await;
     match dispatch {
         Ok(()) => {
-            if let Err(e) = record_turn(state.pool(), &row).await {
+            if row.origin.as_deref() != Some(ANSWER)
+                && let Err(e) = record_turn(state.pool(), &row).await
+            {
                 tracing::warn!(event_id = %row.id, "scheduled turn not recorded: {e}");
             }
             Outcome::Sent { session_id: row.session_id, command_id }
@@ -438,7 +457,7 @@ pub async fn settle(
             claim::mark_dead(pool, held, &reason).await?;
             Err(reason)
         }
-        Outcome::Retry(err) | Outcome::RetryKept(err) => {
+        Outcome::Retry(err) | Outcome::RetryKept(err) | Outcome::Wait(err) => {
             if let Some(Retry::Dead { attempts }) =
                 claim::record_ambiguous_failure(pool, held, &err).await?
             {
