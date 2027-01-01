@@ -864,7 +864,8 @@ impl AcpSession {
             }
         }
         if let Some(guard) = &self.guard
-            && let super::guard::Verdict::Reject(reason) = guard.check(&tool_call).await
+            && let super::guard::Verdict::Reject(reason) =
+                guard.check(&tool_call, &self.params.cwd).await
         {
             self.guard_reject(local_id, &tool_call, &options, reply, &reason).await;
             return;

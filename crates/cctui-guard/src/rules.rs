@@ -1,6 +1,8 @@
 //! Rule evaluation: Bash segment splitting, git-flag normalization, and the
 //! allow/disallow keyword matcher.
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 mod substitution;
@@ -746,15 +748,61 @@ pub(crate) fn target_path(tool_input: &Value) -> Option<&str> {
     ["file_path", "notebook_path"].iter().find_map(|key| tool_input.get(key)?.as_str())
 }
 
+/// Every file a tool is about. Codex edits them with one patch, which names each on a line of its
+/// own; what the patch writes into a file begins with another sign.
+fn target_paths<'a>(tool: &str, tool_input: &'a Value) -> Vec<&'a str> {
+    const NAMES: [&str; 4] =
+        ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "];
+    // OpenCode's is the last one.
+    const KEYS: [&str; 4] = ["command", "input", "patch", "patchText"];
+    if tool != "apply_patch" {
+        return target_path(tool_input).into_iter().collect();
+    }
+    let under_a_key = KEYS.iter().filter_map(|key| tool_input.get(key)?.as_str());
+    let patches = tool_input.as_str().into_iter().chain(under_a_key);
+    let named = |line: &'a str| NAMES.iter().find_map(|name| line.trim().strip_prefix(name));
+    patches.flat_map(str::lines).filter_map(named).map(str::trim).collect()
+}
+
+/// Why a call is refused for a file it names, under any of that file's names. `from` is the folder
+/// the harness runs in.
+pub(crate) fn forbidden_file(
+    tool: &str,
+    tool_input: &Value,
+    from: Option<&Path>,
+    disallowed: &[String],
+) -> Option<String> {
+    let paths: Vec<&String> =
+        disallowed.iter().filter(|kw| *kw != "*" && kw.contains('/')).collect();
+    if paths.is_empty() || tool.starts_with("mcp__") {
+        return None;
+    }
+    let files = target_paths(tool, tool_input);
+    if files.is_empty() && tool == "apply_patch" {
+        return Some(format!(
+            "no file name can be read in this patch, and '{}' is disallowed in this step: name \
+             each file on a line like '*** Update File: PATH'",
+            paths[0]
+        ));
+    }
+    files
+        .into_iter()
+        .flat_map(|path| std::iter::once(path.to_owned()).chain(other_names(path, from)))
+        .find_map(|name| {
+            let call = format!("{tool} {name}");
+            paths.iter().find(|kw| phrase_matches(&call, kw))
+        })
+        .map(|kw| format!("'{kw}' is disallowed in this step"))
+}
+
 /// The other names of the file at `path`: without its `.` and `..`, and behind its links. The part
 /// that doesn't exist yet is kept as it is written.
-fn other_names(path: &str) -> Vec<String> {
-    use std::path::{Component, Path, PathBuf};
+fn other_names(path: &str, from: Option<&Path>) -> Vec<String> {
+    use std::path::{Component, PathBuf};
     fn real(path: &Path) -> Option<PathBuf> {
         path.canonicalize().ok().or_else(|| Some(real(path.parent()?)?.join(path.file_name()?)))
     }
-    let written = Path::new(path);
-    // The guard doesn't know which folder a relative one starts from.
+    let written = &from.map_or_else(|| PathBuf::from(path), |from| from.join(path));
     if !written.is_absolute() {
         return Vec::new();
     }
@@ -895,16 +943,8 @@ pub fn check_rules(
         named = disallowed.iter().filter(concerns).cloned().collect();
         &named
     };
-    if token_match
-        && disallowed.iter().any(|kw| kw.contains('/'))
-        && let Some(path) = target_path(tool_input)
-    {
-        for name in other_names(path) {
-            let name = format!("{tool} {name}");
-            if let Some(kw) = disallowed.iter().find(|kw| *kw != "*" && phrase_matches(&name, kw)) {
-                return (false, format!("'{kw}' is disallowed in this step"));
-            }
-        }
+    if let Some(reason) = forbidden_file(tool, tool_input, None, disallowed) {
+        return (false, reason);
     }
     let verdict = check_single(&match_str, allowed, disallowed, token_match, false);
     if verdict.0 && tool == "Monitor" && tool_input.get("command").is_some() {

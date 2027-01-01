@@ -52,6 +52,10 @@ for dialect in codex claude; do
         "/check?dialect=$dialect {\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git push\"}}" \
         "$(last_request)"
 
+    run "$shim" '{"cwd":"/w/repo","tool_name":"Write","tool_input":{"file_path":"../a"}}'
+    check "the folder of the call goes along" "/w/repo" \
+        "$(last_request | sed 's/^[^ ]* //' | jq -r .cwd)"
+
     echo "== $dialect: deny blocks with the guard reason verbatim =="
     respond 200 "${!deny_var}"
     run "$shim" "$bash_call"

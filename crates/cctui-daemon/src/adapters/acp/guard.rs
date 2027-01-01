@@ -52,12 +52,14 @@ impl Guard {
         &self.url
     }
 
-    pub async fn check(&self, tool_call: &Value) -> Verdict {
+    /// `cwd` is the folder a path in the call may start from.
+    pub async fn check(&self, tool_call: &Value, cwd: &str) -> Verdict {
         let client = match &self.client {
             Ok(client) => client,
             Err(reason) => return Verdict::Reject(reason.clone()),
         };
-        let body = check_body(tool_call);
+        let mut body = check_body(tool_call);
+        body["cwd"] = json!(cwd);
         let sent = client
             .post(format!("{}/check?dialect=acp", self.url))
             .json(&body)
@@ -354,7 +356,7 @@ mod tests {
         let guard =
             Guard::with_client("http://127.0.0.1:9".to_owned(), Err("no TLS provider".to_owned()));
         for call in [json!({ "kind": "read", "rawInput": { "path": "." } }), Value::Null] {
-            let Verdict::Reject(reason) = guard.check(&call).await else {
+            let Verdict::Reject(reason) = guard.check(&call, "/w").await else {
                 panic!("a broken guard client must not allow {call}");
             };
             assert!(reason.contains("no TLS provider"), "{reason}");

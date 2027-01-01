@@ -256,7 +256,8 @@ the exec-interception/sandbox layer.
 ### Guard steering shims
 
 Each shim turns its harness's pre-tool callback into `POST $CCTUI_GUARD_URL/check?dialect=…` and adds
-no logic of its own. They live in `deploy/guard-shims/` and fail closed: only an explicit guard allow lets
+no logic of its own. It sends the folder of the call along as `cwd`, so that a step's forbidden file is also
+found behind a relative path. They live in `deploy/guard-shims/` and fail closed: only an explicit guard allow lets
 the call run. A deny, an `ask`, an unset `CCTUI_GUARD_URL`, an unreachable or hung guard (10 s,
 `CCTUI_GUARD_TIMEOUT`), a non-2xx answer, an unreadable answer and malformed hook input all block. The guard's
 deny reason reaches the model verbatim, which is the steering channel. Only Claude's shim can also just
