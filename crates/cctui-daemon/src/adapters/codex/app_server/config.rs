@@ -51,6 +51,9 @@ pub struct AppServerConfig {
     /// carries some: `None` on a record says that it was rebuilt from codex's
     /// own state, which does not know what the thread was launched with.
     pub hook_policy: Option<cctui_proto::hook_policy::HookPolicy>,
+    /// No later daemon takes the session up: it ends with this one.
+    #[serde(skip)]
+    pub ends_with_daemon: bool,
 }
 
 /// `codex_sandbox_fallback` in `daemon.toml`. Serialized because it rides
@@ -85,6 +88,7 @@ impl Default for AppServerConfig {
             model_catalog: true,
             sandbox_fallback: SandboxFallback::Error,
             hook_policy: None,
+            ends_with_daemon: false,
         }
     }
 }

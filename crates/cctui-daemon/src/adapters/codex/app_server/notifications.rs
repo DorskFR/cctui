@@ -1,4 +1,4 @@
-use cctui_proto::adapter::AdapterEvent;
+use cctui_proto::adapter::{AdapterEvent, EndReason};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -436,6 +436,21 @@ fn error_words(error: &Value) -> Option<String> {
     } else {
         message.to_owned()
     })
+}
+
+/// How a session ends whose last turn was this `turn/completed`; `None` for a turn
+/// that was stopped.
+pub(super) fn end_after(v: &Value) -> Option<EndReason> {
+    match v.pointer("/params/turn/status").map_or(TurnStatus::Unknown, parse_status) {
+        TurnStatus::Completed => Some(EndReason::Completed),
+        TurnStatus::Failed => Some(EndReason::Crashed {
+            detail: v
+                .pointer("/params/turn/error")
+                .and_then(error_words)
+                .unwrap_or_else(|| "turn failed".to_owned()),
+        }),
+        _ => None,
+    }
 }
 
 /// What the conversation says of a turn that failed for good.

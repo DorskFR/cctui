@@ -15,8 +15,8 @@ use uuid::Uuid;
 use super::config::launch_overrides;
 use super::diagnose::{DiagnoseRings, stderr_tail};
 use super::notifications::{
-    ends_outage, failed_turn_notice, retried_error, retry_notice, transient_turn_failure,
-    trying_again_notice, turn_failed,
+    end_after, ends_outage, failed_turn_notice, retried_error, retry_notice,
+    transient_turn_failure, trying_again_notice, turn_failed,
 };
 use super::registry::{
     CodexLiveSnapshot, SessionCommand, SessionRecord, claim_for_resume, forget_interrupts,
@@ -234,6 +234,8 @@ struct EventLoop<'a> {
     sandbox_notice_sent: bool,
     turn_retry: TurnRetry,
     outage: Outage,
+    /// How the session ends if it ends now; `None` while a turn runs or is due.
+    end_now: Option<EndReason>,
 }
 
 /// The row's `activity` while Codex repeats a request that failed.
@@ -323,6 +325,7 @@ impl<'a> EventLoop<'a> {
             } else {
                 Outage::None
             },
+            end_now: None,
         }
     }
 
@@ -703,6 +706,9 @@ impl<'a> EventLoop<'a> {
             self.on_turn_lifecycle(&ev, turn_failed(&value)).await;
             if matches!(ev, TurnLifecycle::Completed { .. }) {
                 self.on_turn_outcome(&value).await;
+                self.end_now = end_after(&value).filter(|_| self.turn_retry.due.is_none());
+            } else {
+                self.end_now = None;
             }
         }
         self.thread.items.note(&value);
@@ -1374,6 +1380,13 @@ impl<'a> EventLoop<'a> {
             };
             let exit = status.map_or_else(|e| e.to_string(), |s| s.to_string());
             anyhow::bail!("codex app-server exited ({exit}) before the thread was started");
+        }
+        if self.stop == Some(Stop::Shutdown)
+            && (self.session.cfg.ends_with_daemon || crate::dispatch::in_worker())
+            && let Some(reason) = self.end_now.take()
+        {
+            session_ended(&self.session.events, &self.thread.local_id, reason).await;
+            return Ok(());
         }
         if keeps_record_silently(self.stop) {
             return Ok(());
@@ -2282,6 +2295,63 @@ done
                 "a daemon shutdown must not end the session: {evt:?}"
             );
         }
+    }
+
+    /// Every end a session reports whose turn ended with `turn` before its daemon stopped.
+    async fn ends_at_shutdown(turn: &str, ends_with_daemon: bool) -> Vec<EndReason> {
+        let (_dir, bin) = fake_codex(&turn_server_script(&format!(
+            r#"echo '{{"method":"turn/completed","params":{{"threadId":"t-1","turn":{{"id":"u","items":[],{turn}}}}}}}'"#
+        )));
+        let (tx, mut rx) = mpsc::channel(64);
+        let shutdown = CancellationToken::new();
+        let session = CodexSession::new_fresh(
+            AppServerConfig { bin, ends_with_daemon, ..AppServerConfig::default() },
+            "/tmp".to_string(),
+            std::collections::BTreeMap::new(),
+            Some("go".to_owned()),
+            None,
+            Vec::new(),
+            None,
+            Some("spawn-key".to_owned()),
+            Some("parent".to_owned()),
+            tx,
+            LiveSessionRegistry::default(),
+            SessionRegistry::default(),
+            shutdown.clone(),
+        );
+        tokio::spawn(session.run());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut ends = Vec::new();
+            while let Some(event) = rx.recv().await {
+                match event {
+                    AdapterEvent::Status { activity: Some(a), .. }
+                        if a == "success" || a == "failure" =>
+                    {
+                        shutdown.cancel();
+                    }
+                    AdapterEvent::SessionEnded { reason, .. } => ends.push(reason),
+                    _ => {}
+                }
+            }
+            ends
+        })
+        .await
+        .expect("the session stops within 10s")
+    }
+
+    #[tokio::test]
+    async fn a_workers_codex_ends_as_its_last_turn_did() {
+        let done = r#""status":"completed""#;
+        let used_up = r#""status":"failed","error":{"message":"You have hit your usage limit.","codexErrorInfo":"usageLimitExceeded"}"#;
+        let ends = ends_at_shutdown(done, true).await;
+        assert!(matches!(&ends[..], [EndReason::Completed]), "{ends:?}");
+        let ends = ends_at_shutdown(used_up, true).await;
+        assert!(
+            matches!(&ends[..], [EndReason::Crashed { detail }] if detail.contains("usage limit")),
+            "{ends:?}"
+        );
+        let ends = ends_at_shutdown(done, false).await;
+        assert!(ends.is_empty(), "the next daemon resumes it: {ends:?}");
     }
 
     fn failed_turn(error: &Value) -> Value {

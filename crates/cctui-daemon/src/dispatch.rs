@@ -556,6 +556,14 @@ impl ResultRelay {
     }
 }
 
+/// Whether this daemon runs in the pod of a dispatched job, which goes with it.
+#[must_use]
+pub fn in_worker() -> bool {
+    ["SESSION_ID", "TASK_PAYLOAD_JSON"]
+        .iter()
+        .all(|name| std::env::var(name).is_ok_and(|value| !value.is_empty()))
+}
+
 /// No-op off a dispatched worker.
 pub fn start_result_relay(server: ServerClient, machine_key: String, shutdown: CancellationToken) {
     let Some(session_id) = std::env::var("SESSION_ID").ok().filter(|s| !s.is_empty()) else {
