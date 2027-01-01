@@ -64,6 +64,8 @@ pub const TURN_RETRYING: &str = "retrying";
 /// another tool call.
 const TURN_END_STOP_REASON: &str = "end_turn";
 /// Why a turn the user stopped has no answer.
+const FAILED_WITHOUT_REASON: &str = "the child's turn failed";
+
 const STOPPED: &str = "the user stopped its turn before it was done. Ask them before you let it \
                        go on";
 
@@ -778,8 +780,15 @@ fn apply_status(
         w.state.failed = None;
         clear_text_tail(w);
     } else if state == Some("failed") && activity == Some("failure") {
-        let why = detail.unwrap_or("the child's turn failed").to_owned();
-        w.state.failed.get_or_insert_with(|| (Instant::now(), why));
+        let (_, why) = w
+            .state
+            .failed
+            .get_or_insert_with(|| (Instant::now(), FAILED_WITHOUT_REASON.to_owned()));
+        if why == FAILED_WITHOUT_REASON
+            && let Some(detail) = detail
+        {
+            detail.clone_into(why);
+        }
     } else if activity == Some("success") {
         // A rejected steer also reads as failed while the turn goes on.
         w.state.failed = None;
@@ -2144,6 +2153,31 @@ mod tests {
             panic!("a failed turn ends the wait");
         };
         assert!(out.error.is_some(), "narration is not the result of a failed turn");
+    }
+
+    /// The order of codex 0.180.0: the thread fails first, without a word why.
+    #[test]
+    fn the_reason_of_a_failed_turn_reaches_the_parent_though_it_comes_second() {
+        let watch = Arc::new(ChildWatch::default());
+        let h = watch.register_bound("child-1");
+        let failed = |why: Option<&str>| {
+            let mut event = status("child-1", None, Some("failed"), Some("failure"));
+            if let AdapterEvent::Status { detail, .. } = &mut event {
+                *detail = why.map(str::to_owned);
+            }
+            watch.observe(&event);
+        };
+        failed(None);
+        failed(Some("You've hit your usage limit. Try again at 2:02 PM."));
+        failed(Some("something later"));
+        let snap = h.snapshot().unwrap();
+        let Assessment::Finished(out) = snap.assess(Instant::now() + DONE_TEXT_GRACE) else {
+            panic!("a failed turn ends the wait");
+        };
+        assert_eq!(
+            out.error.as_deref(),
+            Some("You've hit your usage limit. Try again at 2:02 PM.")
+        );
     }
 
     #[test]

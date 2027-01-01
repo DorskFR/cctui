@@ -373,7 +373,7 @@ fn map_compacted(local_id: &str, v: &Value) -> Incoming {
 /// `willRetry: true` means codex is retrying the turn itself, so only the
 /// detail is surfaced; a non-retried error marks the session failed.
 fn map_error_notification(local_id: &str, v: &Value) -> Incoming {
-    let Some(message) = v.pointer("/params/error/message").and_then(Value::as_str) else {
+    let Some(message) = v.pointer("/params/error").and_then(error_words) else {
         return Incoming::Traced { method: "error".to_owned(), reason: "no error message" };
     };
     let will_retry = v.pointer("/params/willRetry").and_then(Value::as_bool).unwrap_or(false);
@@ -382,7 +382,7 @@ fn map_error_notification(local_id: &str, v: &Value) -> Incoming {
     Incoming::Event(
         StatusFields {
             state: state.map(str::to_owned),
-            detail: Some(message.to_owned()),
+            detail: Some(message),
             activity: activity.map(str::to_owned),
             ..StatusFields::default()
         }
@@ -424,6 +424,29 @@ pub(super) fn transient_turn_failure(v: &Value) -> bool {
     }
 }
 
+/// Codex' words for an error. It names the end of a usage limit in this
+/// machine's time without saying so, and the reader may be elsewhere.
+fn error_words(error: &Value) -> Option<String> {
+    let message = error.get("message")?.as_str()?;
+    let names_a_time = error.get("codexErrorInfo").and_then(Value::as_str)
+        == Some("usageLimitExceeded")
+        && message.contains("again at");
+    Some(if names_a_time {
+        format!("{message} (That time is in UTC{}.)", chrono::Local::now().format("%:z"))
+    } else {
+        message.to_owned()
+    })
+}
+
+/// What the conversation says of a turn that failed for good.
+pub(super) fn failed_turn_notice(local_id: &str, v: &Value) -> Option<AdapterEvent> {
+    if !turn_failed(v) {
+        return None;
+    }
+    let text = format!("turn failed: {}", v.pointer("/params/turn/error").and_then(error_words)?);
+    Some(codex_notice(local_id, "warning", "turn/failed", &text, &Value::Null))
+}
+
 pub(super) fn retry_notice(local_id: &str, text: &str) -> AdapterEvent {
     codex_notice(local_id, "warning", "turn/retry", text, &Value::Null)
 }
@@ -445,10 +468,9 @@ fn turn_completion(local_id: &str, v: &Value, turn_end_supported: bool) -> Incom
         );
     }
     let detail = v
-        .pointer("/params/turn/error/message")
-        .and_then(Value::as_str)
-        .unwrap_or("turn failed")
-        .to_owned();
+        .pointer("/params/turn/error")
+        .and_then(error_words)
+        .unwrap_or_else(|| "turn failed".to_owned());
     Incoming::Event(
         StatusFields {
             state: Some("failed".to_owned()),
