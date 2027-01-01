@@ -15,8 +15,8 @@ use uuid::Uuid;
 use super::config::launch_overrides;
 use super::diagnose::{DiagnoseRings, stderr_tail};
 use super::notifications::{
-    ends_outage, retried_error, retry_notice, transient_turn_failure, trying_again_notice,
-    turn_failed,
+    ends_outage, failed_turn_notice, retried_error, retry_notice, transient_turn_failure,
+    trying_again_notice, turn_failed,
 };
 use super::registry::{
     CodexLiveSnapshot, SessionCommand, SessionRecord, claim_for_resume, forget_interrupts,
@@ -822,6 +822,9 @@ impl<'a> EventLoop<'a> {
         }
         if !transient_turn_failure(value) {
             self.turn_retry = TurnRetry::default();
+            if let Some(notice) = failed_turn_notice(&self.thread.local_id, value) {
+                self.events().send(notice).await.ok();
+            }
             return;
         }
         let Some(delay) = RETRY_DELAYS.get(self.turn_retry.attempts).copied() else {
@@ -1922,6 +1925,39 @@ done
         assert_eq!(notice, PROVIDER_LOGIN_NOTICE);
     }
 
+    /// The frame is as codex 0.180.0 sends it for a used-up account.
+    #[tokio::test]
+    async fn a_used_up_account_is_told_in_the_conversation() {
+        let (_dir, bin) = fake_codex(&turn_server_script(concat!(
+            r#"echo '{"method":"turn/completed","params":{"threadId":"t-1","turn":{"id":"u","#,
+            r#""items":[],"status":"failed","error":{"message":"You have hit your usage limit. "#,
+            r#"Try again at 2:02 PM.","codexErrorInfo":"usageLimitExceeded"}}}}'"#,
+        )));
+        let (mut rx, shutdown) = send_to_live_session(bin, message("hi", None)).await;
+        let (notice, detail) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut notice = None;
+            loop {
+                match rx.recv().await.expect("the session lives") {
+                    AdapterEvent::Message { payload, .. } if payload["type"] == "codexNotice" => {
+                        notice = payload["text"].as_str().map(str::to_owned);
+                    }
+                    AdapterEvent::Status { activity: Some(a), detail, .. } if a == "failure" => {
+                        return (notice, detail.unwrap_or_default());
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the turn's end within 10s");
+        shutdown.cancel();
+        let notice = notice.expect("the conversation says why");
+        for said in [&notice, &detail] {
+            assert!(said.contains("Try again at 2:02 PM."), "{said}");
+            assert!(said.contains("UTC"), "a parent may sit in another time zone: {said}");
+        }
+    }
+
     #[tokio::test]
     async fn a_childs_failed_turn_is_reported_as_working_while_a_retry_is_due() {
         let (_dir, bin) = fake_codex(&turn_server_script(concat!(
@@ -2011,7 +2047,8 @@ done
         .unwrap_or_else(|_| panic!("the turn's end within 10s, after {row:?} and {notices:?}"));
         shutdown.cancel();
         assert_eq!(row, ["trying again", "", "trying again", "", "failure"]);
-        assert_eq!(notices.len(), 2, "one for each outage: {notices:?}");
+        assert_eq!(notices.len(), 3, "one for each outage, one for the end: {notices:?}");
+        assert!(notices[2].ends_with("over"), "{notices:?}");
         assert!(
             notices[0].contains("waiting for network (Connection failed: error sending request)"),
             "{notices:?}"

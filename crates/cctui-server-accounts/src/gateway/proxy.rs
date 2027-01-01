@@ -566,11 +566,32 @@ async fn soft_limit_refusal(
         )
         .await;
     }
+    soft_limit_response(&reason, retry_after_secs, is_anthropic)
+}
+
+/// Codex sleeps through the whole `Retry-After` of a 429 it can't name, and
+/// fails the turn at once, with the time, on the provider's `usage_limit_reached`.
+fn soft_limit_response(
+    reason: &str,
+    retry_after_secs: i64,
+    is_anthropic: bool,
+) -> Result<Response, StatusCode> {
+    let body = if is_anthropic {
+        serde_json::json!({ "error": reason })
+    } else {
+        serde_json::json!({
+            "error": {
+                "type": "usage_limit_reached",
+                "message": reason,
+                "resets_at": chrono::Utc::now().timestamp() + retry_after_secs,
+            },
+        })
+    };
     Response::builder()
         .status(StatusCode::TOO_MANY_REQUESTS)
         .header(http::header::RETRY_AFTER, retry_after_secs.to_string())
         .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(serde_json::json!({ "error": reason }).to_string()))
+        .body(Body::from(body.to_string()))
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)
 }
 
@@ -1681,11 +1702,37 @@ mod tests {
     use super::{
         Account, Family, MAX_BUFFERED_BODY, SESSION_AFFINITY_HEADER, buffered_payload,
         declared_body_len, forward_headers, session_token_from, skip_request_header,
-        wants_affinity, without_credentials,
+        soft_limit_response, wants_affinity, without_credentials,
     };
     use crate::gateway::ratelimit::RateLimits;
     use axum::body::Bytes;
     use axum::http::HeaderMap;
+
+    async fn soft_limit_body(is_anthropic: bool) -> serde_json::Value {
+        let response = soft_limit_response("5h window used up", 7200, is_anthropic).unwrap();
+        assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[http::header::RETRY_AFTER], "7200");
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn codex_is_told_of_a_soft_limit_in_words_it_stops_at() {
+        let before = chrono::Utc::now().timestamp();
+        let body = soft_limit_body(false).await;
+        assert_eq!(body["error"]["type"], "usage_limit_reached", "{body}");
+        assert_eq!(body["error"]["message"], "5h window used up");
+        let resets_at = body["error"]["resets_at"].as_i64().unwrap();
+        assert!((before + 7200..before + 7260).contains(&resets_at), "{body}");
+    }
+
+    #[tokio::test]
+    async fn claude_is_told_of_a_soft_limit_as_before() {
+        assert_eq!(
+            soft_limit_body(true).await,
+            serde_json::json!({ "error": "5h window used up" })
+        );
+    }
 
     #[test]
     fn an_oversized_declared_body_is_rejected_before_it_is_read() {
