@@ -289,7 +289,7 @@ pub struct OpenCodeSession {
     server_pid: Option<u32>,
     server_version: Option<String>,
     version_gate: crate::adapters::version_gate::VersionGate,
-    pending_permissions: HashSet<String>,
+    pending_permissions: HashMap<(String, String), String>,
     /// Sessions whose current turn emitted elided runaway output.
     degraded: HashSet<String>,
     /// Snapshotted at construction rather than read per turn.
@@ -332,7 +332,7 @@ impl OpenCodeSession {
             server_pid: None,
             server_version: None,
             version_gate: crate::adapters::version_gate::VersionGate::default(),
-            pending_permissions: HashSet::new(),
+            pending_permissions: HashMap::new(),
             degraded: HashSet::new(),
             turn_end_supported: crate::adapters::turn_end::supported(),
             client: None,
@@ -952,12 +952,27 @@ impl OpenCodeSession {
                 self.on_fork(client, &parent, prompt, name, command_id, model).await;
             }
             SessionCommand::Permission { session_id, request_id, allow } => {
-                if let Err(err) = client.reply_permission(&session_id, &request_id, allow).await {
-                    tracing::warn!(%err, %session_id, "opencode permission response failed");
-                }
-                self.pending_permissions.remove(&request_id);
-                self.send(AdapterEvent::PermissionResolved { local_id: session_id, request_id })
+                let pending = self.pending_permissions.iter().find_map(|(key, id)| {
+                    (key.0 == session_id && id == &request_id).then(|| key.clone())
+                });
+                if let Some(key) = pending {
+                    if let Err(err) = client.reply_permission(&session_id, &key.1, allow).await {
+                        tracing::warn!(%err, %session_id, "opencode permission response failed");
+                    } else {
+                        self.pending_permissions.remove(&key);
+                        self.send(AdapterEvent::PermissionResolved {
+                            local_id: session_id,
+                            request_id,
+                        })
+                        .await;
+                    }
+                } else {
+                    self.send(AdapterEvent::PermissionNotPending {
+                        local_id: session_id,
+                        request_id,
+                    })
                     .await;
+                }
             }
             SessionCommand::Diagnose { reply } => {
                 let _ = reply.send(self.snapshot()).await;
@@ -970,7 +985,7 @@ impl OpenCodeSession {
         let mut owned_sessions: Vec<String> = self.owned.iter().cloned().collect();
         owned_sessions.sort();
         let mut pending_permissions: Vec<String> =
-            self.pending_permissions.iter().cloned().collect();
+            self.pending_permissions.values().cloned().collect();
         pending_permissions.sort();
         OpenCodeLiveSnapshot {
             server_url: self.server_url.clone(),
@@ -1179,10 +1194,18 @@ impl OpenCodeSession {
                 self.end_session(session_id.to_owned(), EndReason::Completed).await;
             }
             Signal::PermissionAsked { request_id, tool, input } => {
-                self.pending_permissions.insert(request_id.clone());
+                let client_id = Uuid::new_v4().to_string();
+                let key = (session_id.to_owned(), request_id);
+                if let Some(request_id) = self.pending_permissions.insert(key, client_id.clone()) {
+                    self.send(AdapterEvent::PermissionResolved {
+                        local_id: session_id.to_owned(),
+                        request_id,
+                    })
+                    .await;
+                }
                 self.send(AdapterEvent::PermissionRequest {
                     local_id: session_id.to_owned(),
-                    request_id,
+                    request_id: client_id,
                     tool,
                     input,
                     options: Vec::new(),
@@ -1190,12 +1213,14 @@ impl OpenCodeSession {
                 .await;
             }
             Signal::PermissionReplied { request_id } => {
-                self.pending_permissions.remove(&request_id);
-                self.send(AdapterEvent::PermissionResolved {
-                    local_id: session_id.to_owned(),
-                    request_id,
-                })
-                .await;
+                let key = (session_id.to_owned(), request_id);
+                if let Some(request_id) = self.pending_permissions.remove(&key) {
+                    self.send(AdapterEvent::PermissionResolved {
+                        local_id: session_id.to_owned(),
+                        request_id,
+                    })
+                    .await;
+                }
             }
         }
         true
@@ -2691,10 +2716,10 @@ mod tests {
         let replied = r#"{"type":"permission.replied",
             "data":{"sessionID":"ses_1","requestID":"per_1","reply":"once"}}"#;
         assert!(session.on_v2_event(v2_event(ask)).await);
-        assert!(session.pending_permissions.contains("per_1"));
+        let key = ("ses_1".to_owned(), "per_1".to_owned());
         match rx.try_recv().unwrap() {
             AdapterEvent::PermissionRequest { request_id, tool, input, .. } => {
-                assert_eq!(request_id, "per_1");
+                assert_eq!(session.pending_permissions.get(&key), Some(&request_id));
                 assert_eq!(tool, "shell");
                 assert_eq!(input["resources"][0], "ls -la");
             }

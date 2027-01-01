@@ -98,6 +98,14 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
             .await;
             bumps.heartbeat(&local_id);
         }
+        AdapterEvent::PermissionNotPending { local_id, request_id } => {
+            state.bus().publish_server(ServerEvent::CommandResult {
+                command_id: request_id,
+                ok: false,
+                error: Some("permission_not_pending".into()),
+                session_id: Some(local_id),
+            });
+        }
         AdapterEvent::HookAsks { local_id, request_ids } => {
             settle_all_but(state, &local_id, &request_ids).await;
         }

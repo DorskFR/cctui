@@ -115,6 +115,7 @@ impl WsClient {
             request_id,
             behavior,
             option_id: None,
+            require_bound: false,
         })
         .await
     }

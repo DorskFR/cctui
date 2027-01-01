@@ -799,6 +799,158 @@ async fn an_expired_or_revoked_key_ends_its_open_socket() {
 }
 
 #[tokio::test]
+async fn a_socket_refuses_an_answer_to_a_settled_permission() {
+    use cctui_server_sessions::open_prompts::{raise, settle};
+
+    let Some(mut w) = world("settled_permission").await else { return };
+    let key = w.client().await;
+    let (own, _) = w.started(&key).await;
+    let mut ws = w.socket(&w.person).await.expect("admitted");
+    let prompt = |id: &str| ServerEvent::PermissionRequest {
+        session_id: own.clone(),
+        request_id: id.into(),
+        tool_name: "Bash".into(),
+        description: String::new(),
+        input_preview: String::new(),
+        options: Vec::new(),
+    };
+    raise(&w.state, prompt("first")).await;
+    settle(
+        &w.state,
+        ServerEvent::PermissionResolved { session_id: own.clone(), request_id: "first".into() },
+    )
+    .await;
+    raise(&w.state, prompt("second")).await;
+    for (request, behavior) in [("first", "allow"), ("first", "deny"), ("unknown", "allow")] {
+        let refusal = ws
+            .refusal(json!({
+                "type": "permission_response", "session_id": own,
+                "request_id": request, "behavior": behavior
+            }))
+            .await;
+        assert_eq!(refusal, "permission_not_pending");
+        assert!(w.commands.try_recv().is_err());
+        assert!(w.state.permission_store.read().await.find(&own, "second").is_some());
+    }
+    w.gone().await;
+}
+
+/// The server was started anew, or the relay from the other one got lost.
+#[tokio::test]
+async fn a_question_only_the_table_knows_still_takes_its_answer() {
+    let Some(mut w) = world("table_only_permission").await else { return };
+    let key = w.client().await;
+    let (own, _) = w.started(&key).await;
+    let mut ws = w.socket(&w.person).await.expect("admitted");
+    let prompt = ServerEvent::PermissionRequest {
+        session_id: own.clone(),
+        request_id: "card".into(),
+        tool_name: "Bash".into(),
+        description: String::new(),
+        input_preview: String::new(),
+        options: Vec::new(),
+    };
+    sqlx::query(
+        "INSERT INTO open_prompts (session_id, kind, request_id, event) \
+         VALUES ($1, 'permission', 'card', $2)",
+    )
+    .bind(&own)
+    .bind(sqlx::types::Json(&prompt))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let answer = json!({
+        "type": "permission_response", "session_id": own,
+        "request_id": "card", "behavior": "allow"
+    });
+    ws.send(answer.clone()).await;
+    let command = w.command().await;
+    assert!(
+        matches!(&command, AdapterCommand::PermissionResponse { request_id, allow: true, .. }
+            if request_id == "card"),
+        "{command:?}"
+    );
+    assert_eq!(ws.refusal(answer).await, "permission_not_pending", "one answer is enough");
+    assert!(w.commands.try_recv().is_err());
+    w.gone().await;
+}
+
+#[tokio::test]
+async fn an_answer_is_only_called_undelivered_while_its_question_is_open() {
+    use cctui_server_sessions::open_prompts::deliver;
+    use cctui_server_sessions::routes::permissions::PendingPermission;
+
+    let Some(mut w) = world("undelivered_permission").await else { return };
+    let key = w.client().await;
+    let (own, _) = w.started(&key).await;
+    for (session, said) in
+        [("nobody", "permission_session_gone"), (own.as_str(), "permission_not_pending")]
+    {
+        // Nobody put the question back: it closed while the answer was on its way.
+        let closed = PendingPermission {
+            session_id: session.into(),
+            request_id: "card".into(),
+            tool_name: "Bash".into(),
+            description: String::new(),
+            input_preview: String::new(),
+            options: Vec::new(),
+            received_at: chrono::Utc::now(),
+        };
+        let refused =
+            deliver(&w.state, session.into(), "card".into(), true, None, closed, true).await;
+        assert_eq!(refused.unwrap_err(), said);
+    }
+    w.gone().await;
+}
+
+#[tokio::test]
+async fn a_permission_can_require_capability_on_the_receiving_daemon() {
+    let Some(mut w) = world("permission_capability").await else { return };
+    let key = w.client().await;
+    let (own, _) = w.started(&key).await;
+    let mut ws = w.socket(&w.person).await.expect("admitted");
+    let bus = &w.state.bus;
+    let first = bus.machine_conn(w.machine).expect("original daemon");
+    bus.note_bound_permission_requests(first);
+
+    let replacement = Uuid::new_v4();
+    let (tx, mut received) = tokio::sync::mpsc::channel(4);
+    bus.register_exclusive_daemon(w.machine, replacement, tx);
+    bus.bind_session_conn(&own, replacement);
+    cctui_server_sessions::open_prompts::raise(
+        &w.state,
+        ServerEvent::PermissionRequest {
+            session_id: own.clone(),
+            request_id: "card".into(),
+            tool_name: "Bash".into(),
+            description: String::new(),
+            input_preview: String::new(),
+            options: Vec::new(),
+        },
+    )
+    .await;
+    let decision = json!({
+        "type": "permission_response", "session_id": own,
+        "request_id": "card", "behavior": "allow", "require_bound": true
+    });
+    let error = ws.refusal(decision.clone()).await;
+    assert_eq!(error, "permission_unbound");
+    assert!(received.try_recv().is_err());
+    assert!(w.commands.try_recv().is_err());
+    assert!(w.state.permission_store.read().await.find(&own, "card").is_some());
+
+    bus.note_bound_permission_requests(replacement);
+    ws.send(decision).await;
+    let frame =
+        tokio::time::timeout(Duration::from_secs(10), received.recv()).await.unwrap().unwrap();
+    assert!(matches!(frame, DaemonFrameDown::Command { command, .. }
+        if matches!(command.as_ref(), AdapterCommand::PermissionResponse { request_id, allow: true, .. }
+            if request_id == "card")));
+    assert!(w.commands.try_recv().is_err());
+    w.gone().await;
+}
+
+#[tokio::test]
 async fn a_clients_socket_hears_and_drives_only_its_own_sessions() {
     let Some(mut w) = world("client_key_socket").await else { return };
     let key = w.client().await;

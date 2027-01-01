@@ -44,6 +44,7 @@ import { takeFromMessage } from '../drafts';
 import { StreamCatchUp } from './catchup';
 import { endpoints } from '../queries/endpoints';
 import { stuckOn } from '../guardRefusals';
+import { refusedAnswer } from './refusedAnswer';
 import { conversationCursor, rewindConversation } from '../queries/sessions';
 import { activeTraceparent } from '../telemetry';
 
@@ -77,6 +78,8 @@ function traced(): { traceparent?: string } {
 	const traceparent = activeTraceparent();
 	return traceparent ? { traceparent } : {};
 }
+
+const ANSWERS_KEPT = 50;
 
 /**
  * Single shared TUI websocket. Streams live AgentEvents for subscribed
@@ -221,6 +224,10 @@ export class WsClient {
 		this.link.disconnect();
 	}
 
+	/** Permission requests answered from this page: a refusal comes back under
+	 *  the request's id. */
+	private readonly answered = new Set<string>();
+
 	/** Write a frame; false if the socket wasn't OPEN and it was dropped. */
 	private send(frame: Record<string, unknown>): boolean {
 		return this.link.send(frame);
@@ -273,6 +280,7 @@ export class WsClient {
 			case 'command_result': {
 				this.commands.resolveCommand(msg.command_id, { ok: msg.ok, error: msg.error ?? undefined });
 				if (msg.ok) this.spoken.arrived(msg.command_id);
+				else if (this.answered.delete(msg.command_id)) toasts.error(refusedAnswer(msg.error ?? ''));
 				this.commandResultCbs.emit({ commandId: msg.command_id, ok: msg.ok, error: msg.error ?? null });
 				break;
 			}
@@ -772,7 +780,11 @@ export class WsClient {
 			...(optionId ? { option_id: optionId } : {}),
 			...traced()
 		});
-		if (sent) this.prompts.removePerm(sessionId, requestId);
+		if (sent) {
+			this.prompts.removePerm(sessionId, requestId);
+			this.answered.add(requestId);
+			if (this.answered.size > ANSWERS_KEPT) this.answered.delete(this.answered.values().next().value!);
+		}
 		return sent;
 	}
 

@@ -1343,6 +1343,7 @@ impl Driver {
         let short = self.resolve_short(local_id)?;
         let asked = self.pending_perms.get(&short).filter(|p| p.request_id == request_id);
         if asked.is_some_and(|p| p.answered.is_some()) {
+            self.say_not_pending(local_id, request_id).await;
             anyhow::bail!("permission {request_id} is answered already; no key was sent");
         }
         if let Some(needs) =
@@ -1353,6 +1354,7 @@ impl Driver {
         if asked.is_some_and(|p| p.repeated) && !socket::menu_is_open(sock, &short).await {
             self.note_answered(&short, false);
             self.close_card(local_id, request_id).await;
+            self.say_not_pending(local_id, request_id).await;
             anyhow::bail!("{short} shows no prompt any more; no key was sent");
         }
         let on_screen = match asked {
@@ -1361,6 +1363,7 @@ impl Driver {
         };
         if !on_screen {
             self.forget_permission(&short, local_id, request_id).await;
+            self.say_not_pending(local_id, request_id).await;
             anyhow::bail!(
                 "permission {request_id} is not the prompt {short} shows now; no key was sent"
             );
@@ -1391,6 +1394,7 @@ impl Driver {
         if !matches!(pressed, Ok(true)) {
             self.forget_permission(short, local_id, request_id).await;
             pressed?;
+            self.say_not_pending(local_id, request_id).await;
             anyhow::bail!(
                 "permission {request_id} is not the prompt {short} shows now; no key was sent"
             );
@@ -1415,6 +1419,15 @@ impl Driver {
 
     async fn close_card(&self, local_id: &str, request_id: &str) {
         self.emit(AdapterEvent::PermissionResolved {
+            local_id: local_id.to_owned(),
+            request_id: request_id.to_owned(),
+        })
+        .await;
+    }
+
+    /// Whoever pressed a button hears that it reached nothing.
+    async fn say_not_pending(&self, local_id: &str, request_id: &str) {
+        self.emit(AdapterEvent::PermissionNotPending {
             local_id: local_id.to_owned(),
             request_id: request_id.to_owned(),
         })
@@ -2114,6 +2127,10 @@ impl SessionDriver for Driver {
         }
         let sock = self.ensure_socket().await?;
         if let Some(short) = self.pending_trust_short(&request_id) {
+            anyhow::ensure!(
+                self.resolve_short(&local_id)? == short,
+                "the permission request belongs to another session"
+            );
             return self.answer_trust(sock, &local_id, short, allow).await;
         }
         self.answer_permission(&sock, &local_id, &request_id, allow).await?;

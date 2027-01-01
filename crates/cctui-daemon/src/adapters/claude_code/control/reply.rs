@@ -2182,6 +2182,7 @@ mod restart_tests {
 mod hookless_form_tests {
     use std::sync::{Arc, Mutex};
 
+    use cctui_proto::adapter::AdapterEvent;
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::{AskOpened, socket};
@@ -2357,6 +2358,33 @@ mod hookless_form_tests {
             .collect();
         let id = |n: u8| format!("s#perm{n}");
         assert_eq!(seen, [("asked", id(1)), ("closed", id(1)), ("asked", id(2))]);
+    }
+
+    /// What the person who pressed "Allow" hears when it reached no prompt.
+    #[tokio::test]
+    async fn an_answer_that_reaches_no_prompt_says_so() {
+        for (request, live_needs) in [
+            ("SHORT#perm1", "approve Bash: cargo test"),
+            ("sess-4242", "approve Bash: rm -rf build"),
+        ] {
+            let (mut driver, mut events) = super::super::test_support::driver();
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("control.sock");
+            let short = format!("s-{}", uuid::Uuid::new_v4());
+            driver.short_by_session.insert("sess".into(), short.clone());
+            let seen = Some("approve Bash: rm -rf build");
+            driver.reconcile_permission(&short, "sess", Some("blocked"), seen, None).await;
+            let request = request.replace("SHORT", &short);
+            let (server, _ops, typed) = fake_daemon(&sock, short, Some(live_needs));
+            assert!(driver.answer_permission(&sock, "sess", &request, true).await.is_err());
+            server.abort();
+            assert!(typed.lock().unwrap().is_empty());
+            let told = std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+                matches!(event, AdapterEvent::PermissionNotPending { request_id, .. }
+                    if request_id == request)
+            });
+            assert!(told, "{request} on {live_needs}");
+        }
     }
 
     #[tokio::test]
