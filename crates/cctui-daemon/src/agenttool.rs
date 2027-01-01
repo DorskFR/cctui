@@ -5088,6 +5088,48 @@ mod tests {
         assert!(!live_roots().iter().any(|(owner, _)| owner == "root-dead-test"));
     }
 
+    /// The whole way of a call: the socket names the calling process, its parents lead to a
+    /// session or to none.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_program_outside_a_session_cannot_speak_as_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let _client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let (served, _) = listener.accept().await.unwrap();
+        let caller = served.peer_cred().unwrap().pid();
+        assert_eq!(caller, i32::try_from(std::process::id()).ok(), "the socket names its caller");
+
+        let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        bind_session_root("outside-test", other.id());
+        let as_another = verify_caller("outside-test", caller);
+        bind_session_root("inside-test", std::process::id());
+        let as_itself = verify_caller("inside-test", caller);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        SESSION_ROOTS.lock().unwrap().remove("inside-test");
+        assert_eq!(as_another, Err(NOT_THIS_SESSION.to_owned()));
+        assert_eq!(as_itself, Ok(true));
+    }
+
+    /// Claude's note as it stands on macOS, where `procStart` has another form.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_claude_job_is_a_root_on_macos_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let (_, my_start) = proc_stat(me).unwrap();
+        let claimed = "abcd1234-0000-4000-8000-000000000000";
+        let note = |started_at: u64| {
+            let body = json!({ "pid": me, "jobId": "abcd1234", "startedAt": started_at });
+            std::fs::write(tmp.path().join("a.json"), body.to_string()).unwrap();
+            claude_job_roots_in(tmp.path(), claimed).unwrap()
+        };
+        assert_eq!(note(my_start / 1000 + 5), [root(claimed, me, my_start)]);
+        assert_eq!(note(my_start / 1000 - 60_000), [], "a later process with the same number");
+    }
+
     #[cfg(target_os = "linux")]
     fn write_job(dir: &Path, file: &str, pid: u32, job: &str, start: u64) {
         let body = json!({ "pid": pid, "jobId": job, "procStart": start.to_string() });
