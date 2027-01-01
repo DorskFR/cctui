@@ -1,0 +1,41 @@
+name: mac-tests
+
+# What only macOS can show: whether the daemon knows which session a program
+# speaks for. GitHub lends few Macs and a release needs them, so this runs only
+# when that code changes.
+on:
+  pull_request:
+    paths:
+      - crates/cctui-daemon/src/agenttool.rs
+      - .github/workflows/mac-tests.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in lockstep with ci.yml.
+  RUST_VERSION: "1.97.1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  caller:
+    name: who calls the daemon (macOS)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: The daemon's tests of its callers
+        run: |
+          cargo test -p cctui-daemon --lib --locked agenttool::
