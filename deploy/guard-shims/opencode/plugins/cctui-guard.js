@@ -32,7 +32,7 @@ function timeoutMs() {
   return Number.isFinite(secs) && secs > 0 ? secs * 1000 : 10000;
 }
 
-async function denial(tool, args) {
+async function denial(tool, args, cwd) {
   const base = process.env.CCTUI_GUARD_URL;
   if (!base) {
     return `cctui-guard plugin: CCTUI_GUARD_URL is unset ${FAIL}`;
@@ -48,6 +48,7 @@ async function denial(tool, args) {
       body: JSON.stringify({
         tool_name: CLAUDE_TOOL_NAMES[tool] ?? tool,
         tool_input: toolInput(args),
+        cwd,
       }),
       signal: AbortSignal.timeout(timeoutMs()),
     });
@@ -74,11 +75,11 @@ async function denial(tool, args) {
   return `cctui-guard plugin: invalid guard response ${FAIL}`;
 }
 
-export const CctuiGuard = async () => ({
+export const CctuiGuard = async (session) => ({
   "tool.execute.before": async (input, output) => {
     let reason;
     try {
-      reason = await denial(input?.tool, output?.args);
+      reason = await denial(input?.tool, output?.args, session?.directory);
     } catch (e) {
       reason = `cctui-guard plugin: ${e?.message ?? e} ${FAIL}`;
     }

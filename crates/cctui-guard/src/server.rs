@@ -1,6 +1,7 @@
 //! Localhost HTTP server exposing the workflow guard over axum.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -113,9 +114,8 @@ async fn check(
     };
     let tool = data.get("tool_name").and_then(Value::as_str).unwrap_or("").to_owned();
     let tool_input = data.get("tool_input").cloned().unwrap_or_else(|| json!({}));
-    let judge = move || {
-        if watched { engine.watch(&tool, &tool_input) } else { engine.check(&tool, &tool_input) }
-    };
+    let from = data.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+    let judge = move || engine.judge(from.as_deref(), &tool, &tool_input, watched);
     let decision = tokio::task::spawn_blocking(judge).await.map_or_else(
         |e| {
             tracing::error!("guard check task failed: {e}");
@@ -145,6 +145,64 @@ mod tests {
 
     use super::*;
     use crate::exec::why::{Denial, fetch};
+
+    /// A harness may name a file from its own folder, and Codex names them in a patch.
+    #[tokio::test]
+    async fn a_forbidden_file_is_found_from_the_folder_of_the_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let key = root.join("secret/key").to_string_lossy().into_owned();
+        let text = format!("# Step 1\n[disallowed]: {key}\n");
+        let engine = Arc::new(WorkflowEngine::new(
+            crate::ir::Workflow::compile(&text).unwrap().into_steps(),
+            HashMap::new(),
+            dir.path().join("state"),
+            dir.path().join("none/policy.json"),
+            vec![],
+            dir.path().to_path_buf(),
+            None,
+            false,
+        ));
+        let folder = root.join("repo").to_string_lossy().into_owned();
+        let patch =
+            |line: &str| json!({ "command": format!("*** Begin Patch\n{line}\n*** End Patch\n") });
+        let file = |path: &str| json!({ "file_path": path });
+        let mut wrong = Vec::new();
+        for (tool, input, runs) in [
+            ("Write", file("../secret/key"), false),
+            ("Write", file("../secret/other"), true),
+            ("apply_patch", patch("*** Update File: ../secret/key"), false),
+            ("apply_patch", patch(&format!("*** Delete File: {key}")), false),
+            ("apply_patch", patch("*** Update File: a\n*** Move to: ../secret/key"), false),
+            ("apply_patch", patch("*** Add File: b\n+x\n*** Add File: ../secret/key"), false),
+            ("apply_patch", patch("*** Add File: b\n+*** Add File: ../secret/key"), true),
+            ("apply_patch", patch("*** Update File: key"), true),
+            ("apply_patch", json!({ "patchText": "*** Delete File: ../secret/key" }), false),
+            ("apply_patch", json!({ "patchText": "*** Delete File: key" }), true),
+            ("apply_patch", patch("--- a/key\n+++ b/key"), false),
+            ("apply_patch", json!({ "diff": "*** Update File: key" }), false),
+            ("apply_patch", json!({}), false),
+        ] {
+            let body = json!({ "tool_name": tool, "tool_input": input, "cwd": folder });
+            let query = HashMap::from([("dialect".to_owned(), "codex".to_owned())]);
+            let asked = Bytes::from(body.to_string());
+            let answer = check(State(engine.clone()), Query(query), HeaderMap::new(), asked).await;
+            let answer = axum::body::to_bytes(answer.into_response().into_body(), 4096).await;
+            let answer: Value = serde_json::from_slice(&answer.unwrap()).unwrap();
+            if (answer["decision"] == "allow") != runs {
+                wrong.push(format!("{body} -> {answer}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_patch_without_a_readable_file_runs_where_no_path_is_forbidden() {
+        let call = json!({ "diff": "*** Update File: key" });
+        let forbids = |kw: &str| [kw.to_owned()];
+        assert!(crate::rules::check_rules("apply_patch", &call, &[], &[]).0);
+        assert!(crate::rules::check_rules("apply_patch", &call, &[], &forbids("git push")).0);
+    }
 
     #[tokio::test]
     async fn why_route_serves_recent_exec_denials() {

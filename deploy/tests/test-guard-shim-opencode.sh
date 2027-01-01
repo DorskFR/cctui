@@ -29,7 +29,7 @@ if (names.length !== 1) {
   console.log(`EXPORTS:${names.join(",")}`);
   process.exit(0);
 }
-const hooks = await mod[names[0]]({});
+const hooks = await mod[names[0]]({ directory: process.env.FOLDER });
 const tool = process.argv[3] === "-" ? undefined : process.argv[3];
 const args = JSON.parse(process.argv[4]);
 try {
@@ -66,6 +66,9 @@ check "posts the opencode dialect with Claude tool names" \
 run edit '{"filePath":"/w/a.rs","oldString":"a","newString":"b"}'
 check "file tools carry file_path" "Edit /w/a.rs" \
     "$(last_request | sed 's/^[^ ]* //' | jq -r '"\(.tool_name) \(.tool_input.file_path)"')"
+FOLDER=/w/repo run edit '{"filePath":"../a.rs","oldString":"a","newString":"b"}'
+check "the folder of the session goes along" "/w/repo" \
+    "$(last_request | sed 's/^[^ ]* //' | jq -r .cwd)"
 run github_create_issue '{"title":"t"}'
 check "MCP tools pass through" "github_create_issue" \
     "$(last_request | sed 's/^[^ ]* //' | jq -r .tool_name)"

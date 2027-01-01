@@ -2,7 +2,7 @@
 //! `/transition` validation, and guard-proxy policy writing.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,8 +16,9 @@ use crate::ir::WorkflowStep;
 use crate::parser::{JudgeQuestion, expand_set};
 use crate::proxy_sync::{self, Handshake};
 use crate::rules::{
-    check_rules, comments_are_unsure, has_inner_paren, quotes_may_be_astray, refused_commands,
-    segment_needs_bash_grant, segments_to_judge, split_bash_segments, target_path, without_env,
+    check_rules, comments_are_unsure, forbidden_file, has_inner_paren, quotes_may_be_astray,
+    refused_commands, segment_needs_bash_grant, segments_to_judge, split_bash_segments,
+    target_path, without_env,
 };
 use crate::tally::{Refused, Tally};
 
@@ -565,7 +566,7 @@ impl WorkflowEngine {
     /// Evaluate a pre-tool check for `tool` / `tool_input`.
     #[must_use]
     pub fn check(&self, tool: &str, tool_input: &Value) -> Verdict {
-        self.judge(tool, tool_input, false)
+        self.judge(None, tool, tool_input, false)
     }
 
     pub const fn tally(&self) -> &Tally {
@@ -575,10 +576,17 @@ impl WorkflowEngine {
     /// [`Self::check`] for a harness that runs the call whatever the answer: the log says what the
     /// rules would have refused.
     pub fn watch(&self, tool: &str, tool_input: &Value) -> Verdict {
-        self.judge(tool, tool_input, true)
+        self.judge(None, tool, tool_input, true)
     }
 
-    fn judge(&self, tool: &str, tool_input: &Value, watched: bool) -> Verdict {
+    /// [`Self::check`], or [`Self::watch`] when `watched`, of a call made in the folder `from`.
+    pub(crate) fn judge(
+        &self,
+        from: Option<&Path>,
+        tool: &str,
+        tool_input: &Value,
+        watched: bool,
+    ) -> Verdict {
         // A transition holds the lock while its gate runs. A watched call must not wait for it, and
         // belongs to the step that is still active.
         let _guard =
@@ -625,6 +633,9 @@ impl WorkflowEngine {
                 (verdict.0, verdict.1)
             },
         );
+        if ok && let Some(why) = forbidden_file(tool, tool_input, from, &disallowed) {
+            (ok, reason) = (false, why);
+        }
         if !ok
             && tool == "Bash"
             && let Some(grants) = self.grants.get(&step_u)
@@ -648,7 +659,7 @@ impl WorkflowEngine {
             if self.grants.contains_key(&step_u) {
                 return Verdict::deny(format!("[Step {step_u}] {reason}"));
             }
-            let way = self.way_on(step_u, tool, tool_input, behind.as_ref());
+            let way = self.way_on(step_u, from, tool, tool_input, behind.as_ref());
             Verdict::deny(format!("[Step {step_u}] {reason}. {way}"))
         };
         if !ok && watched {
@@ -765,6 +776,7 @@ impl WorkflowEngine {
     fn way_on(
         &self,
         step: u32,
+        from: Option<&Path>,
         tool: &str,
         tool_input: &Value,
         behind: Option<&(u32, String)>,
@@ -784,6 +796,7 @@ impl WorkflowEngine {
             .filter(|other| {
                 let (allowed, disallowed) = self.rules_of(*other);
                 check_rules(tool, tool_input, &allowed, &disallowed).0
+                    && forbidden_file(tool, tool_input, from, &disallowed).is_none()
             })
             .collect();
         let next = self.steps.get(&step).map_or(&[][..], |s| s.transition.to.as_slice());

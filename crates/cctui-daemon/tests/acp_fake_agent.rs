@@ -1507,8 +1507,10 @@ mod scenarios {
     const GUARD_REASON: &str = "[Step 2] reading files is disallowed in this step";
 
     /// A Yolo turn whose one permission request the guard answers: no card,
-    /// and what the agent was sent.
-    async fn guarded_yolo_turn(guard_url: &str) -> anyhow::Result<(Vec<AdapterEvent>, Value)> {
+    /// what the agent was sent, and the folder of the session.
+    async fn guarded_yolo_turn(
+        guard_url: &str,
+    ) -> anyhow::Result<(Vec<AdapterEvent>, Value, String)> {
         let mut script = full_script();
         script["turn"] = json!("permission");
         guarded_yolo_turn_with(guard_url, &script).await
@@ -1517,8 +1519,9 @@ mod scenarios {
     async fn guarded_yolo_turn_with(
         guard_url: &str,
         script: &Value,
-    ) -> anyhow::Result<(Vec<AdapterEvent>, Value)> {
+    ) -> anyhow::Result<(Vec<AdapterEvent>, Value, String)> {
         let mut h = start(&FAKE_ROW, &exe());
+        let folder = h.cwd.clone();
         h.spawn_guarded(script, Some(PermissionMode::Yolo), "do it", guard_url).await;
         let events = h.until(is_idle, Duration::from_secs(30)).await?;
         anyhow::ensure!(
@@ -1532,7 +1535,7 @@ mod scenarios {
         h.until(|e| matches!(e, AdapterEvent::SessionEnded { .. }), Duration::from_secs(15))
             .await?;
         h.finish().await;
-        Ok((events, answer))
+        Ok((events, answer, folder))
     }
 
     fn guard_note(events: &[AdapterEvent], needle: &str) -> bool {
@@ -1551,7 +1554,7 @@ mod scenarios {
             "_meta": { "reason": GUARD_REASON },
         }))
         .await?;
-        let (events, answer) = guarded_yolo_turn(&guard.url).await?;
+        let (events, answer, folder) = guarded_yolo_turn(&guard.url).await?;
         anyhow::ensure!(
             answer
                 == json!({
@@ -1573,7 +1576,7 @@ mod scenarios {
         anyhow::ensure!(seen[0].0.starts_with("POST /check?dialect=acp "), "{seen:#?}");
         anyhow::ensure!(
             seen[0].1
-                == json!({ "tool_name": "Read", "tool_input": { "path": ".", "file_path": "." } }),
+                == json!({ "tool_name": "Read", "tool_input": { "path": ".", "file_path": "." }, "cwd": folder }),
             "the guard is asked in its own tool vocabulary: {seen:#?}"
         );
         Ok(())
@@ -1584,7 +1587,7 @@ mod scenarios {
             "outcome": { "outcome": "selected", "optionId": "allow_once" },
         }))
         .await?;
-        let (events, answer) = guarded_yolo_turn(&guard.url).await?;
+        let (events, answer, _) = guarded_yolo_turn(&guard.url).await?;
         anyhow::ensure!(
             answer == json!({ "outcome": { "outcome": "selected", "optionId": "allow-once" } }),
             "yolo still auto-allows once: {answer}"
@@ -1628,7 +1631,7 @@ mod scenarios {
 
     pub async fn an_unreachable_guard_fails_closed() -> anyhow::Result<()> {
         let url = super::fake_guard::dead_url().await?;
-        let (events, answer) = guarded_yolo_turn(&url).await?;
+        let (events, answer, _) = guarded_yolo_turn(&url).await?;
         anyhow::ensure!(
             answer["outcome"] == json!({ "outcome": "selected", "optionId": "reject-once" }),
             "an unreachable guard rejects: {answer}"
@@ -1675,7 +1678,7 @@ mod scenarios {
         let mut script = full_script();
         script["turn"] = json!("permission");
         script["permissionToolCall"] = gemini_shell("git push origin main");
-        let (events, answer) = guarded_yolo_turn_with(&guard.url, &script).await?;
+        let (events, answer, folder) = guarded_yolo_turn_with(&guard.url, &script).await?;
         let modes = modes(&events);
         anyhow::ensure!(
             !modes.is_empty()
@@ -1686,7 +1689,7 @@ mod scenarios {
         anyhow::ensure!(
             seen.len() == 1
                 && seen[0].1
-                    == json!({ "tool_name": "Bash", "tool_input": { "command": "git push origin main" } }),
+                    == json!({ "tool_name": "Bash", "tool_input": { "command": "git push origin main" }, "cwd": folder }),
             "the guard sees the command as Bash: {seen:#?}"
         );
         anyhow::ensure!(

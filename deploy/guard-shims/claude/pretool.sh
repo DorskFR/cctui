@@ -42,7 +42,8 @@ url=${2:-${CCTUI_GUARD_URL:-}}
 input=$(cat) || block "cctui-guard shim: cannot read the hook input — failing closed"
 body=$(printf '%s' "$input" | jq -ce '
     {tool_name: (.tool_name | select(type == "string" and . != "")),
-     tool_input: (.tool_input // {})}' 2>/dev/null) \
+     tool_input: (.tool_input // {})}
+    + (if .cwd | type == "string" then {cwd} else {} end)' 2>/dev/null) \
     || block "cctui-guard shim: hook input is not a tool call — failing closed"
 
 resp=$(printf '%s' "$body" | curl -q -sS -f --noproxy '*' --max-time "$limit" \
