@@ -1716,6 +1716,11 @@ impl AdapterRunning {
                 .try_push(command)
                 .map_err(|err| refused(*err, "maintenance queue is full"));
         }
+        if let (Some(lane), Some(local_id)) =
+            (self.maintenance.as_ref(), crate::maintenance::woken(&command))
+        {
+            lane.keep(local_id);
+        }
         self.commands_tx.try_send(command).map_err(|err| refused(err, "command queue is full"))
     }
 
@@ -2251,9 +2256,10 @@ enum PurgeSink {
 }
 
 impl PurgeSink {
-    async fn send(&self, command: AdapterCommand) -> Result<(), ()> {
+    /// `asked` is when the removal was asked for.
+    async fn send(&self, command: AdapterCommand, asked: tokio::time::Instant) -> Result<(), ()> {
         match self {
-            Self::Lane(lane) => lane.push(command).await.map_err(drop),
+            Self::Lane(lane) => lane.push(command, asked).await.map_err(drop),
             Self::Direct(tx) => tx.send(command).await.map_err(drop),
         }
     }
@@ -2274,6 +2280,7 @@ async fn purge_leaked_jobs(
     leaked: Vec<String>,
 ) {
     let total = leaked.len();
+    let asked = tokio::time::Instant::now();
     let mut sent = 0usize;
     for local_id in leaked {
         if !still_there(&known_jobs(&jobs_root), &local_id) {
@@ -2289,7 +2296,7 @@ async fn purge_leaked_jobs(
                 tracing::info!(sent, total, "adapter stopped; leaked job purge interrupted");
                 return;
             }
-            res = sink.send(command) => {
+            res = sink.send(command, asked) => {
                 if res.is_err() {
                     tracing::info!(sent, total, "adapter command channel closed; leaked job purge interrupted");
                     return;

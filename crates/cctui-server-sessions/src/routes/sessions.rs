@@ -3991,7 +3991,8 @@ pub async fn send_message<S: SessionsContext>(
             client_purge::record(state.pool(), &session_id, command_id, &req.content).await?;
         }
         crate::client_purge::refuse_while_deleting(state.pool(), &session_id).await?;
-        Box::pin(send_reply(&state, &ctx, &session_id, req, person, command_id)).await
+        let from = Sender { person, may_revive: client.is_none() };
+        Box::pin(send_reply(&state, &ctx, &session_id, req, from, command_id)).await
     }
     .await;
     if client.is_some() && sent.is_err() {
@@ -4014,6 +4015,13 @@ pub async fn send_message<S: SessionsContext>(
     ))
 }
 
+struct Sender {
+    /// Whether the words are somebody's own.
+    person: bool,
+    /// Whether it may archive the session, and so take it out of the archive.
+    may_revive: bool,
+}
+
 /// Hands a message to the session's daemon under `command_id`. `Some` when it
 /// went elsewhere: into a follow-up, or on hold.
 #[tracing::instrument(target = "otel", skip_all, fields(user_id = %ctx.user_id, session_id = %session_id))]
@@ -4022,7 +4030,7 @@ async fn send_reply<S: SessionsContext>(
     ctx: &AuthContext,
     session_id: &str,
     req: MessageRequest,
-    person: bool,
+    Sender { person, may_revive }: Sender,
     command_id: uuid::Uuid,
 ) -> Result<Option<cctui_proto::api::SpawnResponse>, AppError> {
     let turn_key = req.turn_id.map(|t| t.to_string());
@@ -4041,6 +4049,7 @@ async fn send_reply<S: SessionsContext>(
     if !person && let Some(held) = held_cold(state, session_id, &req.content).await {
         return Ok(Some(held));
     }
+    let revived = crate::revival::take_back(state, session_id, may_revive).await?;
     let (content, taken) = if person {
         crate::cold_hold::fold(state, session_id, req.content).await
     } else {
@@ -4071,6 +4080,7 @@ async fn send_reply<S: SessionsContext>(
     )
     .await;
     crate::cold_hold::folded(state, taken, dispatch.is_ok()).await;
+    crate::revival::settle(state, session_id, revived, ctx.user_id, dispatch.is_ok()).await;
     if let Err(err) = dispatch {
         use crate::bus::BusError;
         let status = match err {
@@ -4749,7 +4759,7 @@ pub async fn resume_session<S: SessionsContext>(
 /// Make sure a revived session holds a spawn capability before it relaunches, so
 /// the `CctuiAgent` it is shown is one every replica lets it use.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id))]
-async fn regrant_spawn_capability<S: SessionsContext>(state: &S, session_id: &str) {
+pub(crate) async fn regrant_spawn_capability<S: SessionsContext>(state: &S, session_id: &str) {
     if state.spawn_capability_for(session_id).await.is_none() {
         tracing::warn!(%session_id, "no spawn capability could be granted on revival");
     }

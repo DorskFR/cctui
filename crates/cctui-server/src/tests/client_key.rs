@@ -1324,6 +1324,51 @@ async fn a_page_message_another_server_was_slow_with_is_sent_again_as_the_same_o
     w.gone().await;
 }
 
+#[tokio::test]
+async fn only_who_may_archive_writes_to_an_archived_session() {
+    let Some(mut w) = world("client_key_archived").await else { return };
+    let key = w.client().await;
+    let (own, _) = w.started(&key).await;
+    while w.commands.try_recv().is_ok() {}
+    sqlx::query(
+        "UPDATE sessions SET status = 'archived', archived_at = now() - interval '1 day' \
+          WHERE id = $1",
+    )
+    .bind(&own)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let status = async |pool: sqlx::PgPool| -> String {
+        sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
+            .bind(&own)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let frame = json!({
+        "type": "message", "session_id": own, "content": "go on", "client_msg_id": "m",
+        "turn_id": Uuid::new_v4(),
+    });
+    let refused = |e: &ServerEvent| matches!(e, ServerEvent::MessageAck { ok: false, .. });
+
+    let path = format!("/api/v1/sessions/{own}/message");
+    let (code, res) =
+        w.call(&key.token, Method::POST, &path, Some(json!({ "content": "go on" }))).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{res}");
+    let mut program = w.socket(&key.token).await.unwrap();
+    program.send(frame.clone()).await;
+    program.until(refused).await;
+    assert!(w.commands.try_recv().is_err(), "nothing reached the daemon");
+    assert_eq!(status(w.pool.clone()).await, "archived");
+
+    let mut page = w.socket(&w.person).await.unwrap();
+    page.send(frame).await;
+    page.until(|e| matches!(e, ServerEvent::MessageAck { ok: true, .. })).await;
+    assert!(w.commands.try_recv().is_ok());
+    assert_eq!(status(w.pool.clone()).await, "inactive");
+    w.gone().await;
+}
+
 /// A person's key delivers to a cold session, a machine's is held: a program
 /// speaks for the person who made its key.
 #[tokio::test]
