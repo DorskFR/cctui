@@ -78,27 +78,30 @@ describe('a press on Allow', () => {
 	const deny = () => buttons().find((b) => b.textContent?.trim() === 'Deny') as HTMLButtonElement;
 
 	it('answers nothing right after a card came or went', async () => {
-		settle.ms = 60;
+		settle.ms = 600;
+		let now = performance.now();
+		const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
 		try {
 			const onrespond = await render(base);
 			allow().click();
 			deny().click();
 			expect(onrespond, 'the press was meant for the card before').not.toHaveBeenCalled();
-			await new Promise((r) => setTimeout(r, 80));
+			now += 601;
 
 			const above = mount(PermissionCard, {
 				target: document.body,
 				props: { req: { ...base, request_id: 'call-0' }, onrespond: vi.fn() } as never
 			});
 			await flush();
-			await new Promise((r) => setTimeout(r, 80));
+			now += 601;
 			unmount(above);
 			allow().click();
 			expect(onrespond, 'the card above was answered and this one moved up').not.toHaveBeenCalled();
-			await new Promise((r) => setTimeout(r, 80));
+			now += 601;
 			allow().click();
 			expect(onrespond).toHaveBeenCalledExactlyOnceWith('call-1', true);
 		} finally {
+			clock.mockRestore();
 			settle.ms = 0;
 		}
 	});
