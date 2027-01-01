@@ -330,6 +330,11 @@ export class PaneModel extends PaneInputsHolder {
 		$effect(() => {
 			if (!this.stream.working) untrack(() => this.search.turnEnded());
 		});
+		// A page opened in the middle of a command gets nothing until it ends.
+		$effect(() => {
+			if (this.stream.live.length > 0 || this.session.bucket !== 'working') return;
+			untrack(() => this.stream.turnFound());
+		});
 		// A failed turn and a dead session send no end of turn. The list knows, but
 		// it runs behind the events: believe it once nothing has come for a while.
 		$effect(() => {

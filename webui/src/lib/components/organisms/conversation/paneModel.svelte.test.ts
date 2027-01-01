@@ -163,6 +163,30 @@ describe('a turn that ends without saying so', () => {
 	});
 });
 
+describe('a page opened in the middle of a turn', () => {
+	const row = (bucket: 'working' | 'done') => session({ bucket } as Partial<SessionListItem>);
+
+	it('works from the start', () => {
+		const { props, pane } = build();
+		expect(pane.stream.working).toBe(false);
+		props.opened = row('working');
+		flushSync();
+		expect(pane.stream.working).toBe(true);
+		const leave = pane.stream.subscribe('s1');
+		flushSync();
+		expect(pane.stream.working).toBe(true);
+		leave();
+	});
+
+	it('believes the events once one has come', () => {
+		const { props, pane } = build();
+		pane.stream.live = [{ type: 'turn_end', ts: 1 } as unknown as (typeof pane.stream.live)[number]];
+		props.opened = row('working');
+		flushSync();
+		expect(pane.stream.working).toBe(false);
+	});
+});
+
 describe('pane effects track only the props they read', () => {
 	it('does not reset the scroll when the list hands over a fresh copy of the same session', () => {
 		const { props, spies } = build();
