@@ -7,6 +7,10 @@
 //! nudges them with "continue", backing off 1, 2 and 4 minutes; after the third
 //! nudge the session is left alone and reported through ntfy.
 //!
+//! A session stopped because the provider refused its account is a third case,
+//! and needs no setting: once the account is signed in again the session gets
+//! one "continue", at a moment of its own within [`SPREAD_SECS`].
+//!
 //! Each nudge carries a timestamp so the `stream_events` dedup index does not
 //! swallow a repeated identical "continue".
 
@@ -40,6 +44,35 @@ pub const LOOKBACK_SECS: i64 = 6 * 3600;
 /// Rows examined per sweep. The reaper runs every 30 s, so a backlog drains
 /// quickly without one sweep monopolising the pool.
 pub const BATCH: i64 = 50;
+
+/// How long a stop on a refused account is remembered.
+pub const REFUSED_LOOKBACK_SECS: i64 = 24 * 3600;
+
+/// The sessions one sign-in wakes start within this time, not all at once.
+pub const SPREAD_SECS: i32 = 180;
+
+/// An armed start this long overdue was held up, like by a second refusal: it is spread anew.
+const STALE_SECS: i64 = 120;
+
+/// What the gateway answers while the provider refuses the session's account
+/// (`AuthStage::ProviderOauth`).
+const ACCOUNT_REFUSED: &str =
+    "API Error: 401 cctui accepted the session token, but the upstream LLM provider returned 401";
+
+/// Whether the session stopped because the provider refused its account.
+#[must_use]
+pub fn is_account_refused(text: &str) -> bool {
+    let text = text.trim_start();
+    text.strip_prefix("Please run /login · ").unwrap_or(text).starts_with(ACCOUNT_REFUSED)
+}
+
+fn renewed_prompt(now: DateTime<Utc>) -> String {
+    format!(
+        "[cctui auto-resume {}] The model account was refused and is signed in again. Your last \
+         turn ended on that error. Continue from where you left off.",
+        now.format("%Y-%m-%dT%H:%M:%SZ")
+    )
+}
 
 /// The error family Claude Code writes when a stream is cut. Only transport
 /// failures are listed: an error the model would hit again on retry (invalid
@@ -148,20 +181,24 @@ pub const STUCK_SELECT: &str = concat!(
         WHERE e.event_type = 'message' \
           AND e.payload->>'role' = 'assistant' \
           AND e.payload->>'text' LIKE 'API Error:%' \
-          AND e.created_at >= now() - ($1 || ' seconds')::interval \
+          AND e.created_at >= now() - ($6 || ' seconds')::interval \
         UNION ALL \
         SELECT e.session_id, e.id, e.created_at, e.payload->>'text' AS text \
         FROM stream_events e \
         WHERE e.event_type = 'message' \
           AND e.payload->>'role' = 'assistant' \
           AND e.payload->>'text' LIKE 'Please run /login%' \
-          AND e.created_at >= now() - ($1 || ' seconds')::interval \
+          AND e.created_at >= now() - ($6 || ' seconds')::interval \
      ), last_err AS ( \
-        SELECT DISTINCT ON (session_id) * FROM error_candidates \
+        SELECT DISTINCT ON (session_id) *, \
+               (text LIKE $7 || '%' OR text LIKE 'Please run /login · ' || $7 || '%') AS refused \
+        FROM error_candidates \
         ORDER BY session_id, created_at DESC, id DESC \
      ), eligible AS ( \
      SELECT le.session_id, s.session_name, le.id AS event_id, le.created_at AS error_at, \
-            le.text, s.machine_uuid, s.adapter_id, \
+            le.text, le.refused, s.machine_uuid, s.adapter_id, \
+            COALESCE((SELECT us.data->'autoResumeOnConnectionLoss' = 'true'::jsonb \
+                      FROM user_settings us WHERE us.user_id = s.user_id), false) AS opted_in, \
             EXISTS (SELECT 1 FROM session_tokens st \
                     JOIN account_providers ap ON ap.id = st.account_id \
                     WHERE st.session_id = s.id AND ap.family = 'anthropic') AS gateway_bound, \
@@ -183,8 +220,6 @@ pub const STUCK_SELECT: &str = concat!(
     " AND s.machine_uuid IS NOT NULL AND (s.status <> ALL($3) OR ",
     live_after_end!("s"),
     ") AND ($5::text IS NULL OR s.id = $5) \
-       AND COALESCE((SELECT us.data->'autoResumeOnConnectionLoss' = 'true'::jsonb \
-                     FROM user_settings us WHERE us.user_id = s.user_id), false) \
        AND NOT EXISTS (SELECT 1 FROM events ev WHERE ev.session_id = s.id \
                        AND ev.occurred_at >= le.created_at \
                        AND ev.kind IN ('session.killed', 'session.interrupted')) \
@@ -194,7 +229,21 @@ pub const STUCK_SELECT: &str = concat!(
              AND (n.event_type = 'tool_use' \
                   OR (n.event_type = 'message' \
                       AND n.payload->>'role' IN ('assistant', 'user')))) \
-     ) SELECT * FROM eligible WHERE ( \
+     ) SELECT * FROM eligible WHERE (refused \
+        AND adapter_id = 'claude-code' \
+        AND (COALESCE(tracked_attempts, 0) = 0 OR made_progress) \
+        AND (SELECT NOT ap.needs_reauth AND ap.family = 'anthropic' FROM session_tokens st \
+             JOIN account_providers ap ON ap.id = st.account_id \
+             WHERE st.session_id = eligible.session_id \
+             ORDER BY st.revoked_at IS NULL DESC, st.created_at DESC LIMIT 1) \
+        AND NOT EXISTS (SELECT 1 FROM inbox_events mine \
+             JOIN inbox_events later ON later.lane_id = mine.lane_id AND later.seq > mine.seq \
+             WHERE mine.delivered_session_id = eligible.session_id \
+               AND mine.source = 'schedule' AND later.source = 'schedule' \
+               AND later.status IN ('pending', 'claimed', 'delivered') \
+               AND later.delivered_session_id IS DISTINCT FROM eligible.session_id) \
+     ) OR (opted_in AND NOT refused \
+      AND error_at >= now() - ($1 || ' seconds')::interval AND ( \
        (text LIKE 'API Error:%' AND text ILIKE ANY(ARRAY[ \
            '%connection lost%', '%server error mid-response%', '%the response stopped arriving%', \
            '%stalled before a response%', '%went to sleep%'])) \
@@ -202,7 +251,7 @@ pub const STUCK_SELECT: &str = concat!(
            AND (text LIKE 'API Error: 401 %' OR text LIKE 'Please run /login · API Error: 401 %') \
            AND (text LIKE '%Invalid bearer token%' \
                 OR text LIKE '%cctui gateway rejected the session token%'))) \
-       AND (tracked_state IS DISTINCT FROM 'exhausted' OR made_progress) \
+       AND (tracked_state IS DISTINCT FROM 'exhausted' OR made_progress)) \
      ORDER BY error_at, event_id LIMIT $2"
 );
 
@@ -213,6 +262,7 @@ pub struct StuckRow {
     event_id: i64,
     pub error_at: DateTime<Utc>,
     text: Option<String>,
+    pub refused: bool,
     machine_uuid: uuid::Uuid,
     adapter_id: String,
     pub gateway_bound: bool,
@@ -221,6 +271,29 @@ pub struct StuckRow {
     pub tracked_attempts: Option<i32>,
     tracked_next_at: Option<DateTime<Utc>>,
     tracked_state: Option<String>,
+}
+
+/// The stuck sessions, or only `session`. `daemons` can repair a worker's gateway sign-in.
+#[tracing::instrument(target = "otel", skip_all)]
+pub async fn stuck(
+    pool: &sqlx::PgPool,
+    daemons: Vec<uuid::Uuid>,
+    session: Option<&str>,
+) -> sqlx::Result<Vec<StuckRow>> {
+    sqlx::query_as(STUCK_SELECT)
+        .bind(LOOKBACK_SECS.to_string())
+        .bind(BATCH)
+        .bind(SessionRowStatus::names(SessionRowStatus::NOT_RESUMABLE))
+        .bind(daemons)
+        .bind(session)
+        .bind(REFUSED_LOOKBACK_SECS.to_string())
+        .bind(ACCOUNT_REFUSED)
+        .fetch_all(pool)
+        .await
+}
+
+fn repairing_daemons<S: SessionsContext>(state: &S) -> Vec<uuid::Uuid> {
+    state.auth_recovery_daemons().iter().map(|entry| *entry.key()).collect()
 }
 
 /// A manual retry may repair a gateway-bound Claude worker even when automatic
@@ -262,15 +335,7 @@ pub async fn should_recover_gateway_auth<S: SessionsContext>(state: &S, session_
 /// logged and retried on the next tick.
 #[tracing::instrument(target = "otel", skip_all)]
 pub async fn sweep<S: SessionsContext>(state: &S) {
-    let rows: Vec<StuckRow> = match sqlx::query_as(STUCK_SELECT)
-        .bind(LOOKBACK_SECS.to_string())
-        .bind(BATCH)
-        .bind(SessionRowStatus::names(SessionRowStatus::NOT_RESUMABLE))
-        .bind(state.auth_recovery_daemons().iter().map(|entry| *entry.key()).collect::<Vec<_>>())
-        .bind(None::<&str>)
-        .fetch_all(state.pool())
-        .await
-    {
+    let rows = match stuck(state.pool(), repairing_daemons(state), None).await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("auto-resume sweep query failed: {e}");
@@ -280,6 +345,10 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
 
     let now = Utc::now();
     for row in rows {
+        if row.refused {
+            renewed(state, &row, now).await;
+            continue;
+        }
         let recover_auth = row.text.as_deref().is_some_and(is_gateway_auth_error);
         if recover_auth {
             if row.adapter_id != "claude-code"
@@ -306,6 +375,52 @@ pub async fn sweep<S: SessionsContext>(state: &S) {
     }
 }
 
+/// The one start of a session whose account is signed in again. The first look
+/// only picks its moment, so that the sessions of one account don't start together.
+async fn renewed<S: SessionsContext>(state: &S, row: &StuckRow, now: DateTime<Utc>) {
+    let armed = (row.tracked_event_id == Some(row.event_id) && row.tracked_attempts == Some(0))
+        .then_some(row.tracked_next_at)
+        .flatten();
+    match armed {
+        Some(due) if now < due => {}
+        Some(due) if now < due + Duration::seconds(STALE_SECS) => {
+            fire(state, row, 1, now, false).await;
+        }
+        _ => {
+            let attempts = row.tracked_attempts.unwrap_or(0);
+            if let Err(e) = arm(state.pool(), &row.session_id, row.event_id, attempts).await {
+                tracing::warn!(session_id = %row.session_id, "auto-resume row update failed: {e}");
+            }
+        }
+    }
+}
+
+/// Plans the start at a random moment within [`SPREAD_SECS`]. `attempts` is what the
+/// row was seen with: another server that sent meanwhile keeps its row.
+pub async fn arm(
+    pool: &sqlx::PgPool,
+    session_id: &str,
+    error_event_id: i64,
+    attempts: i32,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO session_auto_resume \
+            (session_id, error_event_id, attempts, state, next_attempt_at, updated_at) \
+         VALUES ($1, $2, 0, 'pending', now() + random() * $3 * interval '1 second', now()) \
+         ON CONFLICT (session_id) DO UPDATE SET \
+            error_event_id = EXCLUDED.error_event_id, attempts = 0, state = 'pending', \
+            next_attempt_at = EXCLUDED.next_attempt_at, last_error = NULL, updated_at = now() \
+         WHERE session_auto_resume.attempts = $4",
+    )
+    .bind(session_id)
+    .bind(error_event_id)
+    .bind(SPREAD_SECS)
+    .bind(attempts)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Record nudge number `attempt`, then send it. Recording first is the claim:
 /// a sweep that loses the race to record the same attempt sends nothing. A
 /// daemon that is away right now gets the next attempt after the backoff,
@@ -320,15 +435,9 @@ async fn fire<S: SessionsContext>(
     let session_id = &row.session_id;
     // Re-read immediately before claiming: a human reply/interrupt or progress
     // may have arrived while this batch waited on another daemon.
-    let current = sqlx::query_as::<_, StuckRow>(STUCK_SELECT)
-        .bind(LOOKBACK_SECS.to_string())
-        .bind(BATCH)
-        .bind(SessionRowStatus::names(SessionRowStatus::NOT_RESUMABLE))
-        .bind(state.auth_recovery_daemons().iter().map(|entry| *entry.key()).collect::<Vec<_>>())
-        .bind(session_id)
-        .fetch_optional(state.pool())
-        .await;
-    if !current.is_ok_and(|value| value.is_some_and(|latest| latest.event_id == row.event_id)) {
+    let current = stuck(state.pool(), repairing_daemons(state), Some(session_id)).await;
+    if !current.is_ok_and(|rows| rows.first().is_some_and(|latest| latest.event_id == row.event_id))
+    {
         return;
     }
     let previous = row.tracked_event_id.zip(row.tracked_attempts);
@@ -354,7 +463,9 @@ async fn fire<S: SessionsContext>(
         command_id,
         cctui_proto::adapter::AdapterCommand::Reply {
             local_id: session_id.clone(),
-            text: if recover_auth {
+            text: if row.refused {
+                renewed_prompt(now)
+            } else if recover_auth {
                 format!("[cctui auto-resume {} attempt {attempt}/{MAX_ATTEMPTS}] The worker's gateway configuration was restored for this retry. Continue from where you left off.", now.format("%Y-%m-%dT%H:%M:%SZ"))
             } else { resume_prompt(now, attempt) },
             ask_picks: None,
@@ -383,6 +494,13 @@ async fn fire<S: SessionsContext>(
         Err(err) => {
             state.pending_commands().remove(&command_id);
             tracing::warn!(%session_id, attempt, %err, "auto-resume nudge could not be dispatched");
+            if row.refused {
+                // Nothing was sent: the one try is still due, when the machine is back.
+                if let Err(e) = arm(state.pool(), session_id, row.event_id, 1).await {
+                    tracing::warn!(%session_id, "auto-resume row update failed: {e}");
+                }
+                return;
+            }
             let _ = sqlx::query(
                 "UPDATE session_auto_resume SET last_error = $3, updated_at = now() \
                  WHERE session_id = $1 AND error_event_id = $2",
@@ -690,17 +808,7 @@ mod tests {
                 .fetch_one(pool)
                 .await
                 .unwrap();
-        sqlx::query_as(STUCK_SELECT)
-            .bind(super::LOOKBACK_SECS.to_string())
-            .bind(super::BATCH)
-            .bind(crate::store::sessions::SessionRowStatus::names(
-                crate::store::sessions::SessionRowStatus::NOT_RESUMABLE,
-            ))
-            .bind(vec![machine])
-            .bind(sid)
-            .fetch_optional(pool)
-            .await
-            .unwrap()
+        super::stuck(pool, vec![machine], Some(sid)).await.unwrap().pop()
     }
 
     async fn opt_in(pool: &sqlx::PgPool, sid: &str) {
@@ -776,18 +884,9 @@ mod tests {
             message(&pool, &other, "assistant", "API Error: 400 prompt is too long").await;
         }
         message(&pool, &sid, "assistant", "API Error: Connection lost mid-response").await;
-        let rows: Vec<super::StuckRow> = sqlx::query_as(STUCK_SELECT)
-            .bind(super::LOOKBACK_SECS.to_string())
-            .bind(super::BATCH)
-            .bind(crate::store::sessions::SessionRowStatus::names(
-                crate::store::sessions::SessionRowStatus::NOT_RESUMABLE,
-            ))
-            .bind(Vec::<uuid::Uuid>::new())
-            .bind(None::<&str>)
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+        let rows = super::stuck(&pool, Vec::new(), None).await.unwrap();
         assert!(rows.iter().any(|row| row.session_id == sid));
-        assert!(rows.iter().all(|row| row.text.as_deref().is_some_and(super::is_connection_loss)));
+        let retryable = |t: &str| super::is_connection_loss(t) || super::is_account_refused(t);
+        assert!(rows.iter().all(|row| row.text.as_deref().is_some_and(retryable)));
     }
 }

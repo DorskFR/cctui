@@ -17,6 +17,7 @@ pub mod producers;
 pub mod prompts;
 pub mod quiet;
 pub mod retention;
+pub mod signed_out;
 pub mod store;
 pub mod tokens;
 pub mod web_push;

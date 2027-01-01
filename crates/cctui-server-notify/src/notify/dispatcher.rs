@@ -289,6 +289,7 @@ impl Target<'_> {
                 Some(format!("/dispatch-failures?record={id}"))
             }
             (Some(super::limit_reset::SUBJECT), Some(id)) => super::limit_reset::path(id),
+            (Some(super::signed_out::SUBJECT), Some(id)) => super::signed_out::path(id),
             _ => None,
         }
     }

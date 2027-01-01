@@ -36,6 +36,7 @@ pub fn clear_account_reauth(state: &impl CredentialContext, account_id: Uuid) {
     if state.account_reauth().remove(&account_id).is_none() {
         return; // not flagged — nothing to clear
     }
+    state.account_signed_in(account_id);
     let pool = state.pool().clone();
     tokio::spawn(async move {
         if let Err(e) = sqlx::query(

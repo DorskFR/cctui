@@ -151,6 +151,11 @@ pub trait CredentialContext: Sync {
     fn account_reauth(&self) -> &DashMap<Uuid, ()>;
     fn vault_key(&self) -> Vec<u8>;
 
+    /// The provider refused the account's sign-in itself: only a person can mend it.
+    fn account_signed_out(&self, _provider: Uuid) {}
+    /// The account works again.
+    fn account_signed_in(&self, _provider: Uuid) {}
+
     /// Off, an account service token resolves exactly like an unknown token.
     fn service_tokens(&self) -> bool {
         true

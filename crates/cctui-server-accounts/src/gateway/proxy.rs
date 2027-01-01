@@ -1342,6 +1342,7 @@ async fn after_provider_401(
     let upstream = send_counted(state, acct, request).await?;
     if upstream.status() == reqwest::StatusCode::UNAUTHORIZED {
         hold_forced_refresh(acct.id, &fresh);
+        state.account_signed_out(acct.id);
         return refused("upstream provider rejected the account's refreshed credentials");
     }
     tracing::info!(account = %acct.id, "provider 401 recovered by a token refresh");

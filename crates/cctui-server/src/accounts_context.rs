@@ -84,6 +84,12 @@ impl CredentialContext for AppState {
     fn account_reauth(&self) -> &dashmap::DashMap<uuid::Uuid, ()> {
         &self.account_reauth
     }
+    fn account_signed_out(&self, provider: Uuid) {
+        cctui_server_notify::notify::signed_out::tell(&self.pool, &self.config, provider);
+    }
+    fn account_signed_in(&self, provider: Uuid) {
+        cctui_server_notify::notify::signed_out::signed_in(&self.pool, &self.config, provider);
+    }
     fn vault_key(&self) -> Vec<u8> {
         cctui_server_kernel::crypto::vault_key()
     }

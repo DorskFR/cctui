@@ -8,7 +8,7 @@ import { ApiError, api } from './api';
 import { path } from '@bindings/routes';
 import { endpoints } from './queries/endpoints';
 import { m } from '#lib/paraglide/messages.js';
-import { providerHref } from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
+import { accountHref, providerHref } from '#lib/components/organisms/accounts/account-page/account-nav.logic.ts';
 
 const PAGE = 50;
 const UNREAD = new Set(['pending', 'delivered']);
@@ -107,6 +107,12 @@ function limitResetOf(n: Notice): [string, string] | null {
 	return account && provider ? [account, provider] : null;
 }
 
+/** The account a signed-out notice names. */
+function signedOutOf(n: Notice): string | null {
+	if (n.subject_kind !== 'signed_out' || !n.subject_id) return null;
+	return n.subject_id.split(':')[0] || null;
+}
+
 /** Where a notice opens: its session at the message that raised it, else its subject's page. */
 export function noticeHref(n: Notice): string | undefined {
 	if (n.session_id) {
@@ -116,6 +122,8 @@ export function noticeHref(n: Notice): string | undefined {
 	}
 	const reset = limitResetOf(n);
 	if (reset) return providerHref(reset[0], reset[1], 'resets');
+	const signedOut = signedOutOf(n);
+	if (signedOut) return accountHref(signedOut);
 	const record = failedDispatchOf(n);
 	return record ? failureHref(record) : undefined;
 }
