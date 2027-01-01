@@ -487,7 +487,7 @@ fn parse_session_start(line: &str, session_map: &SessionMap) -> Option<String> {
 struct PermRequest {
     /// Stable session id the request belongs to (resolved through `SessionMap`).
     local_id: String,
-    /// Correlation id minted for this hook connection; echoed in the
+    /// Correlation id minted by the hook process; echoed in the
     /// `PermissionRequest` so a decision from any surface routes back here.
     request_id: String,
     /// The tool Claude Code is about to run (`tool_name`), e.g. `Bash`.
@@ -509,7 +509,10 @@ fn parse_perm_request(line: &str, session_map: &SessionMap) -> Option<PermReques
     }
     let session_id = v.get("session_id").and_then(|s| s.as_str())?;
     let local_id = resolve_local_id(session_id, session_map);
-    let request_id = uuid::Uuid::new_v4().to_string();
+    let request_id = v
+        .get("hook_id")
+        .and_then(|s| s.as_str())
+        .map_or_else(|| format!("hook-perm-{session_id}"), str::to_owned);
     let tool = v.get("tool").and_then(|s| s.as_str()).unwrap_or_default().to_owned();
     let input = v.get("input").cloned().unwrap_or(serde_json::Value::Null);
     let dialog = v.get("dialog").and_then(serde_json::Value::as_bool) == Some(true);
@@ -754,13 +757,13 @@ mod tests {
     #[test]
     fn parse_perm_request_resolves_local_id_and_fields() {
         // a perm-request line is recognised, the live session_id is
-        // mapped to the stable local_id, and tool and input flow through.
+        // mapped to the stable local_id, and tool/input/hook_id flow through.
         let map: SessionMap = Arc::default();
         map.lock().unwrap().insert("sess-live".into(), "local-42".into());
         let line = r#"{"kind":"perm-request","session_id":"sess-live","hook_id":"h1","tool":"Bash","input":{"command":"ls"}}"#;
         let req = parse_perm_request(line, &map).expect("perm-request parsed");
         assert_eq!(req.local_id, "local-42");
-        assert!(uuid::Uuid::parse_str(&req.request_id).is_ok());
+        assert_eq!(req.request_id, "h1");
         assert_eq!(req.tool, "Bash");
         assert_eq!(req.input["command"], "ls");
     }
@@ -805,12 +808,12 @@ mod tests {
     #[test]
     fn parse_perm_request_falls_back_to_session_id_when_unmapped() {
         // Before the driver has pinned the session, the live session_id is used
-        // as the local_id and this hook gets a fresh request identity.
+        // as the local_id and a synthesized hook_id covers a missing one.
         let map: SessionMap = Arc::default();
         let line = r#"{"kind":"perm-request","session_id":"sX","tool":"Write"}"#;
         let req = parse_perm_request(line, &map).expect("parsed");
         assert_eq!(req.local_id, "sX");
-        assert!(uuid::Uuid::parse_str(&req.request_id).is_ok());
+        assert_eq!(req.request_id, "hook-perm-sX");
         assert_eq!(req.tool, "Write");
     }
 
@@ -928,9 +931,7 @@ mod tests {
     }
 
     fn parked(hooks: &PendingPermHooks) -> ParkedHook {
-        let mut hooks = hooks.lock().unwrap();
-        let key = hooks.keys().next().cloned().expect("parked");
-        hooks.remove(&key).expect("parked")
+        hooks.lock().unwrap().remove(&("s1".to_owned(), "h1".to_owned())).expect("parked")
     }
 
     async fn printed(process: &mut tokio::net::UnixStream) -> serde_json::Value {

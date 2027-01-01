@@ -17,7 +17,6 @@ pub struct MachineStatusResponse {
     /// A daemon WS for this machine is currently connected. Stronger than `liveness`,
     /// which a just-inserted row satisfies before any daemon ever connects.
     pub connected: bool,
-    pub bound_permission_requests: bool,
     pub liveness: cctui_proto::models::MachineLiveness,
     pub last_seen_at: DateTime<Utc>,
     pub revoked: bool,
@@ -63,7 +62,6 @@ pub async fn machine_status<S: DispatchCore>(
         machine_id,
         name,
         connected,
-        bound_permission_requests: state.bus().has_bound_permission_requests(machine_id),
         liveness: crate::targets::derive_liveness(last_seen_at),
         last_seen_at,
         revoked: revoked_at.is_some(),

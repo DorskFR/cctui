@@ -90,6 +90,7 @@
 	{#key stream.plan.plan}
 		<PlanCard
 			plan={stream.plan.plan}
+			{scope}
 			interactive={!archived && !stream.answering}
 			onsubmit={(t, p) => stream.answerPlan(t, p)}
 		/>

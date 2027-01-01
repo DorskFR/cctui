@@ -11,9 +11,6 @@ use crate::routes::daemon::bumps::Bumps;
 /// the user, so they are excluded from the auto-approve short-circuit even when
 /// the session flag is set.
 fn is_auto_approve_excluded(tool: &str) -> bool {
-    if tool == cctui_proto::adapter::TERMINAL_PERMISSION_TOOL {
-        return true;
-    }
     tool == "ExitPlanMode" || tool == "AskUserQuestion" || tool == WORKSPACE_TRUST_TOOL
 }
 
@@ -100,14 +97,6 @@ pub(super) async fn on_prompt_event<S: SessionsContext>(
             )
             .await;
             bumps.heartbeat(&local_id);
-        }
-        AdapterEvent::PermissionNotPending { local_id, request_id } => {
-            state.bus().publish_server(ServerEvent::CommandResult {
-                command_id: request_id,
-                ok: false,
-                error: Some("permission_not_pending".into()),
-                session_id: Some(local_id),
-            });
         }
         AdapterEvent::HookAsks { local_id, request_ids } => {
             settle_all_but(state, &local_id, &request_ids).await;
@@ -263,7 +252,6 @@ mod tests {
         assert!(should_auto_approve("Edit", true));
         assert!(should_auto_approve("Write", true));
         assert!(!should_auto_approve("ExitPlanMode", true));
-        assert!(!should_auto_approve(cctui_proto::adapter::TERMINAL_PERMISSION_TOOL, true));
         assert!(!should_auto_approve("AskUserQuestion", true));
     }
 

@@ -13,7 +13,7 @@ use axum::{Extension, Json};
 use cctui_proto::api::LentApp;
 use cctui_proto::injected::{InjectedKind, split_injected};
 use cctui_server_kernel::bus::{Bus, VoiceEvent};
-use cctui_server_kernel::lending::{ASKS, At, Change, Loan, News, Ticket, Words, words};
+use cctui_server_kernel::lending::{ASKS, At, Change, Loan, News, SILENT, Ticket, Words, words};
 use cctui_server_kernel::step_up::{in_browser, is_browser_sign_in};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -85,9 +85,12 @@ pub fn switched_between(
 }
 
 /// A person has switched `app` on or off. Off ends what they have lent, at once.
-pub fn switched(bus: &Bus, user_id: Uuid, app: &str, on: bool) {
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id, plugin_id = %app))]
+pub async fn switched<S: SessionsContext>(state: &S, user_id: Uuid, app: &str, on: bool) {
+    let bus = state.bus();
     if !on {
-        end_all(bus, app, |l| l.user_id == user_id);
+        let ended = end_all(bus, app, |l| l.user_id == user_id);
+        forget_kept(state.pool(), app, Some(user_id), ended).await;
     }
     let of = bus.lending().of(user_id);
     of.into_iter().filter(|c| c.at.app == app).for_each(|c| bus.publish_server(c.told()));
@@ -96,14 +99,39 @@ pub fn switched(bus: &Bus, user_id: Uuid, app: &str, on: bool) {
 /// An admin has installed, removed or switched the plugin of `app`.
 pub fn plugin_changed<S: SessionsContext>(state: &S, app: &str) {
     if !state.lendable().iter().any(|a| a.app == app) {
-        end_all(state.bus(), app, |_| true);
+        let ended = end_all(state.bus(), app, |_| true);
+        let (pool, app) = (state.pool().clone(), app.to_owned());
+        tokio::spawn(async move { forget_kept(&pool, &app, None, ended).await });
     }
 }
 
-fn end_all(bus: &Bus, app: &str, which: impl Fn(&Loan) -> bool) {
-    for (at, loan) in bus.lending().of_app(app).into_iter().filter(|(_, l)| which(l)) {
-        tell(bus, News::Over { at, loan: loan.id });
+/// Of loans ended all at once: a server that starts anew must not go on with one.
+/// `ended` may have no row yet, when its app hears of it just now.
+#[tracing::instrument(target = "otel", skip_all, fields(plugin_id = %app))]
+async fn forget_kept(pool: &PgPool, app: &str, user_id: Option<Uuid>, ended: Vec<Uuid>) {
+    let forgotten = sqlx::query(
+        "WITH gone AS (DELETE FROM open_loans \
+              WHERE app = $1 AND ($2::uuid IS NULL OR user_id = $2) RETURNING loan) \
+         INSERT INTO ended_loans (loan) \
+         SELECT loan FROM gone UNION SELECT unnest($3::uuid[]) ON CONFLICT DO NOTHING",
+    )
+    .bind(app)
+    .bind(user_id)
+    .bind(ended)
+    .execute(pool)
+    .await;
+    if let Err(e) = forgotten {
+        tracing::error!(app, %e, "lending: the end of loans is not written down");
     }
+}
+
+fn end_all(bus: &Bus, app: &str, which: impl Fn(&Loan) -> bool) -> Vec<Uuid> {
+    let of = bus.lending().of_app(app).into_iter().filter(|(_, l)| which(l));
+    of.map(|(at, loan)| {
+        tell(bus, News::Over { at, loan: loan.id });
+        loan.id
+    })
+    .collect()
 }
 
 fn tell(bus: &Bus, news: News) {
@@ -118,9 +146,45 @@ pub async fn places<S: SessionsContext>(
     let on = on_for(&state, ctx.user_id).await;
     let mut of = state.bus().lending().of(ctx.user_id);
     of.retain(|c| on.iter().any(|a| a.app == c.at.app));
-    let place =
-        |Change { at, session_id, .. }| LentApp { app: at.app, machine_id: at.machine, session_id };
-    Json(of.into_iter().map(place).collect())
+    let silent = silent(state.pool(), ctx.user_id, &on, &of).await;
+    let place = |Change { at, session_id, .. }| LentApp {
+        app: at.app,
+        machine_id: at.machine,
+        session_id,
+        runs: true,
+    };
+    Json(of.into_iter().map(place).chain(silent).collect())
+}
+
+/// Those of `on` that have a key on a machine of the person's and don't run there.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
+async fn silent(pool: &PgPool, user_id: Uuid, on: &[Lendable], running: &[Change]) -> Vec<LentApp> {
+    if on.is_empty() {
+        return Vec::new();
+    }
+    let apps: Vec<&str> = on.iter().map(|a| a.app.as_str()).collect();
+    let set_up: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT DISTINCT a.app, k.machine_id FROM client_keys k \
+           JOIN auth_keys u ON u.id = k.key_id \
+           JOIN unnest($2::text[]) AS a(app) ON EXISTS ( \
+                SELECT 1 FROM unnest(k.allowed_tools) AS tool \
+                 WHERE starts_with(tool, 'mcp__' || a.app || '__')) \
+          WHERE u.user_id = $1 AND u.revoked_at IS NULL \
+            AND (u.expires_at IS NULL OR u.expires_at > now())",
+    )
+    .bind(user_id)
+    .bind(&apps)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(%e, "lending: the apps that don't answer are not read");
+        Vec::new()
+    });
+    let runs =
+        |app: &str, machine| running.iter().any(|c| c.at.app == app && c.at.machine == machine);
+    let gone = set_up.into_iter().filter(|(app, machine)| !runs(app, *machine));
+    gone.map(|(app, machine_id)| LentApp { app, machine_id, session_id: None, runs: false })
+        .collect()
 }
 
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, plugin_id = %app))]
@@ -172,6 +236,15 @@ pub async fn give<S: SessionsContext>(
     if bus.lending().loans_of(session_id).iter().any(|(a, _)| *a == at) {
         return Ok(());
     }
+    // The app may still name the loan before this one.
+    sqlx::query(
+        "WITH gone AS (DELETE FROM open_loans WHERE machine_id = $1 AND app = $2 RETURNING loan) \
+         INSERT INTO ended_loans (loan) SELECT loan FROM gone ON CONFLICT DO NOTHING",
+    )
+    .bind(at.machine)
+    .bind(&at.app)
+    .execute(state.pool())
+    .await?;
     let loan = Loan {
         id: Uuid::new_v4(),
         ticket: Ticket::new(),
@@ -210,7 +283,8 @@ pub async fn end_everywhere<S: SessionsContext>(state: &S, ctx: &AuthContext, ap
 async fn over<S: SessionsContext>(state: &S, at: At, loan: Uuid) {
     tell(state.bus(), News::Over { at, loan });
     let written = sqlx::query(
-        "WITH old AS (DELETE FROM ended_loans WHERE ended_at < now() - interval '1 day') \
+        "WITH old AS (DELETE FROM ended_loans WHERE ended_at < now() - interval '1 day'), \
+              gone AS (DELETE FROM open_loans WHERE loan = $1) \
          INSERT INTO ended_loans (loan) VALUES ($1) ON CONFLICT DO NOTHING",
     )
     .bind(loan)
@@ -221,10 +295,96 @@ async fn over<S: SessionsContext>(state: &S, at: At, loan: Uuid) {
     }
 }
 
+/// Writes down a loan the app has just heard of, for a server that starts anew.
+#[tracing::instrument(target = "otel", skip_all, fields(session_id = %loan.session_id))]
+pub async fn keep(pool: &PgPool, at: &At, loan: &Loan, key_id: Uuid) {
+    let Some(ticket) = loan.ticket.sealed(&crate::crypto::vault_key()) else { return };
+    let kept = sqlx::query(
+        "INSERT INTO open_loans \
+                (machine_id, app, loan, user_id, session_id, key_id, name, ticket) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
+          WHERE NOT EXISTS (SELECT 1 FROM ended_loans WHERE loan = $3) \
+         ON CONFLICT (machine_id, app) DO UPDATE SET \
+                loan = EXCLUDED.loan, user_id = EXCLUDED.user_id, \
+                session_id = EXCLUDED.session_id, key_id = EXCLUDED.key_id, \
+                name = EXCLUDED.name, ticket = EXCLUDED.ticket, spoken_at = now()",
+    )
+    .bind(at.machine)
+    .bind(&at.app)
+    .bind(loan.id)
+    .bind(loan.user_id)
+    .bind(&loan.session_id)
+    .bind(key_id)
+    .bind(&loan.name)
+    .bind(ticket)
+    .execute(pool)
+    .await;
+    if let Err(e) = kept {
+        tracing::warn!(loan = %loan.id, %e, "lending: a restart will end this loan");
+    }
+}
+
+/// The app goes on with the loan it names, which this server doesn't know: it
+/// started anew. Whether the loan still counts is asked right after, as always.
+#[tracing::instrument(target = "otel", skip_all, fields(user_id = %user_id))]
+async fn bring_back<S: SessionsContext>(state: &S, user_id: Uuid, at: &At, id: Uuid) {
+    if state.bus().lending().is_known_over(id) {
+        return;
+    }
+    let row: Result<Option<(String, String, String, i64)>, _> = sqlx::query_as(
+        "SELECT session_id, name, ticket, \
+                GREATEST(EXTRACT(EPOCH FROM now() - spoken_at), 0)::bigint \
+           FROM open_loans o \
+          WHERE machine_id = $1 AND app = $2 AND loan = $3 AND user_id = $4 \
+            AND NOT EXISTS (SELECT 1 FROM ended_loans e WHERE e.loan = o.loan)",
+    )
+    .bind(at.machine)
+    .bind(&at.app)
+    .bind(id)
+    .bind(user_id)
+    .fetch_optional(state.pool())
+    .await;
+    let (session_id, name, ticket, quiet) = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(loan = %id, %e, "lending: the loan can't be read, so it is over");
+            return;
+        }
+    };
+    let Some(ticket) = Ticket::unsealed(&ticket, &crate::crypto::vault_key()) else {
+        tracing::warn!(loan = %id, "lending: the loan can't be opened, so it is over");
+        return;
+    };
+    tracing::info!(machine = %at.machine, app = %at.app, loan = %id, "a loan goes on after a restart");
+    let loan = Loan { id, ticket, user_id, session_id, name, call: false };
+    let quiet_secs = u64::try_from(quiet).unwrap_or_default();
+    tell(state.bus(), News::Back { at: at.clone(), loan, quiet_secs });
+}
+
+/// Rows of loans that nobody can go on with.
+#[tracing::instrument(target = "otel", skip_all)]
+async fn sweep_kept(pool: &PgPool) {
+    let swept = sqlx::query(
+        "DELETE FROM open_loans o \
+          WHERE o.spoken_at < now() - make_interval(secs => $1) \
+             OR EXISTS (SELECT 1 FROM ended_loans e WHERE e.loan = o.loan) \
+             OR EXISTS (SELECT 1 FROM sessions s \
+                         WHERE s.id = o.session_id AND s.status = 'archived')",
+    )
+    .bind(SILENT.as_secs_f64())
+    .execute(pool)
+    .await;
+    if let Err(e) = swept {
+        tracing::warn!(%e, "lending: the kept loans are not swept");
+    }
+}
+
 /// Ends the loans that another server wrote down as over and this one did not hear of. It asks far
 /// more often than an end is forgotten, so none comes back to life.
 #[tracing::instrument(target = "otel", skip_all)]
 pub async fn forget_ended<S: SessionsContext>(state: &S) {
+    sweep_kept(state.pool()).await;
     let known = state.bus().lending().all();
     if known.is_empty() {
         return;
@@ -346,7 +506,18 @@ pub async fn heard<S: SessionsContext>(
     let (own, there) = (own && browser, there && browser);
     let said = own_words(content).filter(|_| own).map(words).unwrap_or_default();
     let n = chrono::Utc::now().timestamp_micros();
-    for (at, loan) in loans.into_iter().filter(|(at, _)| on.iter().any(|a| a.app == at.app)) {
+    loans.retain(|(at, _)| on.iter().any(|a| a.app == at.app));
+    if there {
+        let ids: Vec<Uuid> = loans.iter().map(|(_, loan)| loan.id).collect();
+        let noted = sqlx::query("UPDATE open_loans SET spoken_at = now() WHERE loan = ANY($1)")
+            .bind(ids)
+            .execute(state.pool())
+            .await;
+        if let Err(e) = noted {
+            tracing::warn!(%e, "lending: the person's last word is not noted");
+        }
+    }
+    for (at, loan) in loans {
         let (key, text) = (key.to_owned(), said.clone());
         tell(bus, News::Words { at, loan: loan.id, n, key, text, there });
     }
@@ -438,6 +609,11 @@ pub async fn orders<S: SessionsContext>(
     if let Some(loan) = q.over {
         over(&state, at.clone(), loan).await;
     }
+    if let Some(loan) = q.loan
+        && bus.lending().orders(&at, 0).0.is_none()
+    {
+        bring_back(&state, ctx.user_id, &at, loan).await;
+    }
     if let (Some(loan), _) = bus.lending().orders(&at, 0)
         && (q.wait && q.loan.is_none() && bus.lending().had(&at, loan.id)
             || is_over(&state, &at, &loan).await)
@@ -453,6 +629,7 @@ pub async fn orders<S: SessionsContext>(
         if new || !words.is_empty() || !q.wait || Instant::now() >= until {
             // An answer that isn't waited for only reports an end, and may go unread.
             if let Some(loan) = loan.as_ref().filter(|_| new && q.wait) {
+                keep(state.pool(), &at, loan, grant.key_id).await;
                 tell(bus, News::Told { at, loan: loan.id });
             }
             return Ok(Json(Orders { loan, words }));

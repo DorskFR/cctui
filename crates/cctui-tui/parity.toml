@@ -2147,7 +2147,7 @@ reason = "errors of the web page; the TUI writes its own log"
 
 [[route]]
 id = "get_lending"
-# GET /lending — The caller's running apps that can be lent, and the session that has each.
+# GET /lending — The caller's apps that can be lent, whether each runs, and the session that has it.
 tui = "waived"
 reason = "an app is lent from the webui or in a voice call"
 

@@ -503,19 +503,13 @@ impl<'a> EventLoop<'a> {
     }
 
     async fn on_permission(&mut self, request_id: &str, allow: bool) -> Flow {
-        if let Some((_, rpc_id, kind)) = self.thread.pending_approvals.remove(request_id) {
+        if let Some((rpc_id, kind)) = self.thread.pending_approvals.remove(request_id) {
             if let Err(e) = self.stdin.send(&approval_reply(&rpc_id, kind, allow)).await {
                 tracing::warn!(%e, "codex: approval write failed; ending session");
                 return Flow::Break;
             }
         } else {
-            self.events()
-                .send(AdapterEvent::PermissionNotPending {
-                    local_id: self.thread.local_id.clone(),
-                    request_id: request_id.to_owned(),
-                })
-                .await
-                .ok();
+            tracing::warn!(%request_id, "codex: no pending approval for response");
         }
         Flow::Continue
     }
@@ -872,28 +866,11 @@ impl<'a> EventLoop<'a> {
     async fn on_server_request(&mut self, request: Incoming) -> Flow {
         match request {
             Incoming::Approval { rpc_id, request_id, tool, kind, input } => {
-                let replaced =
-                    self.thread.pending_approvals.iter().find_map(|(id, (provider, ..))| {
-                        (provider == &request_id).then(|| id.clone())
-                    });
-                let client_id = Uuid::new_v4().to_string();
-                if let Some(id) = &replaced {
-                    self.thread.pending_approvals.remove(id);
-                }
-                self.thread.pending_approvals.insert(client_id.clone(), (request_id, rpc_id, kind));
-                if let Some(request_id) = replaced {
-                    self.events()
-                        .send(AdapterEvent::PermissionResolved {
-                            local_id: self.thread.local_id.clone(),
-                            request_id,
-                        })
-                        .await
-                        .ok();
-                }
+                self.thread.pending_approvals.insert(request_id.clone(), (rpc_id, kind));
                 self.events()
                     .send(AdapterEvent::PermissionRequest {
                         local_id: self.thread.local_id.clone(),
-                        request_id: client_id,
+                        request_id,
                         tool,
                         input,
                         options: Vec::new(),
@@ -1845,63 +1822,6 @@ done
         })
         .await
         .expect("the event within 10s");
-    }
-
-    #[tokio::test]
-    async fn a_provider_replacement_cannot_take_the_previous_answer() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("frames.log");
-        let turn = r#"echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}"
-      echo '{"jsonrpc":"2.0","id":77,"method":"item/commandExecution/requestApproval","params":{"threadId":"t-1","itemId":"i","command":"first"}}'
-      echo '{"jsonrpc":"2.0","id":78,"method":"item/commandExecution/requestApproval","params":{"threadId":"t-1","itemId":"i","command":"second"}}'"#;
-        let script = turn_server_script(turn).replace(
-            "  id=$(printf",
-            &format!("  printf '%s\\n' \"$line\" >> '{}'\n  id=$(printf", log.display()),
-        );
-        let (_bin_dir, bin) = fake_codex(&script);
-        let (sender, mut events, shutdown) = live_session(bin).await;
-        sender.send(message("start", None)).await.unwrap();
-        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let mut first = None;
-            let mut resolved = None;
-            loop {
-                match events.recv().await.expect("event") {
-                    AdapterEvent::PermissionRequest { request_id, .. } => {
-                        if let Some(first) = first {
-                            assert_eq!(resolved.as_ref(), Some(&first));
-                            break (first, request_id);
-                        }
-                        first = Some(request_id);
-                    }
-                    AdapterEvent::PermissionResolved { request_id, .. } => {
-                        resolved = Some(request_id);
-                    }
-                    _ => {}
-                }
-            }
-        })
-        .await
-        .expect("both permissions");
-        assert_ne!(first, second);
-        for allow in [true, false] {
-            sender
-                .send(SessionCommand::Permission { request_id: first.clone(), allow })
-                .await
-                .unwrap();
-            until(&mut events, |event| matches!(event, AdapterEvent::PermissionNotPending { .. }))
-                .await;
-        }
-        sender.send(SessionCommand::Permission { request_id: second, allow: true }).await.unwrap();
-        let _ = frame_with(&log, "\"decision\"").await;
-        shutdown.cancel();
-        let decisions: Vec<Value> = std::fs::read_to_string(&log)
-            .unwrap()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|value| value["result"]["decision"].is_string())
-            .collect();
-        assert_eq!(decisions.len(), 1);
-        assert_eq!(decisions[0]["id"], 78);
     }
 
     async fn frame_with(log: &std::path::Path, part: &str) -> String {

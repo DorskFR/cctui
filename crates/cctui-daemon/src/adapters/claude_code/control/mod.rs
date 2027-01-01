@@ -631,6 +631,8 @@ pub struct Driver {
     /// Until when no transcript is read, unless the server's resume marks come
     /// first (see [`MARKS_GRACE`]).
     marks_awaited: Option<Instant>,
+    /// Until when the messages of the daemon before wait for a poll that succeeds.
+    left_until: Instant,
     /// Connect edges from the supervisor (see [`Self::with_connected`]).
     connected: Option<tokio::sync::broadcast::Receiver<()>>,
     /// Authenticated server client + machine key for the launch-time gateway-env
@@ -1075,6 +1077,7 @@ impl Driver {
             fork_parent_by_short: ForkParents::default(),
             announced_meta: std::sync::Mutex::new(HashMap::new()),
             marks_awaited: None,
+            left_until: Instant::now() + Self::LEFT_WAITS,
             connected: None,
             server: None,
             machine_key: None,
@@ -1227,11 +1230,11 @@ impl Driver {
                 }
                 _ = watched_tick.tick(), if watched => self.tail_hurried().await,
                 _ = tick.tick() => {
-                    if let Err(err) = self.poll_once().await {
+                    let polled = self.poll_once().await;
+                    if let Err(err) = &polled {
                         tracing::debug!(%err, "claude daemon poll failed (will retry)");
-                    } else {
-                        self.deliver_left(&events).await;
                     }
+                    self.after_poll(&events, polled.is_ok()).await;
                     self.follow_files();
                     // Periodic reconciliation re-tail: catch up any
                     // transcript gap the forward-only tail left behind. Driven
@@ -1329,28 +1332,46 @@ impl Driver {
         request_id: &str,
         allow: bool,
     ) -> anyhow::Result<()> {
+        // No hook holds it ([`Self::answer_hook`]): it timed out, or the
+        // prompt surfaced only via the legacy `tempo:"blocked"`/`needs`
+        // signal). The control socket's `permission-response` op is a
+        // no-op stub, so answer the way a human does — attach to the PTY
+        // and inject `1`+Enter (approve) or ESC (deny). The keys answer
+        // whatever prompt is on screen, so only the prompt this id was given
+        // out for may get them: the card of a hook that died with an earlier
+        // daemon, or of a prompt already answered, must not.
         let short = self.resolve_short(local_id)?;
-        let Some(asked) = self.pending_perms.get(&short).filter(|p| p.request_id == request_id)
-        else {
-            anyhow::bail!("permission {request_id} is no longer pending; no key was sent");
-        };
-        if asked.answered.is_some() {
+        let asked = self.pending_perms.get(&short).filter(|p| p.request_id == request_id);
+        if asked.is_some_and(|p| p.answered.is_some()) {
             anyhow::bail!("permission {request_id} is answered already; no key was sent");
         }
-        if matches!(&asked.asked, AdapterEvent::PermissionRequest { tool, .. }
-            if tool == cctui_proto::adapter::TERMINAL_PERMISSION_TOOL)
+        if let Some(needs) =
+            asked.map(|p| p.needs.clone()).filter(|n| n.starts_with(screen_ask::NEEDS_PREFIX))
         {
-            anyhow::bail!(
-                "permission {request_id} must be answered in the terminal; no key was sent"
-            );
-        }
-        let needs = asked.needs.clone();
-        if needs.starts_with(screen_ask::NEEDS_PREFIX) {
             return self.answer_screen(sock, &short, (local_id, request_id), &needs, allow).await;
         }
-        // The legacy roster reports prompt text, which can be identical for
-        // successive permissions. It cannot identify the live dialog.
-        anyhow::bail!("permission {request_id} must be answered in the terminal; no key was sent");
+        if asked.is_some_and(|p| p.repeated) && !socket::menu_is_open(sock, &short).await {
+            self.note_answered(&short, false);
+            self.close_card(local_id, request_id).await;
+            anyhow::bail!("{short} shows no prompt any more; no key was sent");
+        }
+        let on_screen = match asked {
+            Some(p) => reply::still_needs(sock, &short, &p.needs).await,
+            None => false,
+        };
+        if !on_screen {
+            self.forget_permission(&short, local_id, request_id).await;
+            anyhow::bail!(
+                "permission {request_id} is not the prompt {short} shows now; no key was sent"
+            );
+        }
+        if let Err(e) = socket::attach_permission_response(sock, &short, allow).await {
+            self.forget_permission(&short, local_id, request_id).await;
+            return Err(e);
+        }
+        self.note_answered(&short, true);
+        tracing::info!(%short, %request_id, allow, "answered permission prompt via attach (fallback)");
+        Ok(())
     }
 
     /// Answers a question that was read off the screen, with a key only into that very question.
@@ -2091,21 +2112,8 @@ impl SessionDriver for Driver {
         if self.answer_hook(&local_id, &request_id, allow) {
             return Ok(Handled::Done);
         }
-        let short = self.resolve_short(&local_id)?;
-        if !self
-            .pending_perms
-            .get(&short)
-            .is_some_and(|pending| pending.request_id == request_id && pending.answered.is_none())
-        {
-            self.emit(AdapterEvent::PermissionNotPending { local_id, request_id }).await;
-            anyhow::bail!("permission request is no longer pending");
-        }
         let sock = self.ensure_socket().await?;
         if let Some(short) = self.pending_trust_short(&request_id) {
-            anyhow::ensure!(
-                self.resolve_short(&local_id)? == short,
-                "Permission request belongs to another session"
-            );
             return self.answer_trust(sock, &local_id, short, allow).await;
         }
         self.answer_permission(&sock, &local_id, &request_id, allow).await?;

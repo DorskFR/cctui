@@ -49,10 +49,6 @@ mod tests {
                 input: json!({ "command": "true" }),
                 options: Vec::new(),
             }),
-            event(cctui_proto::adapter::AdapterEvent::PermissionNotPending {
-                local_id: sid.clone(),
-                request_id: "r1".into(),
-            }),
             event(cctui_proto::adapter::AdapterEvent::PtyChunk {
                 local_id: sid.clone(),
                 data: String::new(),

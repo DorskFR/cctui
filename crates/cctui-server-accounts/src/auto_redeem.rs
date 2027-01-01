@@ -9,7 +9,7 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::{Connection, PgPool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::context::AccountsHost;
@@ -261,26 +261,39 @@ impl ClaimLock {
     #[tracing::instrument(target = "otel", skip_all, fields(provider_id = %provider_id))]
     pub async fn try_acquire(pool: &PgPool, provider_id: Uuid) -> Option<Self> {
         let key = lock_key(provider_id);
-        let mut conn = pool.acquire().await.ok()?;
+        // Held from here on: cut off in the query, it may have the lock already.
+        let mut lock = Self { conn: Some(pool.acquire().await.ok()?), key };
         let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(key)
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut **lock.conn.as_mut()?)
             .await
             .ok()?;
-        got.then_some(Self { conn: Some(conn), key })
+        if !got {
+            lock.conn = None;
+            return None;
+        }
+        Some(lock)
     }
 
-    /// Unlock. A connection whose unlock failed is closed rather than returned
-    /// to the pool, so a stale lock never rides along into another query.
+    /// Unlock, and give the connection back to the pool.
     #[tracing::instrument(target = "otel", skip_all)]
     pub async fn release(mut self) {
-        let Some(mut conn) = self.conn.take() else { return };
+        let Some(conn) = self.conn.as_mut() else { return };
         let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
             .bind(self.key)
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut **conn)
             .await;
-        if !matches!(unlocked, Ok(true)) {
-            let _ = conn.detach().close().await;
+        if matches!(unlocked, Ok(true)) {
+            drop(self.conn.take());
+        }
+    }
+}
+
+/// The lock lives as long as its connection, so one that still has it is closed.
+impl Drop for ClaimLock {
+    fn drop(&mut self) {
+        if let Some(conn) = &mut self.conn {
+            conn.close_on_drop();
         }
     }
 }
@@ -657,6 +670,31 @@ mod tests {
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    /// A sweep that is cut off, at a shutdown say, must not keep the credential.
+    #[tokio::test]
+    async fn a_lock_that_is_dropped_is_free_again() {
+        let Some(url) =
+            cctui_server_kernel::test_support::db_url("a_lock_that_is_dropped_is_free_again")
+        else {
+            return;
+        };
+        let pool = PgPool::connect(&url).await.expect("connect test db");
+        let provider = Uuid::new_v4();
+        let cut_off = ClaimLock::try_acquire(&pool, provider).await.expect("locks");
+        drop(cut_off);
+        // The other connection: the first one, if it lived on, would lock again by itself.
+        let other = PgPool::connect(&url).await.expect("connect test db");
+        let mut again = None;
+        for _ in 0..50 {
+            again = ClaimLock::try_acquire(&other, provider).await;
+            if again.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        again.expect("free without its connection").release().await;
     }
 
     /// Two replicas judging the same credential at once: one takes the lock,

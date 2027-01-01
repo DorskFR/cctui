@@ -426,7 +426,7 @@ sandbox, and there is no attempt at one:
 | `PUT /api/v1/admin/plugins/{id}/settings`                                  | admin                  | patch `{values}`; `""` clears a key                                                                                                                                                     |
 | `POST /api/v1/admin/plugins/{id}/proxy-secret`                             | admin                  | rotate the backend-proxy secret, returned once                                                                                                                                          |
 | `DELETE /api/v1/admin/plugins/{id}`                                        | admin                  | uninstall (directory plugins cannot be removed)                                                                                                                                         |
-| `GET /api/v1/lending`                                                      | bearer, a person       | the caller's running apps that can be lent, and who has each                                                                                                                            |
+| `GET /api/v1/lending`                                                      | bearer, a person       | the caller's apps that can be lent, if each `runs`, who has it                                                                                                                          |
 | `PUT`/`DELETE /api/v1/sessions/{id}/lending/{app}`                         | bearer, owner, person  | lend an app to the session, take it back                                                                                                                                                |
 | `GET /api/v1/lending/orders`                                               | the app's own key      | who has the app, and what its person said to that session                                                                                                                               |
 | `GET /plugins/{id}/{path}`                                                 | none                   | static files from the plugin: traversal-safe, typed by extension, `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache` + `ETag`                                                 |
@@ -586,7 +586,10 @@ same for every app; the plugin only says what the app is called and looks like.
 - **Codex**: all Codex sessions of a machine run in one process. While more than one
   is open there, none of them can be lent an app.
 - **It lasts** until the person says or clicks so or stops the session, until the
-  session is archived, the app or the server starts anew, or the switch goes off.
+  session is archived, the app starts anew, or the switch goes off. After a restart
+  of the server it goes on by itself: the app names the loan it has, and the server
+  reads it from `open_loans`, where its ticket lies sealed with the vault key.
+  Without a vault key a restart ends it.
   Hanging up a call doesn't end it. Silence doesn't end it while they are at
   work: only 24 hours after the last word they surely sent (a key in a file
   doesn't count) it ends by itself.

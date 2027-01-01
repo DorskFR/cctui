@@ -582,7 +582,7 @@ pub(super) async fn save<S: SessionsContext>(
     cctui_server_kernel::execution_settings::note_scrub_settings_written(ctx.user_id);
 
     for app in &switched {
-        crate::lending::switched(state.bus(), ctx.user_id, app, on.contains(app));
+        crate::lending::switched(state, ctx.user_id, app, on.contains(app)).await;
     }
 
     // Live-push a fresh Reconcile to every machine the user owns the instant the

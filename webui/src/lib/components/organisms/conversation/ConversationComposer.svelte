@@ -54,7 +54,7 @@
 	import { scheduleBody } from './scheduleBody';
 	import { coldSendItems, scheduleMenuItems } from './scheduleMenu';
 	import { parseCustom, toLocalInput } from './scheduleTimes';
-	import { drafts, composerKey, DRAFT_ADDED, history as msgHistory, sentFromMessage } from '#lib/drafts.ts';
+	import { addToMessage, drafts, composerKey, DRAFT_ADDED, history as msgHistory, sentFromMessage } from '#lib/drafts.ts';
 	import { serverDrafts } from '#lib/serverDrafts.ts';
 	import { HistoryNav } from '#lib/historyNav.ts';
 	import { toasts } from '#lib/toast.svelte.ts';
@@ -507,7 +507,10 @@
 		(text, send) => void dictated(text, send),
 		() => voiceLive
 	);
-	$effect(() => () => dictation.cancel());
+	$effect(() => () => {
+		const left = draftId;
+		dictation.leave((text) => addToMessage(left, text));
+	});
 	const mediaButton = { session: dictation, blocked: () => voiceLive };
 	$effect(() => {
 		if (voiceEnabled && !archived && settings.voice.mediaButton) return pushToTalk.register(mediaButton);

@@ -612,7 +612,7 @@ async fn an_answer_that_reached_nobody_leaves_the_prompt_open() {
     set(&pool, &s, "adapter_id = 'claude-code'").await;
     raise(&state, permission(&s, "ab#perm1")).await;
     let mut events = state.bus.subscribe_server();
-    let response = cctui_server_sessions::ws::on_permission_response(
+    cctui_server_sessions::ws::on_permission_response(
         &state,
         &ctx(me),
         cctui_proto::ws::TuiCommand::PermissionResponse {
@@ -620,11 +620,9 @@ async fn an_answer_that_reached_nobody_leaves_the_prompt_open() {
             request_id: "ab#perm1".into(),
             behavior: "allow".into(),
             option_id: None,
-            require_bound: false,
         },
     )
     .await;
-    assert!(response.is_err());
     assert_eq!(held(&state, &s).await, ["ab#perm1"]);
     assert_eq!(waiting(&state, me).await.len(), 1);
     assert!(

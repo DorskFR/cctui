@@ -344,10 +344,6 @@ impl<S: SessionsContext> Conn<S> {
         {
             self.wake_queued();
         }
-        if matches!(&frame, DaemonFrameUp::Heartbeat { bound_permission_requests: Some(true), .. })
-        {
-            state.bus().note_bound_permission_requests(conn_id);
-        }
         let announce = announced_session(&frame).map(str::to_owned);
         if let Some(local_id) = &announce {
             state.bus().bind_session_conn(local_id, conn_id);

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -248,14 +247,6 @@ const PROMPTED: (&str, &str) = ("abababab", "approve Bash: make");
 /// A worker with a permission prompt over a typed message. The prompt goes with `1`, the message
 /// with the Enter after its `answer` keys. Returns every key typed.
 fn worker_with_a_prompt(d: &Driver, answer: usize) -> Arc<Mutex<Vec<u8>>> {
-    worker_with_prompt_state(d, answer, Arc::default())
-}
-
-fn worker_with_prompt_state(
-    d: &Driver,
-    answer: usize,
-    cleared: Arc<AtomicBool>,
-) -> Arc<Mutex<Vec<u8>>> {
     use tokio::io::AsyncReadExt as _;
     let dir = d.cfg.jobs_root.parent().unwrap().join("daemon").join("00000000");
     std::fs::create_dir_all(&dir).unwrap();
@@ -266,9 +257,9 @@ fn worker_with_prompt_state(
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else { return };
-            let (seen, killed, cleared) =
-                (Arc::clone(&seen), Arc::clone(&killed), Arc::clone(&cleared));
+            let (seen, killed) = (Arc::clone(&seen), Arc::clone(&killed));
             tokio::spawn(async move {
+                use std::sync::atomic::Ordering;
                 let (read, mut write) = stream.into_split();
                 let mut reader = tokio::io::BufReader::new(read);
                 let mut line = String::new();
@@ -276,8 +267,7 @@ fn worker_with_prompt_state(
                 killed.fetch_or(line.contains("\"kill\""), Ordering::SeqCst);
                 let alive = !killed.load(Ordering::SeqCst);
                 let mut said = json!({ "ok": true, "alive": alive, "jobs": [] });
-                let via_hook = cleared.load(Ordering::SeqCst);
-                if !via_hook && seen.lock().unwrap().is_empty() {
+                if seen.lock().unwrap().is_empty() {
                     let (short, needs) = PROMPTED;
                     said["jobs"] = json!([{ "short": short, "tempo": "blocked", "needs": needs }]);
                 }
@@ -286,10 +276,8 @@ fn worker_with_prompt_state(
                     return;
                 }
                 let screen = match seen.lock().unwrap().as_slice() {
-                    [] if !via_hook => " Do you want to proceed?\n > 1. Yes\n   2. No\n",
-                    typed if typed.len() == if via_hook { 1 } else { answer + 1 } => {
-                        "────\n❯ \n────\n"
-                    }
+                    [] => " Do you want to proceed?\n > 1. Yes\n   2. No\n",
+                    typed if typed.len() == answer + 1 => "────\n❯ \n────\n",
                     _ => "────\n❯ line one\n  line two\n────\n",
                 };
                 let _ = write.write_all(screen.as_bytes()).await;
@@ -308,30 +296,16 @@ fn worker_with_prompt_state(
 #[tokio::test]
 async fn a_message_behind_a_prompt_lets_the_answer_pass() {
     let (mut d, mut rx) = driver();
-    let cleared = Arc::new(AtomicBool::new(false));
-    let keys = worker_with_prompt_state(&d, 2, Arc::clone(&cleared));
-    let (short, _) = PROMPTED;
+    let keys = worker_with_a_prompt(&d, 2);
+    let (short, needs) = PROMPTED;
     let session = live(&mut d, short);
-    let request_id = "hook-permission".to_owned();
-    let (decision, reply_from_hook) = tokio::sync::oneshot::channel();
-    d.pending_perm_hooks.lock().unwrap().insert(
-        (session.clone(), request_id.clone()),
-        super::super::ParkedHook {
-            decision,
-            asked: super::super::Asked::new("Bash", &json!({ "command": "make" })),
-            dialog: false,
-        },
-    );
-    let hook = tokio::spawn(async move {
-        assert!(reply_from_hook.await.unwrap());
-        cleared.store(true, Ordering::SeqCst);
-    });
+    d.reconcile_permission(short, &session, Some("blocked"), Some(needs), None).await;
     let events = d.events.clone();
     let (cmd, id) = reply(&session, "line one\nline two");
     d.route_command(&events, cmd).await;
     let answer = AdapterCommand::PermissionResponse {
         local_id: session.clone(),
-        request_id,
+        request_id: format!("{short}#perm1"),
         allow: true,
         option_id: None,
     };
@@ -341,8 +315,7 @@ async fn a_message_behind_a_prompt_lets_the_answer_pass() {
     assert_eq!(d.lanes.queued(&session), 0, "the answer went ahead");
     assert!(d.lanes.is_busy(&session), "the message still waits");
     assert!(command_result(&mut rx, id).await, "taken once the prompt was gone");
-    hook.await.unwrap();
-    assert_eq!(keys.lock().unwrap().as_slice(), b"\r");
+    assert_eq!(keys.lock().unwrap().as_slice(), b"1\r\r");
 }
 
 /// Removing a session ends the wait of a message in its input line. Nothing is reported for it:
@@ -452,6 +425,28 @@ async fn messages_not_typed_yet_are_delivered_by_the_next_daemon() {
         assert_eq!(texts, all[usize::from(typed)..], "{short}");
         assert!(next.waiting_replies.take().is_empty());
     }
+}
+
+/// The Claude daemon answers, but its list fails: the messages wait for it a while, not for good.
+#[tokio::test]
+async fn left_messages_do_not_wait_for_a_list_that_keeps_failing() {
+    let (mut d, mut rx) = driver();
+    let ops = fake_daemon(&d, "nobody", Arc::default());
+    let session = live(&mut d, "fdfdfdfd");
+    let store = d.cfg.jobs_root.with_file_name("waiting-replies.json");
+    let (left, left_id) = reply(&session, "left behind");
+    std::fs::write(&store, serde_json::to_vec(&[left]).unwrap()).unwrap();
+    d.waiting_replies = Arc::new(super::waiting_replies::WaitingReplies::open(Some(store)));
+    let (new, new_id) = reply(&session, "a new one");
+    assert!(d.waiting_replies.behind(new).is_none(), "it lines up");
+
+    let events = d.events.clone();
+    d.after_poll(&events, false).await;
+    assert!(ops_for(&ops, "fdfdfdfd").is_empty(), "the next list may succeed");
+    d.left_until = Instant::now();
+    d.after_poll(&events, false).await;
+    assert_eq!(next_result(&mut d, &mut rx).await, left_id);
+    assert_eq!(next_result(&mut d, &mut rx).await, new_id);
 }
 
 /// An option picked in a card is a bare number: after a restart it could land on another question.

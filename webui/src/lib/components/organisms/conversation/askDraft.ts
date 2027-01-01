@@ -33,5 +33,22 @@ export function keepAskDraft(
 	drafts.delete(key);
 	if (!draft || (draft.chosen.every((c) => !c.length) && draft.other.every((o) => !o))) return;
 	drafts.set(key, draft);
-	if (drafts.size > KEEP) drafts.delete(drafts.keys().next().value as string);
+	trim(drafts);
+}
+
+const planDrafts = new Map<string, string>();
+
+/** What was typed about a plan and is not sent yet. */
+export const planDraft = (scope: string, plan: string) => planDrafts.get(`${scope}\0${plan}`) ?? '';
+
+export function keepPlanDraft(scope: string, plan: string, text: string) {
+	const key = `${scope}\0${plan}`;
+	planDrafts.delete(key);
+	if (!text) return;
+	planDrafts.set(key, text);
+	trim(planDrafts);
+}
+
+function trim(held: Map<string, unknown>) {
+	if (held.size > KEEP) held.delete(held.keys().next().value as string);
 }

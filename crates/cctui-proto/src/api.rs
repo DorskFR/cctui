@@ -1569,7 +1569,7 @@ pub struct SessionThreadResponse {
     pub sessions: Vec<ThreadSession>,
 }
 
-/// An app of the caller's that runs on a machine and can be lent, and the session that has it.
+/// An app of the caller's that can be lent on a machine, and the session that has it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(TS), ts(export))]
 pub struct LentApp {
@@ -1577,6 +1577,8 @@ pub struct LentApp {
     pub app: String,
     pub machine_id: uuid::Uuid,
     pub session_id: Option<String>,
+    /// `false`: it is set up there but doesn't answer now, so it can't be lent.
+    pub runs: bool,
 }
 
 /// User/assistant transcript as markdown, oldest turns elided past the caps.

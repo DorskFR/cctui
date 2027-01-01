@@ -52,7 +52,6 @@ pub async fn handle_event<S: SessionsContext>(
         }
         e @ (AdapterEvent::PermissionRequest { .. }
         | AdapterEvent::PermissionResolved { .. }
-        | AdapterEvent::PermissionNotPending { .. }
         | AdapterEvent::HookAsks { .. }
         | AdapterEvent::AskQuestion { .. }
         | AdapterEvent::AskResolved { .. }

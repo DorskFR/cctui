@@ -2,9 +2,9 @@
 //! session of theirs.
 //!
 //! Every pod holds the same state in memory, told over the bus. A pod that starts
-//! knows of no loan, and an app ends one that a pod doesn't know: after a restart
-//! the right is gone, never left behind. The person's words are kept for
-//! [`WORDS_COUNT`] and written nowhere.
+//! knows of no loan. The app that still has one names it, and only then the pod
+//! takes it from the database; an app ends one that no pod and no row knows. The
+//! person's words are kept for [`WORDS_COUNT`] and written nowhere.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ pub const ASKS: Duration = Duration::from_secs(20);
 const WORDS_COUNT: Duration = Duration::from_mins(2);
 /// A loan lasts until the person takes it back. One they forgot ends this long after
 /// their last word to its session, in a call too.
-const SILENT: Duration = Duration::from_hours(24);
+pub const SILENT: Duration = Duration::from_hours(24);
 const MOST_WORDS: usize = 20;
 const LONGEST_WORDS: usize = 4000;
 
@@ -45,6 +45,22 @@ impl Ticket {
     #[must_use]
     pub fn new() -> Self {
         Self(Uuid::new_v4())
+    }
+}
+
+impl Ticket {
+    /// For the database. `None` without a vault key: it is never written in the open.
+    #[must_use]
+    pub fn sealed(self, key: &[u8]) -> Option<String> {
+        (!key.is_empty()).then(|| crate::crypto::encrypt(&self.0.to_string(), key))
+    }
+
+    #[must_use]
+    pub fn unsealed(sealed: &str, key: &[u8]) -> Option<Self> {
+        if key.is_empty() {
+            return None;
+        }
+        crate::crypto::decrypt(sealed, key)?.parse().ok().map(Self)
     }
 }
 
@@ -86,6 +102,14 @@ pub enum News {
     Lent {
         at: At,
         loan: Loan,
+    },
+    /// The app still has this loan and a pod that started anew read it again. A pod
+    /// before this news skips it alone, and tells an app that asks there "nobody".
+    Back {
+        at: At,
+        loan: Loan,
+        /// How long ago the person last gave a sign of life in its session.
+        quiet_secs: u64,
     },
     /// This loan is over; a newer one stays.
     Over {
@@ -131,6 +155,8 @@ struct Place {
     told: Option<Uuid>,
     /// When the person lent it, or last said something to its session.
     spoken: Instant,
+    /// How long they had been silent when this pod learned of the loan.
+    quiet: Duration,
     words: VecDeque<Heard>,
 }
 
@@ -170,7 +196,13 @@ pub struct Lending {
     changed: watch::Sender<u64>,
     /// As in [`News::Waits`], of every session: a loan may begin meanwhile.
     waits: DashMap<Uuid, (String, Instant)>,
+    /// Loans that are over: the database may learn of it a moment later.
+    over: DashMap<Uuid, Instant>,
 }
+
+/// How many ends are remembered, and how long the database may take to have them.
+const MOST_OVER: usize = 2000;
+const WRITTEN_BY_THEN: Duration = Duration::from_hours(1);
 
 /// More than ever wait at once, and longer than any does.
 const MOST_WAITS: usize = 2000;
@@ -178,7 +210,12 @@ const LONGEST_WAIT: Duration = Duration::from_hours(48);
 
 impl Default for Lending {
     fn default() -> Self {
-        Self { places: DashMap::new(), changed: watch::Sender::new(0), waits: DashMap::new() }
+        Self {
+            places: DashMap::new(),
+            changed: watch::Sender::new(0),
+            waits: DashMap::new(),
+            over: DashMap::new(),
+        }
     }
 }
 
@@ -200,6 +237,7 @@ impl Lending {
                     loan: None,
                     told: None,
                     spoken: now,
+                    quiet: Duration::ZERO,
                     words: VecDeque::new(),
                 };
                 let mut place = self.places.entry(at.clone()).or_insert_with(new);
@@ -220,12 +258,35 @@ impl Lending {
                 }
                 place.words.clear();
                 place.spoken = now;
+                place.quiet = Duration::ZERO;
+                place.loan = Some(loan.clone());
+                let change = Self::holder(at, &place);
+                drop(place);
+                Some(change)
+            }
+            News::Back { at, loan, quiet_secs } => {
+                if self.is_known_over(loan.id) {
+                    return None;
+                }
+                let mut place = self.places.get_mut(at)?;
+                // One that is here already goes on with its words, or is newer.
+                if place.user_id != loan.user_id || place.loan.is_some() {
+                    return None;
+                }
+                place.words.clear();
+                place.spoken = now;
+                place.quiet = Duration::from_secs(*quiet_secs);
+                place.told = Some(loan.id);
                 place.loan = Some(loan.clone());
                 let change = Self::holder(at, &place);
                 drop(place);
                 Some(change)
             }
             News::Over { at, loan } => {
+                if self.over.len() >= MOST_OVER {
+                    self.over.retain(|_, since| now.duration_since(*since) < WRITTEN_BY_THEN);
+                }
+                self.over.insert(*loan, now);
                 let mut place = self.places.get_mut(at)?;
                 place.loan.take_if(|l| l.id == *loan)?;
                 place.words.clear();
@@ -250,6 +311,7 @@ impl Lending {
                 if !again && place.loan.as_ref().is_some_and(|l| l.id == *loan) {
                     if *there {
                         place.spoken = now;
+                        place.quiet = Duration::ZERO;
                     }
                     // Each pod numbers by its own clock. What comes out of order still has to
                     // be heard, and as its place is unknown it allows nothing.
@@ -349,7 +411,13 @@ impl Lending {
     }
 
     fn silent_at(&self, at: &At, now: Instant) -> bool {
-        self.places.get(at).is_some_and(|p| now.duration_since(p.spoken) > SILENT)
+        self.places.get(at).is_some_and(|p| now.duration_since(p.spoken) + p.quiet > SILENT)
+    }
+
+    /// Whether this pod has heard that the loan is over.
+    #[must_use]
+    pub fn is_known_over(&self, loan: Uuid) -> bool {
+        self.over.contains_key(&loan)
     }
 
     #[must_use]
@@ -410,6 +478,42 @@ mod tests {
             let (_, words) = self.lending.orders(&self.at, after);
             words.into_iter().map(|w| w.text).collect()
         }
+    }
+
+    #[test]
+    fn a_loan_that_comes_back_ends_when_it_would_have_ended() {
+        let d = Desk::new();
+        let id = d.lend("a");
+        d.say(id, 1, "open the mail");
+        let loan = d.lending.orders(&d.at, 0).0.unwrap();
+        let back = |quiet_secs| News::Back { at: d.at.clone(), loan: loan.clone(), quiet_secs };
+        assert!(d.note(&back(5)).is_none(), "it is here");
+        assert_eq!(d.heard(0), ["open the mail"], "and keeps its words");
+
+        let mut anew = Desk::new();
+        anew.at = d.at.clone();
+        anew.note(&News::Here { at: d.at.clone(), user_id: d.user_id });
+        assert!(anew.note(&back(SILENT.as_secs() - 60)).is_some());
+        assert!(anew.lending.had(&d.at, id), "the app has heard of it");
+        let later = |minutes| anew.now + Duration::from_mins(minutes);
+        assert!(!anew.lending.silent_at(&d.at, later(0)));
+        assert!(anew.lending.silent_at(&d.at, later(2)), "the time before counts");
+
+        anew.note(&News::Over { at: d.at.clone(), loan: id });
+        assert!(anew.note(&back(5)).is_none(), "over stays over");
+        assert!(anew.lending.orders(&d.at, 0).0.is_none());
+    }
+
+    #[test]
+    fn a_ticket_is_never_written_in_the_open() {
+        let ticket = Ticket::new();
+        assert_eq!(ticket.sealed(b""), None);
+        let key = [7; 32];
+        let sealed = ticket.sealed(&key).unwrap();
+        assert!(!sealed.contains(&ticket.0.to_string()));
+        assert_eq!(Ticket::unsealed(&sealed, &key), Some(ticket));
+        assert_eq!(Ticket::unsealed(&sealed, &[8; 32]), None);
+        assert_eq!(Ticket::unsealed(&sealed, b""), None);
     }
 
     #[test]

@@ -364,6 +364,7 @@
 			{:else if ln.plan}
 				<PlanCard
 					plan={ln.plan}
+					{scope}
 					interactive={i === visibleLines.length - 1 && !archived && !stream.answering && !stream.plan}
 					onsubmit={(t, p) => stream.answerPlan(t, p)}
 				/>

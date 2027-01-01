@@ -412,7 +412,8 @@ fn has_place(room: &Room) -> Result<(), AppError> {
     )))
 }
 
-/// Puts a session that just started into the room its parent named for it.
+/// Puts a session that just started into the room its parent named for it, and
+/// tells it once it has its prompt.
 #[tracing::instrument(target = "otel", skip_all, fields(session_id = %session_id, room_id = %room))]
 pub async fn join_at_start(
     state: &impl ExtrasContext,
@@ -426,7 +427,16 @@ pub async fn join_at_start(
         return Ok(());
     }
     has_place(&room)?;
-    rooms::set_room(state, &room, owner, session_id, true).await.map(drop)
+    let news = state.bus().subscribe_server();
+    let (joined, greeting) = rooms::join(state, &room, owner, session_id, true).await?;
+    if let Some(greeting) = greeting {
+        let (state, session_id) = (state.clone(), session_id.to_owned());
+        tokio::spawn(async move {
+            rooms::has_its_prompt(news, &session_id).await;
+            rooms::greet(&state, room.id, &session_id, joined.state, greeting).await;
+        });
+    }
+    Ok(())
 }
 
 fn which_room(rooms: &[(Uuid, String)]) -> String {
