@@ -103,4 +103,30 @@ describe('KitFields harness choice', () => {
 		expect(count).toBeGreaterThan(2);
 		expect(group?.style.gridTemplateColumns).toBe(`repeat(${count}, minmax(0, 1fr))`);
 	});
+
+	describe('in a real width', () => {
+		const sized = (row: number) => {
+			vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(row);
+			vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(90);
+		};
+		const label = () => document.querySelector('.kit .label')?.textContent;
+		afterEach(() => vi.restoreAllMocks());
+
+		it('puts the chosen name in the label where the names do not fit', () => {
+			sized(257);
+			render({ harness: 'codex' });
+			expect(label()).toBe('Harness · Codex');
+			harnessCard('Claude Code').click();
+			flushSync();
+			expect(label()).toBe('Harness · Claude Code');
+			expect(harnessCard('Claude Code').title).toBe('Claude Code');
+		});
+
+		it('keeps the plain label where they fit', () => {
+			sized(900);
+			render({ harness: 'codex' });
+			expect(label()).toBe('Harness');
+			expect(harnessCard('Codex').title).toBe('');
+		});
+	});
 });
