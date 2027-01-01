@@ -5,7 +5,7 @@ const SOURCE = readFileSync('static/sw.js', 'utf8');
 const ORIGIN = 'https://cctui.test';
 
 type Handler = (event: unknown) => void;
-type Shown = { title: string; body?: string; actions: { action: string }[]; data: Record<string, unknown> };
+type Shown = { title: string; body?: string; silent?: boolean; actions: { action: string }[]; data: Record<string, unknown> };
 
 const PUSH = {
 	type: 'show',
@@ -90,15 +90,27 @@ describe('service worker prompt notices', () => {
 		expect(JSON.stringify(sw.shown[0])).not.toContain('git push');
 	});
 
-	it('opens the session when the answer was not taken, and not when it was answered elsewhere', async () => {
+	it('says that a tap came too late, and opens the session only when the answer was lost', async () => {
 		const lost = boot([WAITS], 503);
 		await lost.push();
 		await lost.press('allow');
 		expect(lost.opened).toEqual([`${ORIGIN}/sessions/s1`]);
+		expect(lost.shown).toHaveLength(1);
 
 		const elsewhere = boot([WAITS], 409);
 		await elsewhere.push();
-		await elsewhere.press('allow');
+		await elsewhere.press('deny');
 		expect(elsewhere.opened).toEqual([]);
+		expect(elsewhere.shown[1]).toMatchObject({
+			title: '"Deny" did not count',
+			body: 'This question was already answered or closed.',
+			silent: true,
+			data: { url: `${ORIGIN}/sessions/s1` }
+		});
+
+		const taken = boot([WAITS]);
+		await taken.push();
+		await taken.press('allow');
+		expect(taken.shown).toHaveLength(1);
 	});
 });
