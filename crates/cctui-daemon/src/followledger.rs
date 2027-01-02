@@ -117,6 +117,9 @@ pub fn begin(child: &str, parent: &str) {
 }
 
 /// The follow of `child` produced `frame`.
+///
+/// A result that still waits keeps its age when it is offered again: the
+/// retention counts from the turn, not from the last attempt.
 pub fn finish(child: &str, parent: &str, frame: &Value, delivered: bool) {
     edit(|entries| {
         let entry = entries.entry(child.to_owned()).or_insert_with(|| Entry {
@@ -124,7 +127,9 @@ pub fn finish(child: &str, parent: &str, frame: &Value, delivered: bool) {
             started_at: now(),
             finished: None,
         });
-        entry.finished = Some(Finished { at: now(), frame: frame.clone(), delivered });
+        let waiting = entry.finished.as_ref().filter(|f| !f.delivered && f.frame == *frame);
+        let at = waiting.map_or_else(now, |f| f.at);
+        entry.finished = Some(Finished { at, frame: frame.clone(), delivered });
     });
 }
 
@@ -233,6 +238,30 @@ mod tests {
         prune(&mut entries, t);
         assert!(!entries.contains_key("old"));
         assert!(entries.contains_key("finished-recently"));
+    }
+
+    #[test]
+    fn a_result_offered_again_keeps_its_age() {
+        let child = "offered-at-every-start";
+        let frame = json!({ "ok": true, "result": "done" });
+        let first = now() - RETENTION_SECS + 60;
+        edit(|entries| {
+            entries.insert(
+                child.to_owned(),
+                Entry {
+                    parent: "archived".into(),
+                    started_at: first,
+                    finished: Some(Finished { at: first, frame: frame.clone(), delivered: false }),
+                },
+            );
+        });
+        let at = || get(child).unwrap().finished.unwrap().at;
+
+        finish(child, "archived", &frame, false);
+        assert_eq!(at(), first, "or a daemon that restarts daily offers it forever");
+
+        finish(child, "archived", &json!({ "ok": true, "result": "a later turn" }), false);
+        assert!(at() > first);
     }
 
     #[test]

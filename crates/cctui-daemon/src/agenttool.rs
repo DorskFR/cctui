@@ -1768,6 +1768,15 @@ async fn deliver_to_parent(ctx: &FollowCtx, child: &str, frame: &Value) {
                 );
                 return;
             }
+            Ok(Some(reason)) if reason.contains("is archived") => {
+                tracing::info!(
+                    parent = %ctx.parent,
+                    %child,
+                    "CctuiAgent child's result has no reader: its parent is archived and has no \
+                     live follow-up. It stays in the child's history",
+                );
+                return;
+            }
             Ok(Some(reason)) => {
                 tracing::warn!(
                     parent = %ctx.parent,
