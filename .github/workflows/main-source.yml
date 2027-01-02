@@ -1,0 +1,31 @@
+name: main-source
+
+# The ruleset of main requires this job. It reads two names from the event and
+# checks out nothing. A job skipped by `if:` would count as passed, so the
+# decision is made in the step.
+on:
+  pull_request:
+    branches: [main]
+    # edited: a pull request whose base is changed to main.
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  release-branch:
+    name: release branch into main
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Only a release branch of this repository
+        env:
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [ "$HEAD_REPO" = "$REPO" ] && [[ "$HEAD_REF" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "$HEAD_REF is a release branch"
+          else
+            echo "::error::main takes release branches (X.Y.Z) only. Change the base of this pull request to the open release branch."
+            exit 1
+          fi

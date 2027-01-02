@@ -236,6 +236,9 @@ bumps for a separate follow-up — they belong in the same change as the code.
 
 - Code changes go through a **branch → PR**, and the **version bump lives in the
   same PR** as the change — not a separate one.
+- Open a PR against the open release branch (`X.Y.Z`), never against `main`: only a
+  release branch of this repo can be merged there. A released branch is final and takes
+  no change. See [docs/release-branches.md](./docs/release-branches.md).
 - Keep PRs focused; reference the relevant ticket in the title where applicable.
 - The git hooks are listed in `kihon.toml` and run by
   [kihon](https://github.com/DorskFR/kihon): formats, lint, private names, migrations.

@@ -1,0 +1,41 @@
+{
+  "name": "final releases",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "refs/heads/0.25.0",
+        "refs/heads/0.26.0",
+        "refs/heads/0.26.1",
+        "refs/heads/0.27.0",
+        "refs/heads/0.28.0",
+        "refs/heads/0.28.1",
+        "refs/heads/0.29.0",
+        "refs/heads/0.29.1",
+        "refs/heads/0.29.2",
+        "refs/heads/0.30.0",
+        "refs/heads/0.31.0",
+        "refs/heads/0.32.0",
+        "refs/heads/0.33.0",
+        "refs/heads/0.34.0",
+        "refs/heads/0.36.0",
+        "refs/heads/0.36.1",
+        "refs/heads/0.37.0"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "update"
+    },
+    {
+      "type": "deletion"
+    },
+    {
+      "type": "non_fast_forward"
+    }
+  ]
+}
