@@ -10,28 +10,40 @@
 //! `PATH` augmented with the usual tool locations.
 
 use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 /// The `PATH` to hand to exec'd children: the daemon's own `PATH` plus the
-/// common tool directories that launchd may have stripped, deduplicated while
-/// preserving order.
+/// common tool directories that launchd or systemd may have stripped,
+/// deduplicated while preserving order.
 #[must_use]
 pub fn child_path() -> String {
+    let own = std::env::var("PATH").unwrap_or_default();
+    augmented_path(&own, dirs::home_dir().as_deref(), Path::is_dir)
+}
+
+/// Tool directories that few machines have are added only where `is_dir`
+/// finds them, and last, so that they never shadow a program of the system.
+fn augmented_path(own: &str, home: Option<&Path>, is_dir: impl Fn(&Path) -> bool) -> String {
     let mut entries: Vec<String> = Vec::new();
     let mut push = |dir: String| {
         if !dir.is_empty() && !entries.contains(&dir) {
             entries.push(dir);
         }
     };
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in path.split(':') {
-            push(dir.to_string());
-        }
+    for dir in own.split(':') {
+        push(dir.to_owned());
     }
-    if let Some(home) = dirs::home_dir() {
-        push(home.join(".local").join("bin").display().to_string());
+    if let Some(home) = home {
+        push(home.join(".local/bin").display().to_string());
     }
     for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-        push(dir.to_string());
+        push(dir.to_owned());
+    }
+    let cargo = home.map(|home| home.join(".cargo/bin"));
+    for dir in cargo.into_iter().chain([PathBuf::from("/home/linuxbrew/.linuxbrew/bin")]) {
+        if is_dir(&dir) {
+            push(dir.display().to_string());
+        }
     }
     entries.join(":")
 }
@@ -150,10 +162,11 @@ impl ScrubChildEnv for tokio::process::Command {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHILD_ENV_REMOVALS, ScrubChildEnv, WEB_ORIGIN_VAR, child_env_removals, child_path,
-        scrub_std, web_origin, with_session_id, with_web_origin,
+        CHILD_ENV_REMOVALS, ScrubChildEnv, WEB_ORIGIN_VAR, augmented_path, child_env_removals,
+        child_path, scrub_std, web_origin, with_session_id, with_web_origin,
     };
     use std::collections::BTreeMap;
+    use std::path::Path;
 
     #[test]
     fn augments_with_common_dirs_and_dedups() {
@@ -170,6 +183,22 @@ mod tests {
         let before = sorted.len();
         sorted.dedup();
         assert_eq!(before, sorted.len(), "duplicate entries in {path}");
+    }
+
+    #[test]
+    fn a_service_started_at_boot_finds_cargo_and_homebrew() {
+        let home = Some(Path::new("/home/alice"));
+        assert_eq!(
+            augmented_path("/usr/bin:/bin", home, |_| true),
+            "/usr/bin:/bin:/home/alice/.local/bin:/opt/homebrew/bin:/usr/local/bin:\
+             /home/alice/.cargo/bin:/home/linuxbrew/.linuxbrew/bin"
+        );
+        let without = augmented_path("/usr/bin:/bin", home, |_| false);
+        assert!(!without.contains("cargo") && !without.contains("linuxbrew"), "{without}");
+        let own = "/home/alice/.cargo/bin:/usr/bin";
+        assert!(
+            augmented_path(own, home, |_| true).starts_with("/home/alice/.cargo/bin:/usr/bin:")
+        );
     }
 
     #[test]
